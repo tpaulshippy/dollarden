@@ -74,7 +74,9 @@ All iOS paths require the sync server behind them: official PWA to Home Screen (
 
 ## 9. Bank providers (Cloudflare-safe subset)
 
-US/CA: SimpleFIN ($15/yr flat, ~daily refresh) — cheapest, no per-bank fee. EU: Enable Banking (free restricted, own-accounts, 90-day re-consent; GoCardless closed to new accounts since Jul 2025 — ignore pre-2025 guides). BR: Pluggy.ai. NZ: Akahu. No native Plaid (pay-as-you-go + months-long OAuth approval, no EU prod for self-hosters). CSV/QIF/OFX/CAMT fallback always.
+First integration is NOT an aggregator — it is `tpaulshippy/actual-email-sync` (MIT): free bank sync by parsing transaction-alert emails (Gmail via gog-style fetch / IMAP), regex parsers + LLM-assisted parser wizard (BYO OpenRouter/OpenCode key), staging DB + dedup, then insert. MVP parses Fidelity alerts; web UI for parser CRUD + split-view testing is in progress upstream.
+
+Aggregator fallback stays second: US/CA SimpleFIN ($15/yr flat, ~daily refresh). EU: Enable Banking (free restricted, own-accounts, 90-day re-consent; GoCardless closed to new accounts since Jul 2025 — ignore pre-2025 guides). BR: Pluggy.ai. NZ: Akahu. No native Plaid (pay-as-you-go + months-long OAuth approval, no EU prod for self-hosters). CSV/QIF/OFX/CAMT fallback always.
 
 ## 10. Work breakdown
 
@@ -97,6 +99,6 @@ US/CA: SimpleFIN ($15/yr flat, ~daily refresh) — cheapest, no per-bank fee. EU
 
 - Full native iOS build with sync, backend = the nickel-note Worker shim in this repo (not upstream `actual-server`, not local-only-first).
 - Phase 1 — Worker shim (`api/` only, do not touch `packages/`): Hono/plain Worker, D1 (`users, sessions, files, messages, merkle`) + R2 (`file-*.blob`), `POST /sync` protobuf compat + JWT sessions (bcrypt at login only), `wrangler.toml` + migrations + deploy README. Contract: unmodified upstream Actual web client syncs against it. Validate: `wrangler deploy --dry-run` + sync round-trip tests.
-- Phase 1.5 — Bank cron (opt-in): single hourly cron → Queue → Workflow → provider passthrough (SimpleFIN / Enable Banking / Pluggy.ai / Akahu), per plan §5. Deferred until on-demand sync is green.
+- Phase 1.5 — First bank sync = email alerts (opt-in): port `tpaulshippy/actual-email-sync` to the shim instead of starting with aggregators. Single hourly cron fetches alert emails (Gmail API/IMAP creds in Worker env secrets) → regex parser engine (ported parsers: Fidelity first, then parser-template library) → stage in D1 (`email_parsers`, `transactions`, `transaction_flags` tables mirroring upstream `spending.db`) → dedup → insert via the shim's own `POST /sync` message path (never direct-SQLite writes; keeps changelog/merkle + E2E correct). LLM parser wizard stays BYO-key and runs on-demand outside the free-tier hot path, with parser CRUD/test UI living in the iOS/web client later. Aggregator passthrough (SimpleFIN/Enable Banking) follows as the second sync source reusing the same stage → dedup → sync-insert pipeline.
 - Phase 2 — Native iOS app (`apps/ios/` only): SwiftUI iOS 17+, EveryDollar-style zero-based UX (monthly plan: income → assign every dollar → track → cover overspending), offline-first store, sign-in + sync against the shim, invite-code device enrollment + opaque E2E blobs mirroring `tpaulshippy/keep-cooking`. No PWA wrapper, no Electron, no changes to `api/` or `packages/`.
 - Repo layout mirrors keep-cooking: `api/` (Worker) + `apps/ios/` (SwiftUI). Upstream `packages/` stays pristine so monthly Actual rebases stay a small tax (plan §"stay current": thin shim, never fork `loot-core`).
