@@ -1,0 +1,14 @@
+apps/ios/Tests/DollarDenTests/AmountParserTests.swift
+  h_6bbd00fe0a456a 1-36
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "de7df0ba48bda1bbb2f53a2f473c1c31b739f5c3",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
