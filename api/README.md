@@ -86,6 +86,25 @@ Point the web client at the worker URL as its server URL (the client appends
 `/sync` and `/account` itself), then use the normal Bootstrap screen to set
 the password.
 
+## Custom domain (`dollarden.app/api`)
+
+The worker is routed at `dollarden.app/api/*`; the apex (`dollarden.app`)
+stays free for a future marketing site:
+
+| Route | Destination |
+|---|---|
+| `dollarden.app/api/*` | This worker (route in `wrangler.toml`) |
+| `dollarden.app` (apex) | Marketing site — configure separately (e.g. Pages); nothing here claims it |
+
+Prerequisite: the `dollarden.app` zone must exist on the Cloudflare account
+(it is already active). The route deploys with the normal `wrangler deploy`
+— no extra deploy steps, and `workers.dev` stays enabled for dev.
+
+Clients (iOS, web) use `https://dollarden.app/api` as the base server URL
+(the worker strips the single leading `/api` segment, so `/api/sync`,
+`/api/account/*`, `/api/health` behave exactly like their root forms; root
+paths keep working for tests, `wrangler dev`, and localhost clients).
+
 ## CI
 
 PR checks (`.github/workflows/nickel-note-api.yml`, job `test`) run the

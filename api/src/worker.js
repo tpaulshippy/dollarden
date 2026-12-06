@@ -882,7 +882,14 @@ function corsPreflight() {
 
 export async function handleRequest(req, env) {
   const url = new URL(req.url);
-  const path = url.pathname.replace(/\/+$/, '') || '/';
+  let path = url.pathname.replace(/\/+$/, '') || '/';
+  // Custom-domain prefix: the worker is routed at dollarden.app/api/*, so
+  // strip one leading /api segment before routing. Root-path behavior is
+  // unchanged (tests, wrangler dev, localhost clients unaffected). Only an
+  // exact /api segment matches -- /apixyz is left alone.
+  if (path === '/api' || path.startsWith('/api/')) {
+    path = path.slice(4) || '/';
+  }
   const method = req.method.toUpperCase();
 
   if (method === 'OPTIONS') return corsPreflight();

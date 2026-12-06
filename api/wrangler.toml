@@ -3,6 +3,13 @@ name = "dollarden-sync"
 main = "src/worker.js"
 compatibility_date = "2025-10-01"
 
+# Custom domain: serve the API under dollarden.app/api/*, leaving the apex
+# (dollarden.app) free for a future marketing site. Cloudflare routes by
+# most-specific match, so /api/* hits this worker while the apex can point
+# at Pages or anything else. workers.dev stays enabled for dev. Do NOT add
+# an apex or /* route here.
+routes = [{ pattern = "dollarden.app/api/*", zone_name = "dollarden.app" }]
+
 [vars]
 # JWT_SECRET must be set as a real secret: `wrangler secret put JWT_SECRET`.
 # Token lifetime for issued session JWTs (also the D1 sessions row TTL).
