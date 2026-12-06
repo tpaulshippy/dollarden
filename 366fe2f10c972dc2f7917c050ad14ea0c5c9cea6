@@ -1,0 +1,42 @@
+apps/ios/Package.swift
+  h_6bbd00fe0a456a 4,8,11,14-15,19-25,28-30
+apps/ios/README.md
+  h_6bbd00fe0a456a 1,3,16,23,29-32,57-58,88
+apps/ios/Sources/DollarDen/Auth/SessionManager.swift
+  h_6bbd00fe0a456a 14
+apps/ios/Sources/DollarDen/Config.swift
+  h_6bbd00fe0a456a 3,6-7,15,20
+apps/ios/Sources/DollarDen/Crypto/E2EKeyManager.swift
+  h_6bbd00fe0a456a 19
+apps/ios/Sources/DollarDen/Models.swift
+  h_6bbd00fe0a456a 90-105
+apps/ios/Sources/DollarDen/Sync/SyncClient.swift
+  h_6bbd00fe0a456a 3
+apps/ios/Sources/DollarDen/Views/DeviceEnrollmentView.swift
+  h_6bbd00fe0a456a 3-9,11-13,25-29,40-61,68,77-80,86,88-90,95-101
+apps/ios/Sources/DollarDen/Views/MonthlyPlanView.swift
+  h_6bbd00fe0a456a 3-25,28-31,45-46,55-60,62-65,70-83,85-89,91-95,100,102-124,126-254,256-262,264-286,291-354,358-376,378-379,381-414,416-428,430-432,434-447,450,452-485,489-524
+apps/ios/Sources/DollarDen/Views/SettingsView.swift
+  h_6bbd00fe0a456a 16-31,33-37,40-45,47-51,54
+apps/ios/Sources/DollarDen/Views/SignInView.swift
+  h_6bbd00fe0a456a 3-5,17-59,61-63,65-66,68-72,74,76
+apps/ios/Sources/DollarDen/Views/TransactionsView.swift
+  h_6bbd00fe0a456a 3-4,11-30,32-45,47-74,78-88,90-100,102-107,112,117-119,123-138,142-166,169-173,180-188,191
+apps/ios/Sources/DollarDenApp/DollarDenApp.swift
+  h_6bbd00fe0a456a 1,7
+apps/ios/Tests/DollarDenTests/DollarDenTests.swift
+  h_6bbd00fe0a456a 3
+upcoming-release-notes/dollar-den-phase-2-ios.md
+  h_6bbd00fe0a456a 6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "366fe2f10c972dc2f7917c050ad14ea0c5c9cea6",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
