@@ -1,0 +1,22 @@
+api/package.json
+  h_6bbd00fe0a456a 9-11
+api/src/proto.js
+  h_6bbd00fe0a456a 176-191,206-208
+api/src/worker.js
+  h_6bbd00fe0a456a 524-529,531,542-545,560-561,563
+api/test/proto.test.js
+  h_6bbd00fe0a456a 93-110
+api/test/sync.test.js
+  h_6bbd00fe0a456a 356-391
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b29c9bdf03c2101ca72e9bcd8a73336655127446",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
