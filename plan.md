@@ -1,4 +1,4 @@
-# Nickel Note — Plan: Actual Budget backend rewritten for 100% Cloudflare free tier
+# Dollar Den — Plan: Actual Budget backend rewritten for 100% Cloudflare free tier
 
 Fork of `actualbudget/actual` (MIT). Goal: keep the Actual web client + envelope UX, replace `actual-server` with a Cloudflare-native backend that fits entirely in Workers Free + D1 Free + R2 Free + Pages Free.
 
@@ -34,7 +34,7 @@ Related assessment: `../everydollar-alternatives-assessment.md` §§6–7.
 
 Keep the Actual web client + sync protocol (`X-ACTUAL-SYNC-METHOD: simple`, `invalid-timestamp`/`clock-drift 5min` semantics). Replace the server:
 
-| Today | Nickel Note (Cloudflare) |
+| Today | Dollar Den (Cloudflare) |
 |---|---|
 | `account.sqlite` | Single shared D1 (`users, sessions, files, secrets-encrypted, api_keys`), indexed `tenantId/fileId`. No per-tenant DB (10-DB cap). |
 | `group-*.sqlite` changelog | D1 `messages(groupId, timestamp, content)` + `merkle_nodes`. Incremental only — never full-log read/write (2MB/50MB caps). Reuse 4MB client batches + `batch()`. |
@@ -70,7 +70,7 @@ Stock Actual has no cron. Cron (≤5 defs; realistic: one hourly `0 * * * *` fan
 
 ## 8. iOS
 
-All iOS paths require the sync server behind them: official PWA to Home Screen (supported today, offline-capable); official native iOS in beta (App Store, connects to own server); community SwiftUI (`BearTS/actual-budget-app` + widget/Intents). Nickel Note keeps protocol compat so existing clients work; a thin SwiftUI client can reuse the blind-blob + invite-code sync from keep-cooking.
+All iOS paths require the sync server behind them: official PWA to Home Screen (supported today, offline-capable); official native iOS in beta (App Store, connects to own server); community SwiftUI (`BearTS/actual-budget-app` + widget/Intents). Dollar Den keeps protocol compat so existing clients work; a thin SwiftUI client can reuse the blind-blob + invite-code sync from keep-cooking.
 
 ## 9. Bank providers (Cloudflare-safe subset)
 
@@ -97,7 +97,7 @@ Aggregator fallback stays second: US/CA SimpleFIN ($15/yr flat, ~daily refresh).
 
 ## 12. Build order (decided 2026-12-06 — plan only, no code yet)
 
-- Full native iOS build with sync, backend = the nickel-note Worker shim in this repo (not upstream `actual-server`, not local-only-first).
+- Full native iOS build with sync, backend = the dollarden Worker shim in this repo (not upstream `actual-server`, not local-only-first).
 - Phase 1 — Worker shim (`api/` only, do not touch `packages/`): Hono/plain Worker, D1 (`users, sessions, files, messages, merkle`) + R2 (`file-*.blob`), `POST /sync` protobuf compat + JWT sessions (bcrypt at login only), `wrangler.toml` + migrations + deploy README. Contract: unmodified upstream Actual web client syncs against it. Validate: `wrangler deploy --dry-run` + sync round-trip tests.
 - Phase 1.5 — First bank sync = email alerts (opt-in): port `tpaulshippy/actual-email-sync` to the shim instead of starting with aggregators. Single hourly cron fetches alert emails (Gmail API/IMAP creds in Worker env secrets) → regex parser engine (ported parsers: Fidelity first, then parser-template library) → stage in D1 (`email_parsers`, `transactions`, `transaction_flags` tables mirroring upstream `spending.db`) → dedup → insert via the shim's own `POST /sync` message path (never direct-SQLite writes; keeps changelog/merkle + E2E correct). LLM parser wizard stays BYO-key and runs on-demand outside the free-tier hot path, with parser CRUD/test UI living in the iOS/web client later. Adaptation is pre-authorized (same owner, MIT both sides) — port freely, upstream improvements back to `actual-email-sync` where they make sense standalone. Aggregator passthrough (SimpleFIN/Enable Banking) follows as the second sync source reusing the same stage → dedup → sync-insert pipeline.
 - Phase 2 — Native iOS app (`apps/ios/` only): SwiftUI iOS 17+, EveryDollar-style zero-based UX (monthly plan: income → assign every dollar → track → cover overspending), offline-first store, sign-in + sync against the shim, invite-code device enrollment + opaque E2E blobs mirroring `tpaulshippy/keep-cooking`. No PWA wrapper, no Electron, no changes to `api/` or `packages/`.
