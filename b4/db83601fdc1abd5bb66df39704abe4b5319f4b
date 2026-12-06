@@ -1,0 +1,14 @@
+upcoming-release-notes/dollarden-phase-1-5-email-sync.md
+  h_6bbd00fe0a456a 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b4db83601fdc1abd5bb66df39704abe4b5319f4b",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
