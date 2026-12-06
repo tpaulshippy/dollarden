@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS email_parsers (
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 CREATE INDEX IF NOT EXISTS idx_email_parsers_file ON email_parsers (file_id);
+-- One name per scope: per-file rows shadow same-name globals, so duplicate
+-- per-file names would parse/stage the same email twice. (SQLite treats NULL
+-- as distinct, so the shared global library is unaffected by this index.)
+CREATE UNIQUE INDEX IF NOT EXISTS idx_email_parsers_scope_name ON email_parsers (file_id, name);
 
 CREATE TABLE IF NOT EXISTS email_transactions (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -72,6 +76,8 @@ CREATE TABLE IF NOT EXISTS email_transactions (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_email_tx_idem ON email_transactions (file_id, idempotency_key);
 -- Dedup window lookups: scoped candidates, merchant compared in JS.
 CREATE INDEX IF NOT EXISTS idx_email_tx_dedup ON email_transactions (file_id, account, amount, transaction_date);
+-- Tick-start reclaim of stranded `syncing` claims (tick-wide, not file-scoped).
+CREATE INDEX IF NOT EXISTS idx_email_tx_syncing ON email_transactions (sync_state, claimed_at);
 -- Cron ready-row lookup: exact file + state + email probe (no full scan).
 CREATE INDEX IF NOT EXISTS idx_email_tx_ready ON email_transactions (file_id, sync_state, email_id);
 -- Posted -> authorization linking: same file, type, amount and card.

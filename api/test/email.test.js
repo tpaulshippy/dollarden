@@ -505,6 +505,29 @@ describe('stage -> sync-insert path (own POST /sync messages, never direct write
     assert.equal(n.n, 1);
   });
 
+  it('a crash between publish and finalize retries without duplicating', async () => {
+    const { env, groupId, stagedId } = await readyDb();
+    const first = await syncInsertStaged(env.DB, 'file1', groupId, stagedId);
+    assert.equal(first.inserted, true);
+    // Simulate the crash: envelope published and timestamp persisted, but
+    // the finalize UPDATE lost. The tick-start reclaim makes it ready again.
+    await env.DB.prepare(
+      `UPDATE email_transactions SET sync_state = 'ready', claimed_at = NULL WHERE id = ?`,
+    )
+      .bind(stagedId)
+      .run();
+    const retry = await syncInsertStaged(env.DB, 'file1', groupId, stagedId);
+    assert.equal(retry.inserted, true);
+    assert.equal(retry.messageTimestamp, first.messageTimestamp);
+    // Same timestamp reused: INSERT OR IGNORE collapsed, still one message.
+    const n = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM messages WHERE group_id = ?`,
+    )
+      .bind(emailGroupFor(groupId))
+      .first();
+    assert.equal(n.n, 1);
+  });
+
   it('minted timestamps stay ahead of the group maximum', async () => {
     const { env, groupId } = await readyDb();
     // A client message from the near future (inside the drift cap) sets the
@@ -568,7 +591,7 @@ describe('cron fan-out', () => {
     // not money movement until the posted charge arrives).
     const res = await handleEmailCron(env, {
       fetchEmails: async () => ({
-        emails: [{ emailId: 'gmail-1', ...FIDELITY_POSTED }],
+        emails: [{ emailId: 'gmail-1', to: 'me@x.com', ...FIDELITY_POSTED }],
       }),
     });
     assert.equal(res.files, 1);
@@ -589,7 +612,7 @@ describe('cron fan-out', () => {
 
   it('second identical tick stages nothing new (idempotent)', async () => {
     const env = await cronEnv();
-    const fetch = async () => ({ emails: [{ emailId: 'gmail-1', ...FIDELITY_POSTED }] });
+    const fetch = async () => ({ emails: [{ emailId: 'gmail-1', to: 'me@x.com', ...FIDELITY_POSTED }] });
     await handleEmailCron(env, { fetchEmails: fetch });
     const res = await handleEmailCron(env, { fetchEmails: fetch });
     assert.equal(res.staged, 0);
@@ -619,6 +642,7 @@ describe('cron fan-out', () => {
           emails: [
             {
               emailId: `gmail-${who}`,
+              to: who === 'a' ? 'a@x.com' : 'Someone Else <b@x.com>',
               from: FIDELITY_POSTED.from,
               subject: FIDELITY_POSTED.subject,
               body: who === 'a'
@@ -639,6 +663,22 @@ describe('cron fan-out', () => {
       ).bind(f).all();
       assert.deepEqual(rows.results.map(r => r.merchant), [merchant]);
     }
+  });
+
+  it('emails naming another mailbox are skipped, never staged', async () => {
+    const env = await cronEnv();
+    const res = await handleEmailCron(env, {
+      fetchEmails: async () => ({
+        emails: [{ emailId: 'gmail-x', to: 'someone-else@x.com', ...FIDELITY_POSTED }],
+      }),
+    });
+    assert.equal(res.staged, 0);
+    assert.equal(res.inserted, 0);
+    assert.equal(res.skipped, 1);
+    const n = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM email_transactions WHERE file_id = 'file1'`,
+    ).first();
+    assert.equal(n.n, 0);
   });
 
   it('accounts without a mailbox address are skipped loudly', async () => {
@@ -673,10 +713,11 @@ describe('cron fan-out', () => {
       ).bind(f, `${f}@x.com`).run();
     }
     const res = await handleEmailCron(env, {
-      fetchEmails: async (_ignored, { maxResults } = {}) => ({
+      fetchEmails: async (_ignored, { query, maxResults } = {}) => ({
         // 15 distinct postings per file; the tick cap is 20 total.
         emails: Array.from({ length: 15 }, (_, i) => ({
           emailId: `m-${i}-${Math.random()}`,
+          to: /to:(\S+)/.exec(query)?.[1] ?? 'f1@x.com',
           from: FIDELITY_POSTED.from,
           subject: FIDELITY_POSTED.subject,
           body: FIDELITY_POSTED.body.replace('AMAZON MKTPLACE', `SHOP ${i}`),
@@ -746,6 +787,15 @@ describe('seeded parser library', () => {
     // Other files still see the global.
     const others = await loadParsers(env.DB, 'file-other');
     assert.ok(others.some(p => p.name === 'fidelity_card' && p.file_id == null));
+    // A second per-file row with the same name is rejected by the UNIQUE
+    // scope index, so shadowing stays deterministic (first row wins).
+    await assert.rejects(async () => {
+      await env.DB.prepare(
+        `INSERT INTO email_parsers (file_id, name, from_pattern, subject_pattern, merchant_pattern, amount_pattern,
+          card_pattern, account_pattern, date_pattern, transaction_type, account, is_spending, matches_auth_on_card)
+         VALUES ('file9', 'custom', 'x', 'y', 'm', 'a', NULL, NULL, NULL, 'posted', NULL, 1, 0)`,
+      ).run();
+    }, /UNIQUE constraint failed/);
     // And one email stages once even when overlapping parsers match it.
     const r = await stageEmail(
       env.DB,
@@ -906,6 +956,19 @@ describe('/email/* routes + scheduled wiring', () => {
       (await post(JSON.stringify({ fileId: 'nope', gmailAddress: 'm@x.com' }))).status,
       400,
     );
+    // A crafted address that would alter the Gmail search is rejected, and
+    // disabling needs no mailbox at all.
+    assert.equal(
+      (await post(JSON.stringify({ fileId: 'budget1', gmailAddress: 'a@x.com OR in:anywhere' }))).status,
+      400,
+    );
+    assert.equal(
+      (await post(JSON.stringify({ fileId: 'budget1', gmailAddress: 'not-an-address' }))).status,
+      400,
+    );
+    const disable = await post(JSON.stringify({ fileId: 'budget1', enabled: false }));
+    assert.equal(disable.status, 200);
+    assert.equal((await disable.json()).data.enabled, false);
   });
 
   it('envelope-aware clients sync the :email group through POST /sync', async () => {
@@ -920,7 +983,7 @@ describe('/email/* routes + scheduled wiring', () => {
     );
     await handleEmailCron(env, {
       fetchEmails: async () => ({
-        emails: [{ emailId: 'gmail-1', ...FIDELITY_POSTED }],
+        emails: [{ emailId: 'gmail-1', to: 'me@x.com', ...FIDELITY_POSTED }],
       }),
     });
     // The file's own group syncs clean (no envelopes for unmodified clients).

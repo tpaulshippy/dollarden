@@ -25,7 +25,7 @@ import {
   verifyPassword,
 } from './auth.js';
 import { decodeSyncRequest, encodeSyncResponse } from './proto.js';
-import { getEmailStatus, handleEmailCron } from './email.js';
+import { emailGroupFor, getEmailStatus, handleEmailCron } from './email.js';
 import { resetGroup, syncMessages } from './sync.js';
 import {
   isValidFileId,
@@ -798,6 +798,9 @@ async function handleResetUserFile(req, env) {
     .run();
   if (groupId) {
     await resetGroup(env.DB, groupId);
+    // The :email side channel belongs to the same file: wipe it together, or
+    // bank-alert envelopes would survive the reset the user just asked for.
+    await resetGroup(env.DB, emailGroupFor(groupId));
   }
   return ok({});
 }
@@ -863,11 +866,20 @@ async function handleEmailOptIn(req, env) {
   }
   // Strict boolean: truthiness would treat `enabled: "false"` as opted in.
   if (typeof enabled !== 'boolean') return err('invalid-payload');
-  // The per-file mailbox is mandatory: without it the cron cannot scope the
-  // Gmail fetch to this file's mailbox (see handleEmailCron), so opt-in must
-  // name it.
-  if (typeof gmailAddress !== 'string' || gmailAddress.trim() === '') {
-    return err('invalid-payload');
+  // The per-file mailbox is mandatory when opting IN: without it the cron
+  // cannot scope the Gmail fetch to this file's mailbox (see handleEmailCron).
+  // Disabling needs no mailbox, so `{ fileId, enabled: false }` stays light.
+  // The address is validated as a single mailbox so a crafted value cannot
+  // alter the Gmail search query (see the tick fetch + To/Cc verification).
+  if (enabled) {
+    if (
+      typeof gmailAddress !== 'string' ||
+      !/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(
+        gmailAddress.trim(),
+      )
+    ) {
+      return err('invalid-payload');
+    }
   }
   const file = await getFile(env, fileId);
   // Unknown files are a client error (400), matching handleEmailStatus and

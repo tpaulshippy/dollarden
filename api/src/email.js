@@ -274,6 +274,7 @@ export async function fetchAlertEmails(
       emailId: full.id,
       from: headers.From ?? '',
       to: headers.To ?? '',
+      cc: headers.Cc ?? '',
       subject: headers.Subject ?? '',
       body: gmailBody(full.payload),
     });
@@ -518,6 +519,32 @@ export async function syncInsertStaged(db, fileId, groupId, stagedId) {
   if (row.transaction_type === 'authorization') {
     return fail('authorization');
   }
+  const emailGroup = emailGroupFor(groupId);
+  // Cheap indexed MAX so `since` stays a tight range scan, never a full log;
+  // its millis also floor the minted timestamp (monotonic group clock: the
+  // new timestamp is strictly greater than every existing message, so clients
+  // syncing `since` their maximum cannot miss it during drift/concurrency).
+  const maxRow = await db
+    .prepare(`SELECT MAX(timestamp) AS m FROM messages WHERE group_id = ?`)
+    .bind(emailGroup)
+    .first();
+  const since = maxRow?.m ?? ZERO_TIMESTAMP;
+  const maxMillis = maxRow?.m ? (parseTimestamp(maxRow.m)?.millis ?? 0) : 0;
+  // Idempotent publication: persist the minted timestamp BEFORE inserting.
+  // A crash between the insert and the finalize leaves a `syncing` row that
+  // the tick-start reclaim retries -- reusing the same timestamp, so the
+  // retry's INSERT OR IGNORE collapses instead of publishing the staged
+  // transaction a second time.
+  let msgTs = row.actual_message_timestamp ?? null;
+  if (!msgTs || !parseTimestamp(msgTs)) {
+    msgTs = mintServerTimestamp(Date.now(), maxMillis);
+    await db
+      .prepare(
+        `UPDATE email_transactions SET actual_message_timestamp = ? WHERE id = ? AND sync_state = 'syncing'`,
+      )
+      .bind(msgTs, stagedId)
+      .run();
+  }
   const envelope = JSON.stringify({
     type: 'email-transaction',
     version: 1,
@@ -531,18 +558,6 @@ export async function syncInsertStaged(db, fileId, groupId, stagedId) {
     transactionType: row.transaction_type,
     emailSubject: row.email_subject,
   });
-  // Cheap indexed MAX so `since` stays a tight range scan, never a full log;
-  // its millis also floor the minted timestamp (monotonic group clock: the
-  // new timestamp is strictly greater than the group maximum, so clients
-  // syncing `since` their maximum cannot miss it during drift/concurrency).
-  const emailGroup = emailGroupFor(groupId);
-  const maxRow = await db
-    .prepare(`SELECT MAX(timestamp) AS m FROM messages WHERE group_id = ?`)
-    .bind(emailGroup)
-    .first();
-  const since = maxRow?.m ?? ZERO_TIMESTAMP;
-  const maxMillis = maxRow?.m ? (parseTimestamp(maxRow.m)?.millis ?? 0) : 0;
-  const msgTs = mintServerTimestamp(Date.now(), maxMillis);
   const result = await syncMessages(
     db,
     [
@@ -612,9 +627,19 @@ export async function handleEmailCron(env, opts = {}) {
       query: `to:${acct.gmail_address} newer_than:2d`,
       maxResults: Math.min(emailBudget, MAX_EMAILS_PER_RUN),
     });
-    emailBudget -= emails.length;
+    // Mailbox verification (defense in depth): the Gmail `to:` query scopes
+    // server-side, but a crafted gmailAddress or a surprising Gmail match
+    // (Cc, group expansion) must not stage another mailbox's alerts here.
+    // Only emails naming this account's address in To/Cc are staged.
+    const addr = acct.gmail_address.toLowerCase();
+    const fetched = emails;
+    const mine = fetched.filter(e =>
+      `${e.to ?? ''} ${e.cc ?? ''}`.toLowerCase().includes(addr),
+    );
+    skipped += fetched.length - mine.length;
+    emailBudget -= fetched.length;
     const parsers = await loadParsers(env.DB, acct.file_id);
-    for (const email of emails) {
+    for (const email of mine) {
       const r = await stageEmail(env.DB, acct.file_id, email, parsers);
       staged += r.staged;
       skipped += r.skipped;

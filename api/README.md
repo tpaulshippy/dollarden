@@ -148,7 +148,7 @@ wrangler secret put JWT_SECRET
 ```bash
 cd api
 
-# Unit + round-trip tests (zero deps, node >= 22): 112 tests, exit 0
+# Unit + round-trip tests (zero deps, node >= 22): 116 tests, exit 0
 node --test test/*.test.js
 
 # Wire-compat against the real @actual-app/crdt protobuf implementation
@@ -244,8 +244,11 @@ Deliberate limits:
 - Email cron per tick: 1 enabled-accounts probe + 1 file lookup and 1 parser
   query per processed file, ≤20 Gmail fetches total (network wait, no CPU),
   indexed stage/dedup writes, ≤5 changelog inserts per email, one watermark
-  write per account. All D1 access is file-scoped over covering indexes
-  (ready/auth/flags/status probes); malformed parsers fail closed.
+  write per account per run. Per-file work is scoped over covering indexes
+  (ready/auth/flags/status probes); two queries are tick-wide by design --
+  the enabled-accounts probe (indexed) and the stranded-`syncing`-claim
+  reclaim (indexed on `(sync_state, claimed_at)`). Malformed parsers fail
+  closed.
 ```
 
 (Plan §4 target: `POST /sync` does verify-JWT → indexed `SELECT since` →

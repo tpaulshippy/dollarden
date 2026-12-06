@@ -10,8 +10,9 @@ export const SYNC_FORMAT_VERSION = 2;
 // in a dedicated per-file message group (`<groupId>:email`) so unmodified
 // clients syncing the file's own group never see opaque envelopes they would
 // fail to decode/apply. The envelope-aware (Phase 2) client syncs the
-// suffixed group explicitly through the same POST /sync path. Mirrored as
-// EMAIL_GROUP_SUFFIX in api/src/email.js -- keep the two identical.
+// suffixed group explicitly through the same POST /sync path.
+// `validation.js` is the single source of this suffix: `api/src/email.js`
+// imports and re-exports it, so there is no second copy to keep in sync.
 export const EMAIL_GROUP_SUFFIX = ':email';
 
 export function validateSyncedFile(groupId, keyId, currentFile) {
