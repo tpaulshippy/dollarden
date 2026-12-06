@@ -1,4 +1,4 @@
-# Nickel Note sync worker (Phase 1)
+# Dollar Den sync worker (Phase 1)
 
 Minimal Cloudflare Worker replacing `actual-server` for the free tier: one
 Worker + one D1 + one R2. The unmodified upstream Actual web client syncs
@@ -56,14 +56,14 @@ Prerequisites: a Cloudflare account + `wrangler` logged in (`wrangler login`).
 cd api
 
 # 1. Create the database and bucket (note the printed IDs/names)
-wrangler d1 create nickel-note
-wrangler r2 bucket create nickel-note-blobs
+wrangler d1 create dollarden
+wrangler r2 bucket create dollarden-blobs
 
 # 2. Point wrangler.toml at them: set database_id and bucket_name.
 
 # 3. Apply the schema (local first, then remote)
-wrangler d1 execute nickel-note --file migrations/0001_init.sql
-wrangler d1 execute nickel-note --remote --file migrations/0001_init.sql
+wrangler d1 execute dollarden --file migrations/0001_init.sql
+wrangler d1 execute dollarden --remote --file migrations/0001_init.sql
 
 # 4. Set the JWT signing secret (required -- /account/* 500s without it)
 wrangler secret put JWT_SECRET
@@ -84,8 +84,8 @@ the password.
 PR checks (`.github/workflows/nickel-note-api.yml`, job `test`) run the
 zero-dependency unit suite (`npm test --prefix api`) plus a
 `wrangler deploy --dry-run` bundle gate. Merging to `master` runs the `deploy`
-job: it resolves (creating on first run) the D1 `nickel-note` by name and
-injects `database_id`, idempotently creates the `nickel-note-blobs` R2 bucket,
+job: it resolves (creating on first run) the D1 `dollarden` by name and
+injects `database_id`, idempotently creates the `dollarden-blobs` R2 bucket,
 applies `migrations/*.sql` to the remote DB, then `wrangler deploy`s.
 
 Two repo secrets are required before the first deploy succeeds (repo
@@ -113,7 +113,7 @@ node --test test/*.test.js
 # Wire-compat against the real @actual-app/crdt protobuf implementation
 # (scratch install only -- never a dependency of api/):
 mkdir -p /tmp/crdt-check && cd /tmp/crdt-check && npm i @actual-app/crdt
-cd /path/to/nickel-note/api
+cd /path/to/dollarden/api
 NODE_PATH=/tmp/crdt-check/node_modules node --test test/*.test.js  # 31 tests
 
 # Static checks

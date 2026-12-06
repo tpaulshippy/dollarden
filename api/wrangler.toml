@@ -1,5 +1,5 @@
-# Nickel Note sync worker (Phase 1)
-name = "nickel-note-sync"
+# Dollar Den sync worker (Phase 1)
+name = "dollarden-sync"
 main = "src/worker.js"
 compatibility_date = "2025-10-01"
 
@@ -10,11 +10,11 @@ SESSION_TTL_SECONDS = "31536000"
 
 [[d1_databases]]
 binding = "DB"
-database_name = "nickel-note"
-# Fill in after `wrangler d1 create nickel-note` (see README.md).
+database_name = "dollarden"
+# Fill in after `wrangler d1 create dollarden` (see README.md).
 database_id = "00000000-0000-0000-0000-000000000000"
 
 [[r2_buckets]]
 binding = "BUDGET_BLOBS"
-# Fill in after `wrangler r2 bucket create nickel-note-blobs` (see README.md).
-bucket_name = "nickel-note-blobs"
+# Fill in after `wrangler r2 bucket create dollarden-blobs` (see README.md).
+bucket_name = "dollarden-blobs"

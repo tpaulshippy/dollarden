@@ -1,8 +1,8 @@
 {
-  "name": "nickel-note-sync",
+  "name": "dollarden-sync",
   "version": "0.1.0",
   "private": true,
-  "description": "Nickel Note Phase 1: minimal Cloudflare Worker shim replacing actual-server (sync + auth + file blobs on D1/R2).",
+  "description": "Dollar Den Phase 1: minimal Cloudflare Worker shim replacing actual-server (sync + auth + file blobs on D1/R2).",
   "type": "module",
   "scripts": {
     "test": "node --test test/*.test.js",

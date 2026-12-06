@@ -1,4 +1,4 @@
-// Nickel Note Phase 1 Worker -- thin Cloudflare shim replacing actual-server.
+// Dollar Den Phase 1 Worker -- thin Cloudflare shim replacing actual-server.
 // Route map mirrors upstream mounts (sync-server/src/app.ts):
 //   /sync/*   <- app-sync.ts   (protobuf sync, file blobs)
 //   /account/*<- app-account.js (password auth, sessions, prefs)

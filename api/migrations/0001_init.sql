@@ -1,4 +1,4 @@
--- Nickel Note Phase 1 D1 schema.
+-- Dollar Den Phase 1 D1 schema.
 -- Single shared database (D1 free tier caps at 10 DBs / 500MB each), so all
 -- tenants share these tables, isolated by user_id / group_id. Mirrors the
 -- state kept by actual-server's account.sqlite + per-group *.sqlite files:

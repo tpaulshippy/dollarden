@@ -1,4 +1,4 @@
-name: nickel-note-api
+name: dollarden-api
 
 on:
   pull_request:
@@ -51,7 +51,7 @@ jobs:
         working-directory: api
         run: |
           set -euo pipefail
-          DB_NAME="nickel-note"
+          DB_NAME="dollarden"
           LIST_JSON="$(npx -y wrangler d1 list --json)"
           DB_ID="$(echo "$LIST_JSON" | DB_NAME="$DB_NAME" node -e "
             let s = '';
@@ -95,15 +95,15 @@ jobs:
       - name: Ensure R2 bucket exists (idempotent)
         working-directory: api
         run: |
-          npx -y wrangler r2 bucket create nickel-note-blobs \
-            || echo "R2 bucket nickel-note-blobs already exists -- continuing."
+          npx -y wrangler r2 bucket create dollarden-blobs \
+            || echo "R2 bucket dollarden-blobs already exists -- continuing."
       - name: Apply D1 migrations to remote
         working-directory: api
         run: |
           set -euo pipefail
           for f in migrations/*.sql; do
-            echo "Applying $f to remote D1 nickel-note..."
-            npx -y wrangler d1 execute nickel-note --remote --file "$f"
+            echo "Applying $f to remote D1 dollarden..."
+            npx -y wrangler d1 execute dollarden --remote --file "$f"
           done
       - name: Manual step reminder -- JWT_SECRET is never set by CI
         run: |

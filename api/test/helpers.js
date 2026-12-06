@@ -133,7 +133,7 @@ export function makeEnv(overrides = {}) {
 }
 
 export function url(path) {
-  return `https://nickel-note.test${path}`;
+  return `https://dollarden.test${path}`;
 }
 
 export async function postJson(path, env, body, headers = {}) {
