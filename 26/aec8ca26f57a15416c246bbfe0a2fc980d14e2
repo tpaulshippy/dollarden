@@ -1,0 +1,50 @@
+api/test/sync.test.js
+  h_6bbd00fe0a456a 1-334
+api/src/validation.js
+  h_6bbd00fe0a456a 1-77
+api/test/auth.test.js
+  h_6bbd00fe0a456a 1-157
+api/src/worker.js
+  h_6bbd00fe0a456a 1-768
+api/src/proto.js
+  h_6bbd00fe0a456a 1-212
+api/test/proto.test.js
+  h_6bbd00fe0a456a 1-83
+api/test/proto-compat.test.js
+  h_6bbd00fe0a456a 1-98
+api/src/murmur.js
+  h_6bbd00fe0a456a 1-80
+api/README.md
+  h_6bbd00fe0a456a 1-121
+api/test/helpers.js
+  h_6bbd00fe0a456a 1-154
+api/wrangler.toml
+  h_6bbd00fe0a456a 1-20
+api/test/murmur.test.js
+  h_6bbd00fe0a456a 1-94
+upcoming-release-notes/nickel-note-phase-1-worker-shim.md
+  h_6bbd00fe0a456a 1-6
+api/migrations/0001_init.sql
+  h_6bbd00fe0a456a 1-69
+api/src/timestamp.js
+  h_6bbd00fe0a456a 1-54
+api/src/merkle.js
+  h_6bbd00fe0a456a 1-109
+api/src/auth.js
+  h_6bbd00fe0a456a 1-222
+api/package.json
+  h_6bbd00fe0a456a 1-14
+api/src/sync.js
+  h_6bbd00fe0a456a 1-130
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "26aec8ca26f57a15416c246bbfe0a2fc980d14e2",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
