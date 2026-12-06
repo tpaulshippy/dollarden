@@ -16,7 +16,7 @@
 // (SimpleFIN/Enable Banking reuse this stage->dedup->sync-insert pipeline
 // as the follow-up).
 
-import { syncMessages } from './sync.js';
+import { getMerkle, rebuildTrie, casMerkle, syncMessages } from './sync.js';
 import { parseTimestamp, timestampToString, ZERO_TIMESTAMP } from './timestamp.js';
 import { EMAIL_GROUP_SUFFIX } from './validation.js';
 
@@ -536,7 +536,11 @@ export async function syncInsertStaged(db, fileId, groupId, stagedId) {
   // retry's INSERT OR IGNORE collapses instead of publishing the staged
   // transaction a second time.
   let msgTs = row.actual_message_timestamp ?? null;
-  if (!msgTs || !parseTimestamp(msgTs)) {
+  // Retry of a crashed attempt (timestamp persisted, finalize lost): reuse
+  // the same timestamp so the insert collapses instead of duplicating, and
+  // repair the trie from committed rows below (see reusedTimestamp).
+  const reusedTimestamp = !!(msgTs && parseTimestamp(msgTs));
+  if (!reusedTimestamp) {
     msgTs = mintServerTimestamp(Date.now(), maxMillis);
     await db
       .prepare(
@@ -571,6 +575,25 @@ export async function syncInsertStaged(db, fileId, groupId, stagedId) {
     emailGroup,
   );
   if (result.error) return fail(result.error);
+  if (reusedTimestamp) {
+    // Crash-retry repair: the message row was already committed by the dead
+    // attempt, so the insert above skipped it -- but the trie may predate the
+    // commit (death between batch commit and CAS). The persisted timestamp
+    // alone cannot tell those cases apart, so rebuild from the committed
+    // rows (the truth) instead of trusting the incremental trie.
+    let ok = false;
+    for (let i = 0; i < 3 && !ok; i++) {
+      const latest = await getMerkle(db, emailGroup);
+      const rebuilt = await rebuildTrie(db, emailGroup);
+      ok = await casMerkle(
+        db,
+        emailGroup,
+        JSON.stringify(latest),
+        JSON.stringify(rebuilt),
+      );
+    }
+    if (!ok) return fail('merkle-conflict');
+  }
   await db
     .prepare(
       `UPDATE email_transactions SET sync_state = 'synced', actual_message_timestamp = ? WHERE id = ? AND sync_state = 'syncing'`,

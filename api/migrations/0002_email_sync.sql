@@ -37,10 +37,11 @@ CREATE TABLE IF NOT EXISTS email_parsers (
   matches_auth_on_card INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
-CREATE INDEX IF NOT EXISTS idx_email_parsers_file ON email_parsers (file_id);
 -- One name per scope: per-file rows shadow same-name globals, so duplicate
 -- per-file names would parse/stage the same email twice. (SQLite treats NULL
 -- as distinct, so the shared global library is unaffected by this index.)
+-- Its leftmost column also serves every file_id lookup, so no single-column
+-- index is needed.
 CREATE UNIQUE INDEX IF NOT EXISTS idx_email_parsers_scope_name ON email_parsers (file_id, name);
 
 CREATE TABLE IF NOT EXISTS email_transactions (

@@ -870,7 +870,10 @@ async function handleEmailOptIn(req, env) {
   // cannot scope the Gmail fetch to this file's mailbox (see handleEmailCron).
   // Disabling needs no mailbox, so `{ fileId, enabled: false }` stays light.
   // The address is validated as a single mailbox so a crafted value cannot
-  // alter the Gmail search query (see the tick fetch + To/Cc verification).
+  // alter the Gmail search query (see the tick fetch + To/Cc verification),
+  // and the TRIMMED value is stored: a padded ' me@x.com' would otherwise
+  // never match the cron's To/Cc check and the file would stage nothing.
+  let mailbox = null;
   if (enabled) {
     if (
       typeof gmailAddress !== 'string' ||
@@ -880,6 +883,7 @@ async function handleEmailOptIn(req, env) {
     ) {
       return err('invalid-payload');
     }
+    mailbox = gmailAddress.trim();
   }
   const file = await getFile(env, fileId);
   // Unknown files are a client error (400), matching handleEmailStatus and
@@ -887,13 +891,15 @@ async function handleEmailOptIn(req, env) {
   if (!file) return err('file-not-found', 400);
   const access = fileAccessError(file, session.user_id);
   if (access) return new Response(access, { status: 403 });
+  // Bind null (not the unvalidated input) on the disable path so a disable
+  // request can never overwrite the stored mailbox; COALESCE then keeps it.
   await env.DB.prepare(
     `INSERT INTO email_accounts (file_id, enabled, gmail_address)
      VALUES (?, ?, ?)
      ON CONFLICT (file_id) DO UPDATE SET enabled = excluded.enabled,
        gmail_address = COALESCE(excluded.gmail_address, email_accounts.gmail_address)`,
   )
-    .bind(fileId, enabled ? 1 : 0, gmailAddress)
+    .bind(fileId, enabled ? 1 : 0, mailbox)
     .run();
   return ok(await getEmailStatus(env.DB, fileId));
 }

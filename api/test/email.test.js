@@ -554,6 +554,29 @@ describe('stage -> sync-insert path (own POST /sync messages, never direct write
     assert.ok(res.messageTimestamp > future);
   });
 
+  it('a retry after a trie-losing crash rebuilds the trie', async () => {
+    const { env, groupId, stagedId } = await readyDb();
+    const first = await syncInsertStaged(env.DB, 'file1', groupId, stagedId);
+    assert.equal(first.inserted, true);
+    // Crash between batch commit and CAS, then a tick restart: the message
+    // row is committed but the trie predates it. Simulate by wiping the trie
+    // and rewinding the row to ready (timestamp persisted).
+    await env.DB.prepare(
+      `UPDATE merkle_nodes SET merkle = '{}' WHERE group_id = ?`,
+    ).bind(emailGroupFor(groupId)).run();
+    await env.DB.prepare(
+      `UPDATE email_transactions SET sync_state = 'ready', claimed_at = NULL WHERE id = ?`,
+    ).bind(stagedId).run();
+    const retry = await syncInsertStaged(env.DB, 'file1', groupId, stagedId);
+    assert.equal(retry.inserted, true);
+    assert.equal(retry.messageTimestamp, first.messageTimestamp);
+    // Rebuilt from committed rows: the trie contains the message again.
+    const res = await syncMessages(env.DB, [], ZERO_TIMESTAMP, emailGroupFor(groupId));
+    assert.equal(res.newMessages.length, 1);
+    const { diff, emptyTrie } = await import('../src/merkle.js');
+    assert.equal(typeof diff(res.trie, emptyTrie()), 'number');
+  });
+
   it('server timestamps validate and sort after ZERO_TIMESTAMP', () => {
     const ts = mintServerTimestamp();
     assert.ok(parseTimestamp(ts));
@@ -823,6 +846,17 @@ describe('seeded parser library', () => {
     );
   });
 
+  it('parser lookups ride the UNIQUE scope index (no redundant index)', async () => {
+    const env = makeEnv();
+    const idx = await env.DB.prepare(
+      `SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'email_parsers' ORDER BY name`,
+    ).all();
+    assert.deepEqual(
+      idx.results.map(r => r.name),
+      ['idx_email_parsers_scope_name'],
+    );
+  });
+
   it('replaying the migration never duplicates the seeded parsers', async () => {
     const { MIGRATION_SQL_0002 } = await import('./helpers.js');
     const env = makeEnv();
@@ -969,6 +1003,21 @@ describe('/email/* routes + scheduled wiring', () => {
     const disable = await post(JSON.stringify({ fileId: 'budget1', enabled: false }));
     assert.equal(disable.status, 200);
     assert.equal((await disable.json()).data.enabled, false);
+    // Padded addresses are stored trimmed, or the cron's To/Cc check would
+    // never match and the file would stage nothing.
+    const padded = await post(JSON.stringify({ fileId: 'budget1', gmailAddress: '  me@x.com  ' }));
+    assert.equal(padded.status, 200);
+    assert.equal(
+      (await env.DB.prepare(`SELECT gmail_address AS a FROM email_accounts WHERE file_id = 'budget1'`).first()).a,
+      'me@x.com',
+    );
+    // Disabling with garbage input keeps the stored mailbox (binds null).
+    const disableGarbage = await post(JSON.stringify({ fileId: 'budget1', enabled: false, gmailAddress: 'not-an-address' }));
+    assert.equal(disableGarbage.status, 200);
+    assert.equal(
+      (await env.DB.prepare(`SELECT gmail_address AS a FROM email_accounts WHERE file_id = 'budget1'`).first()).a,
+      'me@x.com',
+    );
   });
 
   it('envelope-aware clients sync the :email group through POST /sync', async () => {
