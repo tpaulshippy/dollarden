@@ -353,6 +353,64 @@ describe('sync round-trip', () => {
     assert.equal(res.status, 200);
   });
 
+  it('R2 failure after the metadata update compensates the row', async () => {
+    const { env, token } = await setup();
+    const up = await uploadFile(env, token);
+    assert.equal(up.status, 200);
+    const groupId = (await up.json()).data.groupId;
+    // Fail the blob write: the guarded metadata UPDATE already committed, so
+    // the handler must roll the row back instead of pointing at stale bytes.
+    env.BUDGET_BLOBS.put = async () => {
+      throw new Error('R2 down');
+    };
+    const res = await handleRequest(
+      new Request(url('/sync/upload-user-file'), {
+        method: 'POST',
+        headers: {
+          'X-ACTUAL-TOKEN': token,
+          'X-ACTUAL-FILE-ID': 'budget1',
+          'X-ACTUAL-GROUP-ID': groupId,
+          'X-ACTUAL-NAME': encodeURIComponent('Changed'),
+          'Content-Type': 'application/encrypted-file',
+        },
+        body: new Uint8Array([7, 7, 7]),
+      }),
+      env,
+    );
+    assert.equal(res.status, 500);
+    const row = await env.DB.prepare(`SELECT * FROM files WHERE id = 'budget1'`).first();
+    assert.equal(row.group_id, groupId);
+    assert.equal(row.name, 'My Budget');
+    assert.deepEqual(
+      (await env.BUDGET_BLOBS.get('files/budget1.blob')).bytes,
+      new Uint8Array([1, 2, 3]),
+    );
+  });
+
+  it('R2 failure on resurrection restores the tombstone', async () => {
+    const { env, token } = await setup();
+    const up = await uploadFile(env, token);
+    assert.equal(up.status, 200);
+    const oldGroup = (await up.json()).data.groupId;
+    await postJson('/sync/delete-user-file', env, {
+      token,
+      fileId: 'budget1',
+    });
+    env.BUDGET_BLOBS.put = async () => {
+      throw new Error('R2 down');
+    };
+    const res = await uploadFile(env, token);
+    assert.equal(res.status, 500);
+    // Claim rolled back: still a tombstone on the old group, blob untouched.
+    const row = await env.DB.prepare(`SELECT * FROM files WHERE id = 'budget1'`).first();
+    assert.equal(row.deleted, 1);
+    assert.equal(row.group_id, oldGroup);
+    assert.deepEqual(
+      (await env.BUDGET_BLOBS.get('files/budget1.blob')).bytes,
+      new Uint8Array([1, 2, 3]),
+    );
+  });
+
   it('concurrent re-uploads of a deleted file converge on one group', async () => {
     const { env, token } = await setup();
     const up = await uploadFile(env, token);

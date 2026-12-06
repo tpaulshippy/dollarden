@@ -548,6 +548,23 @@ async function handleUploadUserFile(req, env) {
         await env.BUDGET_BLOBS.put(r2Key(fileId), bytes);
       } catch (e) {
         console.log('Error writing file', e);
+        // Compensation: the claim above already committed, so roll the row
+        // back to its pre-upload state instead of leaving a live file
+        // pointing at the tombstone's stale bytes. The retry then behaves
+        // like a first attempt.
+        await env.DB.prepare(
+          `UPDATE files SET group_id = ?, sync_version = ?, name = ?,
+           encrypt_meta = ?, encrypt_key_id = ?, deleted = 1 WHERE id = ?`,
+        )
+          .bind(
+            currentFile.groupId,
+            currentFile.syncVersion,
+            currentFile.name,
+            currentFile.encryptMeta,
+            currentFile.encryptKeyId,
+            fileId,
+          )
+          .run();
         return json({ status: 'error' }, 500);
       }
     }
@@ -579,7 +596,10 @@ async function handleUploadUserFile(req, env) {
   // under a groupId the client can never use (list/download/sync all treat
   // tombstones as missing). The blob write runs AFTER the guarded UPDATEs so
   // the guard covers the bytes too -- a tombstoned file's blob is never
-  // overwritten (same rule as the resurrection claim above).
+  // overwritten (same rule as the resurrection claim above). The put runs
+  // after the guarded UPDATE because only a committed row may gain bytes;
+  // if the put then fails, the row is compensated below instead of pointing
+  // at stale bytes.
   const updated = await env.DB.prepare(
     'UPDATE files SET sync_version = ?, encrypt_meta = ?, encrypt_key_id = ?, name = ? WHERE id = ? AND deleted = 0',
   )
@@ -598,6 +618,22 @@ async function handleUploadUserFile(req, env) {
     await env.BUDGET_BLOBS.put(r2Key(fileId), bytes);
   } catch (e) {
     console.log('Error writing file', e);
+    // Compensation: the guarded UPDATE above already committed, so roll the
+    // row back to its pre-upload values instead of leaving it pointing at
+    // the previous blob. The retry then behaves like a first attempt.
+    await env.DB.prepare(
+      `UPDATE files SET group_id = ?, sync_version = ?, encrypt_meta = ?,
+       encrypt_key_id = ?, name = ? WHERE id = ?`,
+    )
+      .bind(
+        currentFile.groupId,
+        currentFile.syncVersion,
+        currentFile.encryptMeta,
+        currentFile.encryptKeyId,
+        currentFile.name,
+        fileId,
+      )
+      .run();
     return json({ status: 'error' }, 500);
   }
   return ok({ groupId });
