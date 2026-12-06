@@ -14,10 +14,13 @@ import Security
 /// - New devices join via a short-lived invite code / QR carrying the wrapped
 ///   key; the shim relays the ciphertext without being able to read it.
 /// - Rotation keeps depth-1 versioning: `rotateFileKey(fileID:)` retains the
-///   superseded key under `fileID + ".prev"` and `open` tries the current key
-///   first, then `.prev`. Only one previous generation is kept — ciphertext
-///   sealed two rotations ago is intentionally unrecoverable, so readers must
-///   re-seal (or re-pull from the server relay) within one rotation window.
+///   superseded key under a *distinct Keychain service*
+///   (`"den.dollar.e2e.prev"`, `account == fileID`) and `open` tries the
+///   current key first, then the retained previous key. The `.prev`/`.rotating`
+///   suffixes never live in the main service, so no username can collide with
+///   them. Only one previous generation is kept — ciphertext sealed two
+///   rotations ago is intentionally unrecoverable, so readers must re-seal
+///   (or re-pull from the server relay) within one rotation window.
 public enum E2EKeyManager {
   public enum KeyError: Error, Equatable {
     case generationFailed
@@ -27,6 +30,12 @@ public enum E2EKeyManager {
   }
 
   private static let service = "den.dollar.e2e"
+
+  /// Distinct service for rotation-versioned entries. Versioned accounts
+  /// (`account == fileID` for the previous key, `fileID + ".staging"` for the
+  /// in-flight rotation copy) live here — never in `service` — so a fileID
+  /// that happens to end in `.prev`/`.rotating` can never collide with them.
+  private static let versionService = "den.dollar.e2e.prev"
 
   /// Map a raw Keychain status to the matching `KeyError`.
   /// Pure function — unit-tested without touching the Keychain.
@@ -86,10 +95,12 @@ public enum E2EKeyManager {
       return try ChaChaPoly.open(box, using: currentKey)
     } catch let openError {
       // Depth-1 fallback: ciphertext sealed before the latest rotation still
-      // opens with the retained `.prev` key. When no previous key exists,
-      // surface the original open failure (not a misleading `.prev` lookup).
+      // opens with the retained previous key (distinct `versionService`, so
+      // the lookup can never hit another file's live key). When no previous
+      // key exists, surface the original open failure (not a misleading
+      // versioned-lookup miss).
       do {
-        let prevKey = try loadFileKey(fileID: previousKeyID(for: fileID))
+        let prevKey = try loadVersionedKey(fileID: fileID)
         return try ChaChaPoly.open(box, using: prevKey)
       } catch let prevLoad as KeyError where prevLoad == .notFound {
         throw openError
@@ -135,14 +146,23 @@ public enum E2EKeyManager {
     try storeRaw(raw, fileID: fileID)
   }
 
-  /// Previous-generation account for `fileID` (depth-1 rotation retention).
-  static func previousKeyID(for fileID: String) -> String { fileID + ".prev" }
+  /// Previous-generation key for `fileID`, kept under the distinct
+  /// `versionService` (depth-1 rotation retention). Throws `.notFound` when
+  /// no rotation has been retained.
+  static func loadVersionedKey(fileID: String) throws -> SymmetricKey {
+    guard let data = loadRawIfPresent(fileID: fileID, serviceName: versionService) else {
+      throw KeyError.notFound
+    }
+    return SymmetricKey(data: data)
+  }
 
-  /// Raw-data store used for both current and versioned (`.prev`) entries.
-  private static func storeRaw(_ raw: Data, fileID: String) throws {
+  /// Raw-data store used for current, staged, and versioned entries alike.
+  /// `serviceName` selects the namespace; callers keep user fileIDs in
+  /// `service` and rotation state in `versionService`.
+  private static func storeRaw(_ raw: Data, fileID: String, serviceName: String = service) throws {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
+      kSecAttrService as String: serviceName,
       kSecAttrAccount as String: fileID,
       kSecValueData as String: raw,
       // Symmetric key material is stored as a Keychain generic password.
@@ -153,10 +173,10 @@ public enum E2EKeyManager {
   }
 
   /// Raw-data load returning `nil` instead of throwing when the entry is absent.
-  private static func loadRawIfPresent(fileID: String) -> Data? {
+  private static func loadRawIfPresent(fileID: String, serviceName: String = service) -> Data? {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
+      kSecAttrService as String: serviceName,
       kSecAttrAccount as String: fileID,
       kSecReturnData as String: true,
       kSecMatchLimit as String: kSecMatchLimitOne,
@@ -171,13 +191,14 @@ public enum E2EKeyManager {
   /// Replace the file key for `fileID` with a freshly generated one.
   /// This is the only path that overwrites an existing entry.
   ///
-  /// Depth-1 versioning: the superseded key is retained under
-  /// `fileID + ".prev"` so ciphertext sealed before the rotation still opens
-  /// (see `open`). A second rotation discards the older generation.
+  /// Depth-1 versioning: the superseded key is retained under the distinct
+  /// `versionService` (`account == fileID`) so ciphertext sealed before the
+  /// rotation still opens (see `open`). A second rotation discards the older
+  /// generation.
   ///
-  /// Atomicity: the new key is staged under a temporary account and proven
-  /// writable *before* the current entry is touched, so a failed `SecItemAdd`
-  /// can never leave `fileID` keyless.
+  /// Atomicity: the new key is staged under a temporary versioned-service
+  /// account and proven writable *before* the current entry is touched, so a
+  /// failed `SecItemAdd` can never leave `fileID` keyless.
   @discardableResult
   public static func rotateFileKey(fileID: String) throws -> SymmetricKey {
     var bytes = [UInt8](repeating: 0, count: 32)
@@ -186,34 +207,36 @@ public enum E2EKeyManager {
     }
     let key = SymmetricKey(data: bytes)
     let newRaw = Data(bytes)
-    let stagingID = fileID + ".rotating"
-    let prevID = previousKeyID(for: fileID)
+    // Staging + retained keys live in `versionService`, where no user fileID
+    // ever appears — suffixed accounts here cannot collide with real fileIDs.
+    let stagingID = fileID + ".staging"
 
     // 1. Stage the new key under a temporary account. If the Keychain refuses
-    //    the write, `fileID` (and `.prev`) are untouched.
-    deleteFileKey(fileID: stagingID)
+    //    the write, `fileID` (and the retained previous key) are untouched.
+    deleteVersionedAccount(stagingID)
     do {
-      try storeRaw(newRaw, fileID: stagingID)
+      try storeRaw(newRaw, fileID: stagingID, serviceName: versionService)
     } catch {
-      deleteFileKey(fileID: stagingID)
+      deleteVersionedAccount(stagingID)
       throw error
     }
 
-    // 2. Move the current key to `.prev` (depth-1: the older `.prev`, if any,
-    //    is discarded here). Failure still leaves the live key in place.
+    // 2. Move the current key to the versioned service (depth-1: the older
+    //    retained key, if any, is discarded here). Failure still leaves the
+    //    live key in place.
     var stashedPrev = false
     if let oldRaw = loadRawIfPresent(fileID: fileID) {
-      deleteFileKey(fileID: prevID)
+      deleteVersionedAccount(fileID)
       let prevQuery: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
-        kSecAttrService as String: service,
-        kSecAttrAccount as String: prevID,
+        kSecAttrService as String: versionService,
+        kSecAttrAccount as String: fileID,
         kSecValueData as String: oldRaw,
         kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
       ]
       let prevStatus = SecItemAdd(prevQuery as CFDictionary, nil)
       guard prevStatus == errSecSuccess else {
-        deleteFileKey(fileID: stagingID)
+        deleteVersionedAccount(stagingID)
         throw mapStatus(prevStatus)
       }
       stashedPrev = true
@@ -236,32 +259,53 @@ public enum E2EKeyManager {
       do {
         try storeRaw(newRaw, fileID: fileID)
       } catch {
-        // Roll back the `.prev` move (only if this rotation created it) so a
-        // failed rotation changes nothing.
-        if stashedPrev { deleteFileKey(fileID: prevID) }
-        deleteFileKey(fileID: stagingID)
+        // Roll back the retained-key move (only if this rotation created it)
+        // so a failed rotation changes nothing.
+        if stashedPrev { deleteVersionedAccount(fileID) }
+        deleteVersionedAccount(stagingID)
         throw error
       }
     default:
-      deleteFileKey(fileID: stagingID)
+      deleteVersionedAccount(stagingID)
       throw mapStatus(updateStatus)
     }
 
     // 4. Rotation committed — drop the staging copy.
-    deleteFileKey(fileID: stagingID)
+    deleteVersionedAccount(stagingID)
     return key
   }
 
-  /// Delete the file key for `fileID`, including the retained `.prev`
-  /// generation and any leftover staging entry. Used for test cleanup.
+  /// Delete a single account from the versioned service.
+  private static func deleteVersionedAccount(_ account: String) {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: versionService,
+      kSecAttrAccount as String: account,
+    ]
+    SecItemDelete(query as CFDictionary)
+  }
+
+  /// Delete the file key for `fileID`, including the retained previous
+  /// generation and any leftover staging entry. Also removes legacy
+  /// suffixed accounts from the main service (pre-namespace-split rotations).
+  /// Used for test cleanup.
   static func deleteFileKey(fileID: String) {
-    for account in [fileID, previousKeyID(for: fileID), fileID + ".rotating"] {
+    let mainQuery: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: fileID,
+    ]
+    SecItemDelete(mainQuery as CFDictionary)
+    // Legacy hygiene: suffixed accounts from before the namespace split.
+    for legacy in [fileID + ".prev", fileID + ".rotating"] {
       let query: [String: Any] = [
         kSecClass as String: kSecClassGenericPassword,
         kSecAttrService as String: service,
-        kSecAttrAccount as String: account,
+        kSecAttrAccount as String: legacy,
       ]
       SecItemDelete(query as CFDictionary)
     }
+    deleteVersionedAccount(fileID)
+    deleteVersionedAccount(fileID + ".staging")
   }
 }

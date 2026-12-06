@@ -58,11 +58,11 @@ without editing code, in priority order:
    `DOLLAR_DEN_SHIM_URL=https://dollar-den.<you>.workers.dev`
 2. `Info.plist` key `DollarDenShimURL` (for the .xcodeproj/.xcconfig wrapper
    when one is added).
-3. Fallback: `http://localhost:5006` (local `wrangler dev`) — **`#if DEBUG`
-   only** (`Config.shimBaseURL`). Release builds have no fallback: without
-   the environment variable or the `Info.plist` key they trap with a
-   `preconditionFailure` telling you to set one, so the localhost URL can
-   never ship to production.
+3. Fallback: `http://localhost:5006` (local `wrangler dev`) — only the
+   implicit localhost fallback is `#if DEBUG`-only (`Config.shimBaseURL`).
+   An explicit localhost URL set via the environment variable or the
+   `Info.plist` key is still honored in Release. Without either setting,
+   Release builds trap with a `preconditionFailure` telling you to set one.
 
 ## Enroll a device (E2E) — prototype, not functional yet
 
