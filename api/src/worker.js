@@ -12,12 +12,11 @@
 // JWT, runs indexed D1 SELECT-since + batched INSERTs, and touches R2.
 
 import {
-  checkRateLimit,
+  consumeRateLimit,
   getRequestToken,
   getSession,
   hashPassword,
   isValidPassword,
-  recordAuthFailure,
   recordAuthSuccess,
   signToken,
   TOKEN_TTL_SECONDS_DEFAULT,
@@ -91,7 +90,14 @@ async function readJson(req) {
   if (text.length > MAX_JSON_BYTES) return { tooLarge: true };
   if (!text) return { body: {} };
   try {
-    return { body: JSON.parse(text) };
+    const body = JSON.parse(text);
+    // JSON `null` (or a number/string/array) must not reach handlers: they
+    // dereference `body.password` etc., which turned malformed input into a
+    // 500. Only plain objects are valid request bodies.
+    if (!body || typeof body !== 'object' || Array.isArray(body)) {
+      return { invalid: true };
+    }
+    return { body };
   } catch {
     return { invalid: true };
   }
@@ -197,28 +203,31 @@ async function issueSession(env, userId) {
 async function handleBootstrap(req, env) {
   if (!getJwtSecret(env)) return err('server-misconfigured', 500);
   const ip = clientIp(req);
-  if (!checkRateLimit(`bootstrap:${ip}`)) return tooManyRequests();
+  if (!consumeRateLimit(`bootstrap:${ip}`)) return tooManyRequests();
   const { body, invalid, tooLarge } = await readJson(req);
   if (invalid || tooLarge) {
-    recordAuthFailure(`bootstrap:${ip}`);
     return err('invalid-login-settings');
   }
+  // Fast path; the INSERT below is conditional on the table being empty, so
+  // concurrent first requests cannot create two users (single statement =
+  // atomic claim, no check-then-insert race).
   if (await isBootstrapped(env.DB)) {
-    recordAuthFailure(`bootstrap:${ip}`);
     return err('already-bootstrapped');
   }
   if (!isValidPassword(body.password)) {
-    recordAuthFailure(`bootstrap:${ip}`);
     return err('invalid-password');
   }
   const userId = crypto.randomUUID();
   const passwordHash = await hashPassword(body.password);
-  await env.DB.batch([
-    env.DB.prepare(
-      `INSERT INTO users (id, user_name, display_name, password_hash, role, enabled, owner)
-       VALUES (?, '', '', ?, 'ADMIN', 1, 1)`,
-    ).bind(userId, passwordHash),
-  ]);
+  const claimed = await env.DB.prepare(
+    `INSERT INTO users (id, user_name, display_name, password_hash, role, enabled, owner)
+     SELECT ?, '', '', ?, 'ADMIN', 1, 1 WHERE NOT EXISTS (SELECT 1 FROM users)`,
+  )
+    .bind(userId, passwordHash)
+    .run();
+  if (claimed.meta.changes !== 1) {
+    return err('already-bootstrapped');
+  }
   const token = await issueSession(env, userId);
   recordAuthSuccess(`bootstrap:${ip}`);
   metrics.authLogins += 1;
@@ -228,14 +237,12 @@ async function handleBootstrap(req, env) {
 async function handleLogin(req, env) {
   if (!getJwtSecret(env)) return err('server-misconfigured', 500);
   const ip = clientIp(req);
-  if (!checkRateLimit(`login:${ip}`)) return tooManyRequests();
+  if (!consumeRateLimit(`login:${ip}`)) return tooManyRequests();
   const { body, invalid, tooLarge } = await readJson(req);
   if (invalid || tooLarge) {
-    recordAuthFailure(`login:${ip}`);
     return err('invalid-password');
   }
   const fail = () => {
-    recordAuthFailure(`login:${ip}`);
     return err('invalid-password');
   };
   if (!isValidPassword(body.password)) return fail();
@@ -249,8 +256,8 @@ async function handleLogin(req, env) {
 }
 
 async function handleLogout(req, env) {
-  const { body, invalid } = await readJson(req);
-  if (invalid) return err('invalid-token');
+  const { body, invalid, tooLarge } = await readJson(req);
+  if (invalid || tooLarge) return err('invalid-token');
   const token = extractToken(req, body);
   if (typeof token !== 'string' || !token) return err('invalid-token');
   await env.DB.prepare('DELETE FROM sessions WHERE token = ?')
@@ -260,6 +267,11 @@ async function handleLogout(req, env) {
 }
 
 async function handleChangePassword(req, env) {
+  const ip = clientIp(req);
+  // Guessing the current password with a valid session is otherwise
+  // unlimited: same failure budget as login (upstream throttles login;
+  // change-password gets the identical per-IP window here).
+  if (!consumeRateLimit(`change-password:${ip}`)) return tooManyRequests();
   const { body, invalid, tooLarge } = await readJson(req);
   if (invalid || tooLarge) return err('invalid-password');
   const { session, response } = await requireSession(req, env, body);
@@ -283,6 +295,7 @@ async function handleChangePassword(req, env) {
       "DELETE FROM sessions WHERE user_id = ? AND auth_method = 'password'",
     ).bind(user.id),
   ]);
+  recordAuthSuccess(`change-password:${ip}`);
   return ok({});
 }
 
@@ -309,8 +322,8 @@ async function handleValidate(req, env) {
 }
 
 async function handleServerPrefs(req, env) {
-  const { body, invalid } = await readJson(req);
-  if (invalid) return err('invalid-prefs');
+  const { body, invalid, tooLarge } = await readJson(req);
+  if (invalid || tooLarge) return err('invalid-prefs');
   const { session, response } = await requireSession(req, env, body);
   if (!session) return response;
   const prefs = body.prefs;
@@ -326,8 +339,12 @@ async function handleServerPrefs(req, env) {
 
 // --- /sync/* ---
 
-async function getFile(env, fileId) {
-  const row = await env.DB.prepare('SELECT * FROM files WHERE id = ?')
+async function getFile(env, fileId, { includeDeleted = false } = {}) {
+  const row = await env.DB.prepare(
+    includeDeleted
+      ? 'SELECT * FROM files WHERE id = ?'
+      : 'SELECT * FROM files WHERE id = ? AND deleted = 0',
+  )
     .bind(fileId)
     .first();
   return rowToFile(row);
@@ -460,15 +477,22 @@ async function handleUploadUserFile(req, env) {
   const { bytes, tooLarge } = await readBytes(req);
   if (tooLarge) return new Response('file-too-large', { status: 413 });
 
-  let currentFile = await getFile(env, fileId);
+  // Soft-deleted rows are invisible everywhere else, but upload must still
+  // see them: re-uploading a deleted fileId resurrects it (and a blind
+  // INSERT would violate the files PK). Resurrection always mints a fresh
+  // group -- the tombstoned group and its changelog stay untouched.
+  let currentFile = await getFile(env, fileId, { includeDeleted: true });
+  const resurrecting = currentFile && currentFile.deleted ? true : false;
   if (currentFile) {
     const access = fileAccessError(currentFile, session.user_id);
     if (access) return new Response(access, { status: 403 });
   }
 
-  const validationError = validateUploadedFile(groupId, keyId, currentFile);
-  if (validationError) {
-    return new Response(validationError, { status: 400 });
+  if (!resurrecting) {
+    const validationError = validateUploadedFile(groupId, keyId, currentFile);
+    if (validationError) {
+      return new Response(validationError, { status: 400 });
+    }
   }
 
   try {
@@ -478,22 +502,39 @@ async function handleUploadUserFile(req, env) {
     return json({ status: 'error' }, 500);
   }
 
-  if (!currentFile) {
+  if (!currentFile || resurrecting) {
     const newGroupId = crypto.randomUUID();
     groupId = newGroupId;
-    await env.DB.prepare(
-      `INSERT INTO files (id, group_id, sync_version, name, encrypt_meta, owner)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-    )
-      .bind(
-        fileId,
-        newGroupId,
-        syncFormatVersion != null ? Number(syncFormatVersion) : null,
-        name,
-        encryptMeta,
-        session.user_id,
+    if (!currentFile) {
+      await env.DB.prepare(
+        `INSERT INTO files (id, group_id, sync_version, name, encrypt_meta, encrypt_key_id, owner)
+         VALUES (?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run();
+        .bind(
+          fileId,
+          newGroupId,
+          syncFormatVersion != null ? Number(syncFormatVersion) : null,
+          name,
+          encryptMeta,
+          keyId,
+          session.user_id,
+        )
+        .run();
+    } else {
+      await env.DB.prepare(
+        `UPDATE files SET group_id = ?, sync_version = ?, name = ?,
+         encrypt_meta = ?, encrypt_key_id = ?, deleted = 0 WHERE id = ?`,
+      )
+        .bind(
+          newGroupId,
+          syncFormatVersion != null ? Number(syncFormatVersion) : null,
+          name,
+          encryptMeta,
+          keyId,
+          fileId,
+        )
+        .run();
+    }
     return ok({ groupId });
   }
 
@@ -503,12 +544,19 @@ async function handleUploadUserFile(req, env) {
       .bind(groupId, fileId)
       .run();
   }
+  // Persist the parsed encrypt key id alongside the meta: user-create-key
+  // is not the only writer, and validateSyncedFile compares the two -- an
+  // upload carrying encryptMeta without this write would fail every later
+  // sync with file-key-mismatch. (Validation above guarantees keyId equals
+  // the stored key for existing files, so this write is a no-op there
+  // except to heal rows written before this fix; deleted = 0 resurrects.)
   await env.DB.prepare(
-    'UPDATE files SET sync_version = ?, encrypt_meta = ?, name = ? WHERE id = ?',
+    'UPDATE files SET sync_version = ?, encrypt_meta = ?, encrypt_key_id = ?, name = ?, deleted = 0 WHERE id = ?',
   )
     .bind(
       syncFormatVersion != null ? Number(syncFormatVersion) : null,
       encryptMeta,
+      keyId,
       name,
       fileId,
     )
@@ -559,9 +607,13 @@ function fileToListRow(file) {
 async function handleListUserFiles(req, env) {
   const { session, response } = await requireSession(req, env, null);
   if (!session) return response;
+  // Soft-deleted files are invisible: the client drives deletes locally and
+  // the server must not sync or list tombstones back.
   const rows =
     (
-      await env.DB.prepare('SELECT * FROM files WHERE owner = ?')
+      await env.DB.prepare(
+        'SELECT * FROM files WHERE owner = ? AND deleted = 0',
+      )
         .bind(session.user_id)
         .all()
     ).results ?? [];
@@ -595,8 +647,8 @@ async function handleGetUserFileInfo(req, env) {
 }
 
 async function handleUpdateUserFilename(req, env) {
-  const { body, invalid } = await readJson(req);
-  if (invalid) return err('invalid-payload');
+  const { body, invalid, tooLarge } = await readJson(req);
+  if (invalid || tooLarge) return err('invalid-payload');
   const { session, response } = await requireSession(req, env, body);
   if (!session) return response;
   const { fileId, name } = body;
@@ -611,8 +663,8 @@ async function handleUpdateUserFilename(req, env) {
 }
 
 async function handleDeleteUserFile(req, env) {
-  const { body, invalid } = await readJson(req);
-  if (invalid)
+  const { body, invalid, tooLarge } = await readJson(req);
+  if (invalid || tooLarge)
     return err('fileId-required', 422, { details: 'fileId-required' });
   const { session, response } = await requireSession(req, env, body);
   if (!session) return response;
@@ -627,20 +679,24 @@ async function handleDeleteUserFile(req, env) {
       422,
     );
   }
-  const file = await getFile(env, fileId);
+  // includeDeleted: deleting twice (e.g. client retry after a dropped
+  // response) stays idempotent instead of flipping to file-not-found.
+  const file = await getFile(env, fileId, { includeDeleted: true });
   if (!file) return new Response('file-not-found', { status: 400 });
   if (file.owner !== session.user_id) {
     return new Response('file-access-not-allowed', { status: 403 });
   }
-  await env.DB.batch([
-    env.DB.prepare('UPDATE files SET deleted = 1 WHERE id = ?').bind(fileId),
-  ]);
+  if (!file.deleted) {
+    await env.DB.batch([
+      env.DB.prepare('UPDATE files SET deleted = 1 WHERE id = ?').bind(fileId),
+    ]);
+  }
   return ok({});
 }
 
 async function handleResetUserFile(req, env) {
-  const { body, invalid } = await readJson(req);
-  if (invalid) return err('invalid-payload');
+  const { body, invalid, tooLarge } = await readJson(req);
+  if (invalid || tooLarge) return err('invalid-payload');
   const { session, response } = await requireSession(req, env, body);
   if (!session) return response;
   const { fileId } = body;
@@ -662,8 +718,8 @@ async function handleResetUserFile(req, env) {
 }
 
 async function handleUserGetKey(req, env) {
-  const { body, invalid } = await readJson(req);
-  if (invalid) return err('invalid-payload');
+  const { body, invalid, tooLarge } = await readJson(req);
+  if (invalid || tooLarge) return err('invalid-payload');
   const { session, response } = await requireSession(req, env, body);
   if (!session) return response;
   const { fileId } = body;
@@ -679,8 +735,8 @@ async function handleUserGetKey(req, env) {
 }
 
 async function handleUserCreateKey(req, env) {
-  const { body, invalid } = await readJson(req);
-  if (invalid) return err('invalid-payload');
+  const { body, invalid, tooLarge } = await readJson(req);
+  if (invalid || tooLarge) return err('invalid-payload');
   const { session, response } = await requireSession(req, env, body);
   if (!session) return response;
   const { fileId, keyId, keySalt, testContent } = body;
@@ -717,10 +773,44 @@ async function handleMetrics() {
 
 // --- router ---
 
+// Auth rides on headers, never cookies, so a wildcard origin is safe and
+// lets a browser-hosted unmodified web client call the worker cross-origin
+// (same-origin Electron/desktop clients are unaffected).
+const CORS_ALLOW_HEADERS = [
+  'Content-Type',
+  'X-ACTUAL-TOKEN',
+  'X-ACTUAL-FILE-ID',
+  'X-ACTUAL-NAME',
+  'X-ACTUAL-GROUP-ID',
+  'X-ACTUAL-ENCRYPT-META',
+  'X-ACTUAL-FORMAT',
+].join(', ');
+
+function withCors(res) {
+  res.headers.set('Access-Control-Allow-Origin', '*');
+  // The sync client reads this response header after POST /sync.
+  res.headers.set('Access-Control-Expose-Headers', 'X-ACTUAL-SYNC-METHOD');
+  return res;
+}
+
+function corsPreflight() {
+  return new Response(null, {
+    status: 204,
+    headers: {
+      'Access-Control-Allow-Origin': '*',
+      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Headers': CORS_ALLOW_HEADERS,
+      'Access-Control-Max-Age': '86400',
+    },
+  });
+}
+
 export async function handleRequest(req, env) {
   const url = new URL(req.url);
   const path = url.pathname.replace(/\/+$/, '') || '/';
   const method = req.method.toUpperCase();
+
+  if (method === 'OPTIONS') return corsPreflight();
 
   const routes = new Map([
     ['GET /account/needs-bootstrap', handleNeedsBootstrap],
@@ -754,10 +844,10 @@ export async function handleRequest(req, env) {
     );
   }
   try {
-    return await handler(req, env);
+    return withCors(await handler(req, env));
   } catch (e) {
     console.log('Unhandled worker error', e);
-    return json({ status: 'error', reason: 'internal-error' }, 500);
+    return withCors(json({ status: 'error', reason: 'internal-error' }, 500));
   }
 }
 

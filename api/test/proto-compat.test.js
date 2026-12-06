@@ -1,8 +1,11 @@
 // Wire-compat against the real @actual-app/crdt protobuf-ts implementation.
 // Skips unless the package is resolvable (it is NOT a dependency of api/ --
-// install it in a scratch dir and run with NODE_PATH pointed at it):
-//   mkdir /tmp/crdt-check && cd /tmp/crdt-check && npm i @actual-app/crdt
-//   NODE_PATH=/tmp/crdt-check/node_modules node --test test/*.test.js
+// install it in a scratch dir and point NODE_PATH at it):
+//   mkdir -p /tmp/crdt-check && cd /tmp/crdt-check && npm i @actual-app/crdt
+//   cd /path/to/dollarden/api   # <-- back to api/: the glob below is
+//     relative, and running it from the scratch dir silently matches zero
+//     test files, so `node --test` would report a vacuous pass.
+//   NODE_PATH=/tmp/crdt-check/node_modules node --test test/proto-compat.test.js
 // (Or set CRDT_LIB_PATH to the scratch dir.) Without it, this file skips and
 // the zero-dep unit tests in proto.test.js still run.
 

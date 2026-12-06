@@ -133,6 +133,10 @@ export async function verifyTokenSignature(secret, token) {
   } catch {
     return null;
   }
+  // `JSON.parse` accepts `null`, so a crafted token whose payload segment
+  // is `null` must be rejected here -- not crash on `payload.exp` below
+  // (which turned an unauthenticated request into a 500 + error log).
+  if (!payload || typeof payload !== 'object') return null;
   if (typeof payload.exp !== 'number' || typeof payload.sub !== 'string') {
     return null;
   }
@@ -157,8 +161,9 @@ export async function verifyTokenSignature(secret, token) {
 // --- Request helpers ---
 
 export function getRequestToken(req) {
-  // Mirrors upstream validateSession: JSON body `token` or X-ACTUAL-TOKEN.
-  // (Body is parsed by callers; this reads the header path + a pre-parsed body.)
+  // Mirrors upstream validateSession's header path: X-ACTUAL-TOKEN.
+  // (JSON-body `token` values are extracted by callers -- see extractToken
+  // in worker.js -- this function never reads a parsed body.)
   return req.headers.get('x-actual-token');
 }
 
@@ -185,22 +190,46 @@ export async function getSession(db, secret, token) {
 const attempts = new Map(); // key -> { count, resetAt }
 const WINDOW_MS = 15 * 60 * 1000;
 const MAX_ATTEMPTS = 5;
+// Cap distinct keys so invalid-login traffic from many IPs cannot grow the
+// map without bound (isolate memory). When full, sweep expired entries,
+// then evict the oldest key (Maps iterate in insertion order).
+const MAX_RATE_LIMIT_KEYS = 2000;
 
-export function checkRateLimit(key) {
-  const now = Date.now();
-  const entry = attempts.get(key);
-  if (!entry || entry.resetAt <= now) return true;
-  return entry.count < MAX_ATTEMPTS;
+function pruneRateLimits(now) {
+  for (const [key, entry] of attempts) {
+    if (entry.resetAt <= now) attempts.delete(key);
+  }
 }
 
-export function recordAuthFailure(key) {
-  const now = Date.now();
-  const entry = attempts.get(key);
-  if (!entry || entry.resetAt <= now) {
-    attempts.set(key, { count: 1, resetAt: now + WINDOW_MS });
-  } else {
-    entry.count += 1;
+function setRateLimit(key, entry) {
+  if (!attempts.has(key) && attempts.size >= MAX_RATE_LIMIT_KEYS) {
+    pruneRateLimits(Date.now());
+    if (attempts.size >= MAX_RATE_LIMIT_KEYS) {
+      attempts.delete(attempts.keys().next().value);
+    }
   }
+  attempts.set(key, entry);
+}
+
+// Atomically checks the attempt budget AND consumes one slot, with no await
+// in between: concurrent requests from one IP cannot all slip past the
+// limit before their async login work starts. Returns false when over the
+// limit (nothing consumed); call recordAuthSuccess after a successful login
+// to reset the key (upstream: successes reset the counter).
+export function consumeRateLimit(key) {
+  const now = Date.now();
+  let entry = attempts.get(key);
+  if (entry && entry.resetAt <= now) {
+    attempts.delete(key);
+    entry = undefined;
+  }
+  if (entry && entry.count >= MAX_ATTEMPTS) return false;
+  if (entry) {
+    entry.count += 1;
+  } else {
+    setRateLimit(key, { count: 1, resetAt: now + WINDOW_MS });
+  }
+  return true;
 }
 
 export function recordAuthSuccess(key) {

@@ -15,7 +15,6 @@ on:
 jobs:
   test:
     name: test (worker unit + deploy dry-run)
-    if: github.event_name == 'pull_request' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -27,12 +26,18 @@ jobs:
       - name: Run worker unit tests (zero deps)
         run: npm test --prefix api
       - name: Deploy gate (bundle check, no upload)
-        run: npx -y wrangler deploy --dry-run
+        # Pinned Wrangler: npx resolves floating tags, so pin the exact major
+        # tested version (same pin in every step below) rather than executing
+        # whatever is newest with Cloudflare credentials.
+        run: npx -y wrangler@4.171.0 deploy --dry-run
         working-directory: api
 
   deploy:
     name: deploy (D1 + R2 + worker to production)
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    # Production deploys only from master, and only after the unit tests and
+    # the deploy dry-run gate pass on the same workflow run.
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/master'
+    needs: test
     runs-on: ubuntu-latest
     concurrency:
       group: production-deploy
@@ -52,7 +57,7 @@ jobs:
         run: |
           set -euo pipefail
           DB_NAME="dollarden"
-          LIST_JSON="$(npx -y wrangler d1 list --json)"
+          LIST_JSON="$(npx -y wrangler@4.171.0 d1 list --json)"
           DB_ID="$(echo "$LIST_JSON" | DB_NAME="$DB_NAME" node -e "
             let s = '';
             process.stdin.on('data', (d) => (s += d)).on('end', () => {
@@ -66,7 +71,7 @@ jobs:
           ")"
           if [ -z "$DB_ID" ]; then
             echo "D1 database '$DB_NAME' not found -- creating on first run..."
-            CREATE_JSON="$(npx -y wrangler d1 create "$DB_NAME" --json)"
+            CREATE_JSON="$(npx -y wrangler@4.171.0 d1 create "$DB_NAME" --json)"
             DB_ID="$(echo "$CREATE_JSON" | node -e "
               let s = '';
               process.stdin.on('data', (d) => (s += d)).on('end', () => {
@@ -95,21 +100,31 @@ jobs:
       - name: Ensure R2 bucket exists (idempotent)
         working-directory: api
         run: |
-          npx -y wrangler r2 bucket create dollarden-blobs \
-            || echo "R2 bucket dollarden-blobs already exists -- continuing."
+          # Fail on real errors (bad credentials, wrong account, Cloudflare
+          # outage); only the documented already-exists case continues.
+          CREATE_OUT="$(npx -y wrangler@4.171.0 r2 bucket create dollarden-blobs 2>&1)"
+          STATUS=$?
+          if [ $STATUS -ne 0 ] && ! echo "$CREATE_OUT" | grep -qi 'already exists'; then
+            echo "$CREATE_OUT"
+            exit 1
+          fi
+          echo "$CREATE_OUT" | tail -n 1
       - name: Apply D1 migrations to remote
+        # Every file under migrations/ is replayed on each deploy, so each
+        # file MUST be idempotent (CREATE ... IF NOT EXISTS, INSERT OR
+        # IGNORE over a UNIQUE key, guarded seeds) -- never plain INSERTs.
         working-directory: api
         run: |
           set -euo pipefail
           for f in migrations/*.sql; do
             echo "Applying $f to remote D1 dollarden..."
-            npx -y wrangler d1 execute dollarden --remote --file "$f"
+            npx -y wrangler@4.171.0 d1 execute dollarden --remote --file "$f"
           done
       - name: Manual step reminder -- JWT_SECRET is never set by CI
         run: |
           echo "::notice::JWT_SECRET is a MANUAL step and is never set by CI: secret material must not live in git."
           echo "A maintainer must run once per environment: wrangler secret put JWT_SECRET"
-          echo "Without it, /account/* returns 500 (see api/README.md)."
+          echo "Without it, bootstrap/login/change-password and every session-authenticated route return 500 (needs-bootstrap and login-methods stay public; see api/README.md)."
       - name: Deploy worker to production
         working-directory: api
-        run: npx -y wrangler deploy
+        run: npx -y wrangler@4.171.0 deploy

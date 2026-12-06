@@ -56,11 +56,25 @@ describe('timestamps', () => {
     assert.equal(parseTimestamp('2026-12-06T12:00:00.123Z-10000-ABC'), null); // counter > 0xFFFF
     assert.equal(parseTimestamp('1969-01-01T00:00:00.000Z-0000-ABC'), null); // negative millis
   });
+
+  it('rejects non-canonical timestamps', () => {
+    assert.equal(parseTimestamp('2026-12-06T12:00:00.123Z-0001junk-ABC'), null); // parseInt prefix
+    assert.equal(parseTimestamp('2026-12-6T12:00:00.123Z-0001-ABC'), null); // variable-width date
+    assert.equal(parseTimestamp('2026-12-06T12:00:00.123Z-001-ABC'), null); // short counter
+    assert.equal(parseTimestamp('2026-12-06T12:00:00.123Z-0001-'), null); // empty node
+    assert.equal(parseTimestamp('2026-12-06T12:00:00.123Z-0001-ABC-DEF'), null); // dash in node
+    assert.equal(parseTimestamp('2026-12-06T12:00:00.123Z-0001-ABCDEFGHIJKLMNOPQ'), null); // node > 16
+    // Canonical forms still parse (lowercase hex counter included).
+    assert.ok(parseTimestamp('2026-12-06T12:00:00.123Z-0001-ABC'));
+    assert.ok(parseTimestamp('2026-12-06T12:00:00.123Z-ab12-abc'));
+  });
 });
 
 describe('merkle trie', () => {
   it('empty tries diff to null; insert/prune is stable', () => {
-    assert.equal(diff({}, {}), null);
+    // diff() on the real constructor, not two bare objects: {} has no hash
+    // key, so the old assertion passed without exercising emptyTrie() at all.
+    assert.equal(diff(emptyTrie(), emptyTrie()), null);
     const t1 = parseTimestamp('2026-12-06T12:00:00.000Z-0001-AAAAAAAAAAAAAAAA');
     const t2 = parseTimestamp('2026-12-06T12:00:01.000Z-0002-BBBBBBBBBBBBBBBB');
     let trie = emptyTrie();
@@ -91,5 +105,29 @@ describe('merkle trie', () => {
     other = prune(other);
     assert.equal(other.hash, trie.hash);
     assert.equal(diff(trie, other), null);
+  });
+
+  it('pins the upstream-compatible root hash for the fixture', () => {
+    // A nonzero root proves nothing about compatibility (any hash function
+    // passes); this pins the exact root the real murmurhash port produces so
+    // Merkle drift fails loudly. Regenerate only by running the table in
+    // murmurV3-port against the real `murmurhash` package first.
+    const t1 = '2026-12-06T12:00:00.000Z-0001-AAAAAAAAAAAAAAAA';
+    const t2 = '2026-12-06T12:00:01.000Z-0002-BBBBBBBBBBBBBBBB';
+    let trie = emptyTrie();
+    trie = insert(trie, Date.parse(t1.slice(0, 24)), t1);
+    trie = insert(trie, Date.parse(t2.slice(0, 24)), t2);
+    trie = prune(trie);
+    assert.equal(trie.hash, 931501606);
+  });
+
+  it('diff detects a populated trie against an empty one', () => {
+    const t1 = '2026-12-06T12:00:00.000Z-0001-AAAAAAAAAAAAAAAA';
+    let trie = emptyTrie();
+    trie = insert(trie, Date.parse(t1.slice(0, 24)), t1);
+    trie = prune(trie);
+    // Non-null boundary: the tries differ, so diff must return a timestamp.
+    assert.equal(typeof diff(trie, emptyTrie()), 'number');
+    assert.equal(diff(emptyTrie(), emptyTrie()), null);
   });
 });

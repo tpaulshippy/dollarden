@@ -38,6 +38,11 @@ Reference implementations (read-only, never modified): `packages/sync-server/src
   verifying a JWT per request costs microseconds (no KDF), while login stays
   the only hashing operation. The D1 `sessions` row preserves logout/expiry
   revocation. Tokens live 1 year by default (`SESSION_TTL_SECONDS`).
+- **CORS: `Access-Control-Allow-Origin: *`** on every response, plus an
+  `OPTIONS` preflight handler. Auth rides on headers, never cookies, so the
+  wildcard is safe -- and it is what lets a browser-hosted unmodified web
+  client call the worker cross-origin. `X-ACTUAL-SYNC-METHOD` is exposed for
+  the sync client's response-header check.
 - **No per-group SQLite files.** `group-*.sqlite` changelogs become D1
   `messages(group_id, timestamp, content)` with a PK range scan; `file-*.blob`
   snapshots become R2 `files/<fileId>.blob`. No full-log read/write anywhere
@@ -65,7 +70,9 @@ wrangler r2 bucket create dollarden-blobs
 wrangler d1 execute dollarden --file migrations/0001_init.sql
 wrangler d1 execute dollarden --remote --file migrations/0001_init.sql
 
-# 4. Set the JWT signing secret (required -- /account/* 500s without it)
+# 4. Set the JWT signing secret (required -- bootstrap, login,
+# change-password, and every session-authenticated route return 500 without
+# it; needs-bootstrap and login-methods stay public)
 wrangler secret put JWT_SECRET
 
 # 5. Sanity-check the bundle without uploading
@@ -83,10 +90,13 @@ the password.
 
 PR checks (`.github/workflows/nickel-note-api.yml`, job `test`) run the
 zero-dependency unit suite (`npm test --prefix api`) plus a
-`wrangler deploy --dry-run` bundle gate. Merging to `master` runs the `deploy`
-job: it resolves (creating on first run) the D1 `dollarden` by name and
-injects `database_id`, idempotently creates the `dollarden-blobs` R2 bucket,
-applies `migrations/*.sql` to the remote DB, then `wrangler deploy`s.
+`wrangler deploy --dry-run` bundle gate. The same `test` job runs on
+`master` pushes and gates the `deploy` job (`needs: test`): production only
+deploys from `refs/heads/master` after tests and the dry-run pass. The
+deploy job resolves (creating on first run) the D1 `dollarden` by name and
+injects `database_id`, creates the `dollarden-blobs` R2 bucket if missing,
+applies `migrations/*.sql` to the remote DB (every migration file must be
+idempotent -- each deploy replays all of them), then `wrangler deploy`s.
 
 Two repo secrets are required before the first deploy succeeds (repo
 Settings → Secrets and variables → Actions); until they exist the deploy job
@@ -107,18 +117,19 @@ wrangler secret put JWT_SECRET
 ```bash
 cd api
 
-# Unit + round-trip tests (zero deps, node >= 22): 29 tests, exit 0
+# Unit + round-trip tests (zero deps, node >= 22): 58 tests, exit 0
 node --test test/*.test.js
 
 # Wire-compat against the real @actual-app/crdt protobuf implementation
-# (scratch install only -- never a dependency of api/):
+# (scratch install only -- never a dependency of api/). Run from api/ (a
+# relative test/*.test.js glob from the scratch dir matches nothing):
 mkdir -p /tmp/crdt-check && cd /tmp/crdt-check && npm i @actual-app/crdt
 cd /path/to/dollarden/api
-NODE_PATH=/tmp/crdt-check/node_modules node --test test/*.test.js  # 31 tests
+NODE_PATH=/tmp/crdt-check/node_modules node --test test/proto-compat.test.js
 
 # Static checks
 for f in src/*.js test/*.js; do node --check "$f"; done
-wrangler deploy --dry-run
+npx -y wrangler@4.171.0 deploy --dry-run
 ```
 
 Manual smoke test against a deployment (replace `$BASE`):
@@ -137,6 +148,11 @@ curl -s $BASE/metrics
 - Per `/sync`: 1 HMAC verify + 1 indexed D1 lookup (session) + 1 file lookup
   + 1 range scan + batched writes. No scans, no KDF, no crypto beyond SHA/HMAC.
 - D1 billed rows ≈ messages returned + messages written (never the full log).
+- Group-size ceiling: one `timestamp > ?` scan must fit D1's 50 MB result
+  cap (hundreds of thousands of messages per group). Household budgets are
+  orders of magnitude below; the Actual sync protocol has no pagination or
+  response cursor, so this matches upstream `sync-simple.ts`, which runs the
+  same unbounded SELECT.
 - Rate limiting is isolate-local (best effort); sessions/JWT expiry is global.
 ```
 

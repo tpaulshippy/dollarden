@@ -17,8 +17,11 @@ export function validateSyncedFile(groupId, keyId, currentFile) {
     return 'file-needs-upload';
   }
 
+  // No `?? null`: when encryptMeta names no key (`'{}'`) the parsed keyId
+  // stays `undefined`, which mismatches the stored key (null when unset) and
+  // is rejected -- a missing keyId must not pass as "valid unencrypted".
   const uploadedKeyId = currentFile.encryptMeta
-    ? (JSON.parse(currentFile.encryptMeta).keyId ?? null)
+    ? JSON.parse(currentFile.encryptMeta).keyId
     : null;
   if (uploadedKeyId !== currentFile.encryptKeyId) {
     return 'file-key-mismatch';

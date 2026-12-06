@@ -13,7 +13,53 @@ const WIRE_64BIT = 1;
 const WIRE_LEN = 2;
 const WIRE_32BIT = 5;
 
+// Byte-at-a-time `Array.push` costs ~40ns + 8B heap per output byte: a
+// ~2MB sync response took ~60ms CPU (6x the Free-tier 10ms budget) and a
+// ~20MB one needed ~170MB heap (over the 128MB isolate limit). Writer is a
+// growable buffer (amortized O(1) append, one exact-size copy in finish).
+class Writer {
+  constructor() {
+    this.buf = new Uint8Array(64);
+    this.len = 0;
+  }
+
+  grow(need) {
+    if (this.len + need <= this.buf.length) return;
+    let cap = this.buf.length * 2;
+    while (cap < this.len + need) cap *= 2;
+    const next = new Uint8Array(cap);
+    next.set(this.buf.subarray(0, this.len));
+    this.buf = next;
+  }
+
+  byte(b) {
+    this.grow(1);
+    this.buf[this.len++] = b;
+  }
+
+  varint(value) {
+    let v = value >>> 0;
+    while (v > 0x7f) {
+      this.byte((v & 0x7f) | 0x80);
+      v >>>= 7;
+    }
+    this.byte(v & 0x7f);
+  }
+
+  bytes(arr) {
+    this.grow(arr.length);
+    this.buf.set(arr, this.len);
+    this.len += arr.length;
+  }
+
+  finish() {
+    return this.buf.slice(0, this.len);
+  }
+}
+
 export function writeVarint(out, value) {
+  // Small-encoding helper kept for tests that hand-build unknown fields;
+  // the encoders below use Writer (see above) instead of pushing per byte.
   let v = value >>> 0;
   while (v > 0x7f) {
     out.push((v & 0x7f) | 0x80);
@@ -22,57 +68,53 @@ export function writeVarint(out, value) {
   out.push(v & 0x7f);
 }
 
-function writeTag(out, fieldNo, wireType) {
-  writeVarint(out, (fieldNo << 3) | wireType);
+function writeTag(w, fieldNo, wireType) {
+  w.varint((fieldNo << 3) | wireType);
 }
 
-function writeLenBytes(out, bytes) {
-  writeVarint(out, bytes.length);
-  for (let i = 0; i < bytes.length; i++) out.push(bytes[i]);
+function writeLenBytes(w, bytes) {
+  w.varint(bytes.length);
+  w.bytes(bytes);
 }
 
-function writeString(out, fieldNo, value) {
+function writeString(w, fieldNo, value) {
   if (value === '' || value == null) return; // proto3: omit defaults
-  writeTag(out, fieldNo, WIRE_LEN);
-  writeLenBytes(out, textEncoder.encode(value));
+  writeTag(w, fieldNo, WIRE_LEN);
+  writeLenBytes(w, textEncoder.encode(value));
 }
 
-function writeBool(out, fieldNo, value) {
+function writeBool(w, fieldNo, value) {
   if (!value) return; // proto3: omit false
-  writeTag(out, fieldNo, WIRE_VARINT);
-  writeVarint(out, 1);
+  writeTag(w, fieldNo, WIRE_VARINT);
+  w.varint(1);
 }
 
-function writeMessage(out, fieldNo, bytes) {
-  writeTag(out, fieldNo, WIRE_LEN);
-  writeLenBytes(out, bytes);
-}
-
-function finish(out) {
-  return Uint8Array.from(out);
+function writeMessage(w, fieldNo, bytes) {
+  writeTag(w, fieldNo, WIRE_LEN);
+  writeLenBytes(w, bytes);
 }
 
 // message Message { string dataset = 1; string row = 2; string column = 3; string value = 4; }
 // (Used only inside tests/helpers; the server treats content as opaque bytes.)
 export function encodeMessage({ dataset, row, column, value }) {
-  const out = [];
-  writeString(out, 1, dataset);
-  writeString(out, 2, row);
-  writeString(out, 3, column);
-  writeString(out, 4, value);
-  return finish(out);
+  const w = new Writer();
+  writeString(w, 1, dataset);
+  writeString(w, 2, row);
+  writeString(w, 3, column);
+  writeString(w, 4, value);
+  return w.finish();
 }
 
 // message MessageEnvelope { string timestamp = 1; bool isEncrypted = 2; bytes content = 3; }
 export function encodeMessageEnvelope({ timestamp, isEncrypted, content }) {
-  const out = [];
-  writeString(out, 1, timestamp);
-  writeBool(out, 2, isEncrypted);
+  const w = new Writer();
+  writeString(w, 1, timestamp);
+  writeBool(w, 2, isEncrypted);
   if (content && content.length > 0) {
-    writeTag(out, 3, WIRE_LEN);
-    writeLenBytes(out, content);
+    writeTag(w, 3, WIRE_LEN);
+    writeLenBytes(w, content);
   }
-  return finish(out);
+  return w.finish();
 }
 
 // message SyncRequest { repeated MessageEnvelope messages = 1; string fileId = 2;
@@ -84,25 +126,25 @@ export function encodeSyncRequest({
   keyId,
   since,
 }) {
-  const out = [];
+  const w = new Writer();
   for (const m of messages) {
-    writeMessage(out, 1, encodeMessageEnvelope(m));
+    writeMessage(w, 1, encodeMessageEnvelope(m));
   }
-  writeString(out, 2, fileId);
-  writeString(out, 3, groupId);
-  writeString(out, 5, keyId);
-  writeString(out, 6, since);
-  return finish(out);
+  writeString(w, 2, fileId);
+  writeString(w, 3, groupId);
+  writeString(w, 5, keyId);
+  writeString(w, 6, since);
+  return w.finish();
 }
 
 // message SyncResponse { repeated MessageEnvelope messages = 1; string merkle = 2; }
 export function encodeSyncResponse({ messages = [], merkle }) {
-  const out = [];
+  const w = new Writer();
   for (const m of messages) {
-    writeMessage(out, 1, encodeMessageEnvelope(m));
+    writeMessage(w, 1, encodeMessageEnvelope(m));
   }
-  writeString(out, 2, merkle);
-  return finish(out);
+  writeString(w, 2, merkle);
+  return w.finish();
 }
 
 class Reader {
@@ -124,7 +166,10 @@ class Reader {
       result |= (b & 0x7f) << shift;
       if ((b & 0x80) === 0) return result >>> 0;
       shift += 7;
-      if (shift > 35) throw new Error('varint overflow');
+      // A 32-bit varint is at most 5 bytes; the 6th continuation byte
+      // would read at shift 35, where `<<` wraps mod 32 and silently
+      // decodes a wrong length instead of throwing.
+      if (shift >= 35) throw new Error('varint overflow');
     }
   }
 

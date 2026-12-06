@@ -5,9 +5,10 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 
-import { resetRateLimits } from '../src/auth.js';
+import { consumeRateLimit, resetRateLimits } from '../src/auth.js';
+import { handleRequest } from '../src/worker.js';
 
-import { getJson, makeEnv, postJson } from './helpers.js';
+import { getJson, makeEnv, postJson, url } from './helpers.js';
 
 async function bootstrapAndLogin(password = 'correct-horse') {
   const env = makeEnv();
@@ -77,10 +78,16 @@ describe('account auth', () => {
     });
     assert.equal(res.status, 401);
 
-    res = await postJson('/account/logout', env, { token });
+    res = await postJson('/account/logout', env, { token: loginToken });
     assert.equal(res.status, 200);
-    res = await getJson('/account/validate', env, { 'X-ACTUAL-TOKEN': token });
+    res = await getJson('/account/validate', env, {
+      'X-ACTUAL-TOKEN': loginToken,
+    });
     assert.equal(res.status, 401);
+    // The bootstrap session is untouched: logout revokes the session it is
+    // given, not an arbitrary other one.
+    res = await getJson('/account/validate', env, { 'X-ACTUAL-TOKEN': token });
+    assert.equal(res.status, 200);
   });
 
   it('change-password rotates the hash and revokes sessions', async () => {
@@ -140,6 +147,86 @@ describe('account auth', () => {
       'X-ACTUAL-TOKEN': forged,
     });
     assert.equal(res.status, 401);
+  });
+
+  it('null-payload JWT is rejected as unauthorized, not a 500', async () => {
+    // JSON.parse accepts "null": the payload segment below decodes to null,
+    // which must fail closed with 401 instead of crashing on payload.exp.
+    const { env } = await bootstrapAndLogin();
+    const nil = Buffer.from('null').toString('base64url');
+    const res = await getJson('/account/validate', env, {
+      'X-ACTUAL-TOKEN': `eyJhbGciOiJIUzI1NiJ9.${nil}.AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA`,
+    });
+    assert.equal(res.status, 401);
+  });
+
+  it('null JSON bodies are rejected as 400s, not 500s', async () => {
+    const env = makeEnv();
+    resetRateLimits();
+    for (const path of ['/account/bootstrap', '/account/login']) {
+      const res = await handleRequest(
+        new Request(url(path), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: 'null',
+        }),
+        env,
+      );
+      assert.equal(res.status, 400);
+    }
+  });
+
+  it('change-password is throttled after 5 failures', async () => {
+    const { env, token } = await bootstrapAndLogin();
+    resetRateLimits();
+    for (let i = 0; i < 5; i++) {
+      const res = await postJson('/account/change-password', env, {
+        token,
+        password: 'new-pass',
+        currentPassword: 'nope',
+      });
+      assert.equal(res.status, 400);
+    }
+    const limited = await postJson('/account/change-password', env, {
+      token,
+      password: 'new-pass',
+      currentPassword: 'nope',
+    });
+    assert.equal(limited.status, 429);
+    assert.equal((await limited.json()).reason, 'too-many-requests');
+    // And the session still works after the window-unrelated success path.
+    resetRateLimits();
+    const ok = await postJson('/account/change-password', env, {
+      token,
+      password: 'new-pass',
+      currentPassword: 'correct-horse',
+    });
+    assert.equal(ok.status, 200);
+  });
+
+  it('concurrent logins cannot slip past the rate limit', async () => {
+    const { env } = await bootstrapAndLogin();
+    resetRateLimits();
+    // Seven simultaneous bad logins: five consume the budget with 400s, the
+    // rest must see 429. With the old check-then-increment (an await between
+    // the check and the counter bump), all seven passed the check.
+    const results = await Promise.all(
+      Array.from({ length: 7 }, () =>
+        postJson('/account/login', env, { password: 'bad' }),
+      ),
+    );
+    const statuses = results.map(r => r.status).sort();
+    assert.deepEqual(statuses, [400, 400, 400, 400, 400, 429, 429]);
+  });
+
+  it('rate-limit map is bounded: oldest keys are evicted', () => {
+    resetRateLimits();
+    for (let i = 0; i < 5; i++) consumeRateLimit('evict-probe');
+    assert.equal(consumeRateLimit('evict-probe'), false);
+    // Fill past the cap with distinct keys; the probe entry must be swept,
+    // so the next attempt gets a fresh slot instead of staying blocked.
+    for (let i = 0; i < 2500; i++) consumeRateLimit(`fill-${i}`);
+    assert.equal(consumeRateLimit('evict-probe'), true);
   });
 
   it('server-prefs round-trip and surface in validate', async () => {

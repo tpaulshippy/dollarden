@@ -85,9 +85,17 @@ export class FakeD1 {
   }
 
   async batch(statements) {
-    // D1 batch() runs in order; emulate sequentially.
+    // D1 executes batch() transactionally (all-or-nothing): emulate that so
+    // tests cannot pass with partial writes that production would roll back.
     const out = [];
-    for (const s of statements) out.push(s.run());
+    this.db.exec('BEGIN');
+    try {
+      for (const s of statements) out.push(s.run());
+    } catch (e) {
+      this.db.exec('ROLLBACK');
+      throw e;
+    }
+    this.db.exec('COMMIT');
     return out;
   }
 

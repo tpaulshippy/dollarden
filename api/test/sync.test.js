@@ -283,6 +283,15 @@ describe('sync round-trip', () => {
       name: 'Renamed',
     });
     assert.equal(res.status, 200);
+    // Rename must persist, not just return 200.
+    res = await handleRequest(
+      new Request(url('/sync/get-user-file-info'), {
+        headers: { 'X-ACTUAL-TOKEN': token, 'X-ACTUAL-FILE-ID': 'budget1' },
+      }),
+      env,
+    );
+    assert.equal(res.status, 200);
+    assert.equal((await res.json()).data.name, 'Renamed');
 
     res = await postJson('/sync/user-create-key', env, {
       token,
@@ -318,6 +327,209 @@ describe('sync round-trip', () => {
       fileId: 'budget1',
     });
     assert.equal(res.status, 200);
+    // Delete must take effect: tombstoned files disappear from the list and
+    // read as missing everywhere else...
+    res = await handleRequest(
+      new Request(url('/sync/list-user-files'), {
+        headers: { 'X-ACTUAL-TOKEN': token },
+      }),
+      env,
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).data, []);
+    res = await handleRequest(
+      new Request(url('/sync/get-user-file-info'), {
+        headers: { 'X-ACTUAL-TOKEN': token, 'X-ACTUAL-FILE-ID': 'budget1' },
+      }),
+      env,
+    );
+    assert.equal(res.status, 400);
+    // ...but deleting twice stays idempotent (client retries after a dropped
+    // response must not flip to an error).
+    res = await postJson('/sync/delete-user-file', env, {
+      token,
+      fileId: 'budget1',
+    });
+    assert.equal(res.status, 200);
+  });
+
+  it('re-uploading a deleted file resurrects it with a fresh group', async () => {
+    const { env, token } = await setup();
+    const up = await uploadFile(env, token);
+    assert.equal(up.status, 200);
+    const oldGroup = (await up.json()).data.groupId;
+
+    assert.equal(
+      (await postJson('/sync/delete-user-file', env, { token, fileId: 'budget1' }))
+        .status,
+      200,
+    );
+    const reup = await uploadFile(env, token);
+    assert.equal(reup.status, 200);
+    const { groupId } = (await reup.json()).data;
+    assert.ok(groupId && groupId !== oldGroup);
+
+    // Readable and downloadable again, and listed.
+    let res = await handleRequest(
+      new Request(url('/sync/get-user-file-info'), {
+        headers: { 'X-ACTUAL-TOKEN': token, 'X-ACTUAL-FILE-ID': 'budget1' },
+      }),
+      env,
+    );
+    assert.equal(res.status, 200);
+    res = await handleRequest(
+      new Request(url('/sync/list-user-files'), {
+        headers: { 'X-ACTUAL-TOKEN': token },
+      }),
+      env,
+    );
+    assert.equal((await res.json()).data.length, 1);
+  });
+
+  it('upload persists the encrypt key id from x-actual-encrypt-meta', async () => {
+    const { env, token } = await setup();
+    const keyId = 'k-encrypted';
+    const up = await handleRequest(
+      new Request(url('/sync/upload-user-file'), {
+        method: 'POST',
+        headers: {
+          'X-ACTUAL-TOKEN': token,
+          'X-ACTUAL-FILE-ID': 'enc1',
+          'X-ACTUAL-NAME': encodeURIComponent('Encrypted'),
+          'X-ACTUAL-FORMAT': '2',
+          'X-ACTUAL-ENCRYPT-META': JSON.stringify({ keyId }),
+          'Content-Type': 'application/encrypted-file',
+        },
+        body: new Uint8Array([1, 2, 3]),
+      }),
+      env,
+    );
+    assert.equal(up.status, 200);
+    const { groupId } = (await up.json()).data;
+
+    // user-get-key must report the uploaded key without user-create-key...
+    const key = await postJson('/sync/user-get-key', env, {
+      token,
+      fileId: 'enc1',
+    });
+    assert.equal(key.status, 200);
+    assert.equal((await key.json()).data.id, keyId);
+
+    // ...and sync with that key must pass validation (previously the stored
+    // key stayed NULL and every sync failed with file-key-mismatch).
+    const res = await postSync(env, token, {
+      fileId: 'enc1',
+      groupId,
+      keyId,
+    });
+    assert.equal(res.status, 200);
+  });
+
+  it('rejects oversized message content instead of failing the batch', async () => {
+    const { env, token } = await setup();
+    const { groupId } = (await (await uploadFile(env, token)).json()).data;
+    const res = await postSync(env, token, {
+      fileId: 'budget1',
+      groupId,
+      messages: [
+        {
+          timestamp: ts(Date.now() - 1000, 1, 'BIG'),
+          isEncrypted: false,
+          content: new Uint8Array(2_000_001),
+        },
+      ],
+    });
+    assert.equal(res.status, 400);
+    assert.equal(await res.text(), 'message-too-large');
+  });
+
+  it('duplicate timestamps in one request count once in the trie', async () => {
+    const { env, token } = await setup();
+    const { groupId } = (await (await uploadFile(env, token)).json()).data;
+    const t = ts(Date.now() - 1000, 1, 'DUP');
+    // Same timestamp twice (different content): D1 stores one row, so the
+    // trie must count it once -- XORing twice would cancel it out.
+    const res = await postSync(env, token, {
+      fileId: 'budget1',
+      groupId,
+      messages: [msg(t, 'one'), msg(t, 'two')],
+    });
+    assert.equal(res.status, 200);
+    const decoded = decodeSyncResponse(
+      new Uint8Array(await res.arrayBuffer()),
+    );
+    let expected = emptyTrie();
+    expected = insert(expected, Date.parse(t.slice(0, 24)), t);
+    expected = prune(expected);
+    assert.equal(decoded.merkle, JSON.stringify(expected));
+    // And the row is stored exactly once.
+    const again = await postSync(env, token, { fileId: 'budget1', groupId });
+    assert.equal(
+      decodeSyncResponse(new Uint8Array(await again.arrayBuffer())).messages
+        .length,
+      1,
+    );
+  });
+
+  it('multi-chunk sync converges with the locally computed trie', async () => {
+    const { env, token } = await setup();
+    const { groupId } = (await (await uploadFile(env, token)).json()).data;
+    const base = Date.now() - 300_000;
+    const messages = [];
+    for (let i = 0; i < 250; i++) {
+      messages.push(msg(ts(base + i, i % 0xffff, `N${i}`), `v${i}`));
+    }
+    // One message per millisecond keeps timestamps unique and in order.
+    const res = await postSync(env, token, {
+      fileId: 'budget1',
+      groupId,
+      messages,
+    });
+    assert.equal(res.status, 200);
+    const decoded = decodeSyncResponse(
+      new Uint8Array(await res.arrayBuffer()),
+    );
+    let expected = emptyTrie();
+    for (const m of messages) {
+      expected = insert(expected, Date.parse(m.timestamp.slice(0, 24)), m.timestamp);
+    }
+    expected = prune(expected);
+    assert.equal(decoded.merkle, JSON.stringify(expected));
+  });
+
+  it('corrupt cached trie fails the sync visibly', async () => {
+    const { env, token } = await setup();
+    const { groupId } = (await (await uploadFile(env, token)).json()).data;
+    await env.DB.prepare(
+      'INSERT INTO merkle_nodes (group_id, merkle) VALUES (?, ?) ON CONFLICT (group_id) DO UPDATE SET merkle = excluded.merkle',
+    )
+      .bind(groupId, 'not-json{{{')
+      .run();
+    const res = await postSync(env, token, { fileId: 'budget1', groupId });
+    assert.equal(res.status, 500);
+  });
+
+  it('CORS: preflight succeeds and responses carry ACAO', async () => {
+    const { env } = await setup();
+    let res = await handleRequest(
+      new Request(url('/sync/sync'), { method: 'OPTIONS' }),
+      env,
+    );
+    assert.equal(res.status, 204);
+    assert.equal(res.headers.get('Access-Control-Allow-Origin'), '*');
+    assert.ok(
+      (res.headers.get('Access-Control-Allow-Headers') || '').includes(
+        'X-ACTUAL-TOKEN',
+      ),
+    );
+
+    res = await handleRequest(new Request(url('/health')), env);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('Access-Control-Allow-Origin'), '*');
+    assert.equal(
+      res.headers.get('Access-Control-Expose-Headers'),
+      'X-ACTUAL-SYNC-METHOD',
+    );
   });
 
   it('health and metrics endpoints', async () => {
