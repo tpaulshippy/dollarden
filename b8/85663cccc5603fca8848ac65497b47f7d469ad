@@ -1,0 +1,14 @@
+api/test/murmur.test.js
+  h_6bbd00fe0a456a 3-7,17-18,20-28,30,32
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b885663cccc5603fca8848ac65497b47f7d469ad",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
