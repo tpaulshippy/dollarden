@@ -1,0 +1,46 @@
+apps/ios/README.md
+  h_6bbd00fe0a456a 24-25,63,65-66,68-78,83-88
+apps/ios/Sources/DollarDen/Auth/SessionManager.swift
+  h_6bbd00fe0a456a 8-16,19,22-25,29-40,45,52-67,73-92,95,97,100-106,112-116,118,123,142-143,151
+apps/ios/Sources/DollarDen/Config.swift
+  h_6bbd00fe0a456a 25,27-33
+apps/ios/Sources/DollarDen/Crypto/E2EKeyManager.swift
+  h_6bbd00fe0a456a 7-12,17,20,26-42,65,114-116,123,127-165
+apps/ios/Sources/DollarDen/Models.swift
+  h_6bbd00fe0a456a 55-61,87-98,111-113,119,122-129
+apps/ios/Sources/DollarDen/Store/BudgetStore.swift
+  h_6bbd00fe0a456a 12-13,39-42,44-51,55-56,72,83-97,111-114,116-126,135-139,144,149-155,159-168,178-198
+apps/ios/Sources/DollarDen/Sync/SyncClient.swift
+  h_6bbd00fe0a456a 38-40,42-50,59-103,123-125,128-134,136
+apps/ios/Sources/DollarDen/Sync/SyncEngine.swift
+  h_6bbd00fe0a456a 3,11-17,22-33,36-42,50-51,54-57,60-108,128-134,136,140-141,145
+apps/ios/Sources/DollarDen/Views/DeviceEnrollmentView.swift
+  h_6bbd00fe0a456a 18-19,22-23,37-41,47-56,58,65-70,72-80,93-165
+apps/ios/Sources/DollarDen/Views/MonthlyPlanView.swift
+  h_6bbd00fe0a456a 142-143,361-364,366-369,371-392,509-527,556-569,579,584
+apps/ios/Sources/DollarDen/Views/SettingsView.swift
+  h_6bbd00fe0a456a 3-18,23,25-26,41,43-53,57-60,66-67,69,76-81,90-102
+apps/ios/Sources/DollarDen/Views/SignInView.swift
+  h_6bbd00fe0a456a 16-17,56-77,88
+apps/ios/Sources/DollarDen/Views/TransactionsView.swift
+  h_6bbd00fe0a456a 130-131,135-151,176-184,195-197,209,212
+apps/ios/Sources/DollarDenApp/DollarDenApp.swift
+  h_6bbd00fe0a456a 6-26,29-34,37-43,45-91,96-120
+apps/ios/Tests/DollarDenTests/DollarDenTests.swift
+  h_6bbd00fe0a456a 47-78,80-86,104-310
+apps/ios/Tests/DollarDenTests/SyncClientDecodeTests.swift
+  h_6bbd00fe0a456a 1-107
+upcoming-release-notes/dollar-den-phase-2-ios.md
+  h_6bbd00fe0a456a 6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d6a17311348a22f307283ce791bce266efaede60",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
