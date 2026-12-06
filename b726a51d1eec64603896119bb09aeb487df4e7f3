@@ -1,0 +1,24 @@
+api/README.md
+  h_6bbd00fe0a456a 151
+api/migrations/0002_email_sync.sql
+  h_6bbd00fe0a456a 43-44
+api/src/email.js
+  h_6bbd00fe0a456a 19,539-543,578-596
+api/src/sync.js
+  h_6bbd00fe0a456a 46-48,57-60
+api/src/worker.js
+  h_6bbd00fe0a456a 873-876,886,894-895,902
+api/test/email.test.js
+  h_6bbd00fe0a456a 557-579,849-859,1006-1020
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b726a51d1eec64603896119bb09aeb487df4e7f3",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
