@@ -521,9 +521,14 @@ async function handleUploadUserFile(req, env) {
         )
         .run();
     } else {
-      await env.DB.prepare(
+      // Conditional claim: concurrent re-uploads of the same tombstone each
+      // mint a group, but only the winner's UPDATE commits (deleted = 1).
+      // Losers reload the now-live row and return ITS group, so a retry can
+      // never strand the client on a reset group that loses the last-write
+      // race in D1.
+      const won = await env.DB.prepare(
         `UPDATE files SET group_id = ?, sync_version = ?, name = ?,
-         encrypt_meta = ?, encrypt_key_id = ?, deleted = 0 WHERE id = ?`,
+         encrypt_meta = ?, encrypt_key_id = ?, deleted = 0 WHERE id = ? AND deleted = 1`,
       )
         .bind(
           newGroupId,
@@ -534,6 +539,10 @@ async function handleUploadUserFile(req, env) {
           fileId,
         )
         .run();
+      if ((won.meta?.changes ?? 0) !== 1) {
+        const live = await getFile(env, fileId);
+        return ok({ groupId: live ? live.groupId : newGroupId });
+      }
     }
     return ok({ groupId });
   }
@@ -548,10 +557,10 @@ async function handleUploadUserFile(req, env) {
   // is not the only writer, and validateSyncedFile compares the two -- an
   // upload carrying encryptMeta without this write would fail every later
   // sync with file-key-mismatch. (Validation above guarantees keyId equals
-  // the stored key for existing files, so this write is a no-op there
-  // except to heal rows written before this fix; deleted = 0 resurrects.)
+  // the stored key here, so this write is a no-op except to heal rows
+  // written before this fix.)
   await env.DB.prepare(
-    'UPDATE files SET sync_version = ?, encrypt_meta = ?, encrypt_key_id = ?, name = ?, deleted = 0 WHERE id = ?',
+    'UPDATE files SET sync_version = ?, encrypt_meta = ?, encrypt_key_id = ?, name = ? WHERE id = ?',
   )
     .bind(
       syncFormatVersion != null ? Number(syncFormatVersion) : null,

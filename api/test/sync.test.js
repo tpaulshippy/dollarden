@@ -353,6 +353,42 @@ describe('sync round-trip', () => {
     assert.equal(res.status, 200);
   });
 
+  it('concurrent re-uploads of a deleted file converge on one group', async () => {
+    const { env, token } = await setup();
+    const up = await uploadFile(env, token);
+    assert.equal(up.status, 200);
+    await postJson('/sync/delete-user-file', env, {
+      token,
+      fileId: 'budget1',
+    });
+    // Deterministic rendezvous: hold both R2 writes until both requests have
+    // arrived, so both getFile reads see the tombstone (their UPDATEs then
+    // serialize: the winner claims, the loser reloads the persisted group).
+    const arrivals = [];
+    const origPut = env.BUDGET_BLOBS.put.bind(env.BUDGET_BLOBS);
+    env.BUDGET_BLOBS.put = (...args) =>
+      new Promise(resolve => {
+        arrivals.push(() => resolve(origPut(...args)));
+        if (arrivals.length === 2) arrivals.splice(0).forEach(f => f());
+      });
+    // Two overlapping resurrections each mint a group, but only the winner's
+    // conditional UPDATE commits; the loser reloads and returns the same
+    // persisted group instead of stranding its client on a reset group.
+    const [r1, r2] = await Promise.all([
+      uploadFile(env, token),
+      uploadFile(env, token),
+    ]);
+    assert.equal(r1.status, 200);
+    assert.equal(r2.status, 200);
+    const g1 = (await r1.json()).data.groupId;
+    const g2 = (await r2.json()).data.groupId;
+    assert.equal(g1, g2);
+    const rows = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM files WHERE id = 'budget1' AND deleted = 0`,
+    ).first();
+    assert.equal(rows.n, 1);
+  });
+
   it('re-uploading a deleted file resurrects it with a fresh group', async () => {
     const { env, token } = await setup();
     const up = await uploadFile(env, token);

@@ -90,6 +90,24 @@ describe('protobuf codec', () => {
     assert.throws(() => decodeSyncRequest(bad), /varint overflow/);
   });
 
+  it('skips unknown 64-bit varints but still rejects corrupt ones', () => {
+    // A future uint64 field legitimately encodes to 6-10 bytes: unknown
+    // wire-type-0 fields must skip with the 64-bit reader, not the 32-bit
+    // length guard (which would 500 a valid newer-client message).
+    const known = encodeSyncRequest({ messages: [], fileId: 'f' });
+    const out = [...known];
+    writeVarint(out, (11 << 3) | 0); // unknown varint field 11
+    for (let i = 0; i < 5; i++) out.push(0x80);
+    out.push(0x01); // 6-byte value
+    const req = decodeSyncRequest(Uint8Array.from(out));
+    assert.equal(req.fileId, 'f');
+    // Past the 10-byte protobuf limit the skipper still throws.
+    const corrupt = [...known];
+    writeVarint(corrupt, (11 << 3) | 0);
+    for (let i = 0; i < 11; i++) corrupt.push(0x80);
+    assert.throws(() => decodeSyncRequest(Uint8Array.from(corrupt)), /varint overflow/);
+  });
+
   it('round-trips a large payload through the growable writer', () => {
     // Exercises Writer growth past the initial 64-byte buffer.
     const content = new Uint8Array(200_000).fill(7);

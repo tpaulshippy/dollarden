@@ -173,6 +173,22 @@ class Reader {
     }
   }
 
+  // Bounded 64-bit varint for SKIPPING unknown fields only: a future uint64
+  // field legitimately encodes to 6-10 bytes, which varint() above must
+  // reject (it guards 32-bit lengths against misallocation). Uses arithmetic
+  // instead of `<<` so shifts past 32 do not wrap. Throws past 10 bytes (the
+  // protobuf hard limit) so a corrupt stream cannot spin the skipper.
+  varint64() {
+    let result = 0;
+    for (let i = 0; i < 10; i++) {
+      if (this.pos >= this.buf.length) throw new Error('truncated varint');
+      const b = this.buf[this.pos++];
+      result += (b & 0x7f) * 2 ** (7 * i);
+      if ((b & 0x80) === 0) return result;
+    }
+    throw new Error('varint overflow');
+  }
+
   lenBytes() {
     const len = this.varint();
     if (this.pos + len > this.buf.length) throw new Error('truncated field');
@@ -187,7 +203,9 @@ class Reader {
 
   skip(wireType) {
     if (wireType === WIRE_VARINT) {
-      this.varint();
+      // Unknown fields may be uint64 (up to 10 bytes): skip with the
+      // 64-bit-safe reader, not the 32-bit length guard.
+      this.varint64();
     } else if (wireType === WIRE_64BIT) {
       this.pos += 8;
     } else if (wireType === WIRE_LEN) {
