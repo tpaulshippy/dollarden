@@ -361,16 +361,33 @@ describe('sync round-trip', () => {
       token,
       fileId: 'budget1',
     });
-    // Deterministic rendezvous: hold both R2 writes until both requests have
-    // arrived, so both getFile reads see the tombstone (their UPDATEs then
-    // serialize: the winner claims, the loser reloads the persisted group).
-    const arrivals = [];
+    // Deterministic rendezvous: hold both resurrection claims until both
+    // requests have read the tombstone (their UPDATEs then serialize: the
+    // winner claims, the loser reloads the persisted group). Only the winner
+    // may write the blob: a pre-claim put would let the loser overwrite the
+    // winner's bytes while the row keeps the winner's meta.
+    let puts = 0;
     const origPut = env.BUDGET_BLOBS.put.bind(env.BUDGET_BLOBS);
-    env.BUDGET_BLOBS.put = (...args) =>
-      new Promise(resolve => {
-        arrivals.push(() => resolve(origPut(...args)));
-        if (arrivals.length === 2) arrivals.splice(0).forEach(f => f());
-      });
+    env.BUDGET_BLOBS.put = (...args) => {
+      puts += 1;
+      return origPut(...args);
+    };
+    const origPrepare = env.DB.prepare.bind(env.DB);
+    const claimArrivals = [];
+    env.DB.prepare = sql => {
+      const stmt = origPrepare(sql);
+      if (typeof sql === 'string' && sql.includes('AND deleted = 1')) {
+        const origRun = stmt.run.bind(stmt);
+        stmt.run = (...args) =>
+          new Promise(resolve => {
+            claimArrivals.push(() => resolve(origRun(...args)));
+            if (claimArrivals.length === 2) {
+              claimArrivals.splice(0).forEach(f => f());
+            }
+          });
+      }
+      return stmt;
+    };
     // Two overlapping resurrections each mint a group, but only the winner's
     // conditional UPDATE commits; the loser reloads and returns the same
     // persisted group instead of stranding its client on a reset group.
@@ -383,10 +400,60 @@ describe('sync round-trip', () => {
     const g1 = (await r1.json()).data.groupId;
     const g2 = (await r2.json()).data.groupId;
     assert.equal(g1, g2);
+    assert.equal(puts, 1);
     const rows = await env.DB.prepare(
       `SELECT COUNT(*) AS n FROM files WHERE id = 'budget1' AND deleted = 0`,
     ).first();
     assert.equal(rows.n, 1);
+  });
+
+  it('upload racing a delete reports file-not-found, not a dead group', async () => {
+    const { env, token } = await setup();
+    const up = await uploadFile(env, token);
+    assert.equal(up.status, 200);
+    const groupId = (await up.json()).data.groupId;
+    // Force the interleave the race needs: after the handler's live-row read
+    // resolves, tombstone the file before its UPDATE runs.
+    const origPrepare = env.DB.prepare.bind(env.DB);
+    let flipped = false;
+    env.DB.prepare = sql => {
+      const stmt = origPrepare(sql);
+      if (
+        !flipped &&
+        typeof sql === 'string' &&
+        sql === 'SELECT * FROM files WHERE id = ?'
+      ) {
+        flipped = true;
+        const origFirst = stmt.first.bind(stmt);
+        stmt.first = async (...args) => {
+          const row = await origFirst(...args);
+          await origPrepare('UPDATE files SET deleted = 1 WHERE id = ?')
+            .bind('budget1')
+            .run();
+          return row;
+        };
+      }
+      return stmt;
+    };
+    // Re-upload with the known group (the normal client retry shape).
+    const res = await handleRequest(
+      new Request(url('/sync/upload-user-file'), {
+        method: 'POST',
+        headers: {
+          'X-ACTUAL-TOKEN': token,
+          'X-ACTUAL-FILE-ID': 'budget1',
+          'X-ACTUAL-GROUP-ID': groupId,
+          'X-ACTUAL-NAME': encodeURIComponent('My Budget'),
+          'Content-Type': 'application/encrypted-file',
+        },
+        body: new Uint8Array([9, 9, 9]),
+      }),
+      env,
+    );
+    // The tombstone won: report file-not-found instead of a groupId whose
+    // list/download/sync calls would all treat the file as missing.
+    assert.equal(res.status, 400);
+    assert.equal(await res.text(), 'file-not-found');
   });
 
   it('re-uploading a deleted file resurrects it with a fresh group', async () => {

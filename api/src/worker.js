@@ -495,17 +495,16 @@ async function handleUploadUserFile(req, env) {
     }
   }
 
-  try {
-    await env.BUDGET_BLOBS.put(r2Key(fileId), bytes);
-  } catch (e) {
-    console.log('Error writing file', e);
-    return json({ status: 'error' }, 500);
-  }
-
   if (!currentFile || resurrecting) {
     const newGroupId = crypto.randomUUID();
     groupId = newGroupId;
     if (!currentFile) {
+      try {
+        await env.BUDGET_BLOBS.put(r2Key(fileId), bytes);
+      } catch (e) {
+        console.log('Error writing file', e);
+        return json({ status: 'error' }, 500);
+      }
       await env.DB.prepare(
         `INSERT INTO files (id, group_id, sync_version, name, encrypt_meta, encrypt_key_id, owner)
          VALUES (?, ?, ?, ?, ?, ?, ?)`,
@@ -525,7 +524,9 @@ async function handleUploadUserFile(req, env) {
       // mint a group, but only the winner's UPDATE commits (deleted = 1).
       // Losers reload the now-live row and return ITS group, so a retry can
       // never strand the client on a reset group that loses the last-write
-      // race in D1.
+      // race in D1. The blob write happens AFTER the claim: a pre-claim put
+      // would let the loser overwrite the winner's bytes while the row keeps
+      // the winner's meta (blob/meta from different uploads).
       const won = await env.DB.prepare(
         `UPDATE files SET group_id = ?, sync_version = ?, name = ?,
          encrypt_meta = ?, encrypt_key_id = ?, deleted = 0 WHERE id = ? AND deleted = 1`,
@@ -543,24 +544,48 @@ async function handleUploadUserFile(req, env) {
         const live = await getFile(env, fileId);
         return ok({ groupId: live ? live.groupId : newGroupId });
       }
+      try {
+        await env.BUDGET_BLOBS.put(r2Key(fileId), bytes);
+      } catch (e) {
+        console.log('Error writing file', e);
+        return json({ status: 'error' }, 500);
+      }
     }
     return ok({ groupId });
   }
 
   if (!groupId) {
     groupId = crypto.randomUUID();
-    await env.DB.prepare('UPDATE files SET group_id = ? WHERE id = ?')
+    const minted = await env.DB.prepare(
+      'UPDATE files SET group_id = ? WHERE id = ? AND deleted = 0',
+    )
       .bind(groupId, fileId)
       .run();
+    if ((minted.meta?.changes ?? 0) !== 1) {
+      // Tombstoned after the initial read: the file is gone, so report that
+      // instead of a groupId whose list/download/sync calls all 404.
+      const live = await getFile(env, fileId);
+      if (!live) return new Response('file-not-found', { status: 400 });
+      groupId = live.groupId;
+    }
   }
   // Persist the parsed encrypt key id alongside the meta: user-create-key
   // is not the only writer, and validateSyncedFile compares the two -- an
   // upload carrying encryptMeta without this write would fail every later
   // sync with file-key-mismatch. (Validation above guarantees keyId equals
   // the stored key here, so this write is a no-op except to heal rows
-  // written before this fix.)
-  await env.DB.prepare(
-    'UPDATE files SET sync_version = ?, encrypt_meta = ?, encrypt_key_id = ?, name = ? WHERE id = ?',
+  // written before this fix.) Guarded on deleted = 0: a concurrent delete
+  // tombstoning the file after the initial read must not resurrect its data
+  // under a groupId the client can never use (list/download/sync all treat
+  // tombstones as missing).
+  try {
+    await env.BUDGET_BLOBS.put(r2Key(fileId), bytes);
+  } catch (e) {
+    console.log('Error writing file', e);
+    return json({ status: 'error' }, 500);
+  }
+  const updated = await env.DB.prepare(
+    'UPDATE files SET sync_version = ?, encrypt_meta = ?, encrypt_key_id = ?, name = ? WHERE id = ? AND deleted = 0',
   )
     .bind(
       syncFormatVersion != null ? Number(syncFormatVersion) : null,
@@ -570,6 +595,9 @@ async function handleUploadUserFile(req, env) {
       fileId,
     )
     .run();
+  if ((updated.meta?.changes ?? 0) !== 1) {
+    return new Response('file-not-found', { status: 400 });
+  }
   return ok({ groupId });
 }
 
