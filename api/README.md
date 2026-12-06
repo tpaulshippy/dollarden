@@ -1,0 +1,121 @@
+# Nickel Note sync worker (Phase 1)
+
+Minimal Cloudflare Worker replacing `actual-server` for the free tier: one
+Worker + one D1 + one R2. The unmodified upstream Actual web client syncs
+against it (same `/sync/*` + `/account/*` routes, same
+`application/actual-sync` protobuf, same `X-ACTUAL-SYNC-METHOD: simple`
+semantics). All CRDT merge, rules engine, schedule eval, E2E crypto, and bank
+normalization stay in the client (plan.md §4).
+
+## Layout
+
+| Path | What |
+|---|---|
+| `src/worker.js` | Router + all route handlers (zero dependencies) |
+| `src/proto.js` | Minimal protobuf codec for `sync.proto` (requests/responses/envelopes) |
+| `src/sync.js` | D1 port of `sync-simple.ts` (indexed SELECT-since + batched INSERTs) |
+| `src/auth.js` | Salted SHA-256 passwords (WebCrypto) + HS256 JWT sessions |
+| `src/validation.js` | Port of `app-sync/validation.ts` + file/group id checks |
+| `src/merkle.js`, `src/timestamp.js`, `src/murmur.js` | Ports of the crdt trie/clock/hash (must match upstream bit-for-bit) |
+| `migrations/0001_init.sql` | D1 schema: `users, sessions, files, messages, merkle_nodes, server_prefs` |
+| `test/` | `node:test` suites (no dev dependencies) |
+| `wrangler.toml` | Worker config (D1 + R2 bindings) |
+
+Reference implementations (read-only, never modified): `packages/sync-server/src/app-sync.ts`,
+`packages/sync-server/src/app-sync/`, `packages/sync-server/src/account-db.js`,
+`packages/sync-server/src/db.ts`, `packages/sync-server/src/accounts/password.js`,
+`packages/loot-core/src/server/sync/`, `packages/crdt/src/`.
+
+## Deliberate deviations from upstream
+
+- **Passwords: salted SHA-256, not argon2id/bcrypt.** Argon2/bcrypt cost
+  50–300 ms of CPU; the Workers Free budget is 10 ms per request and
+  `exceededCpu` (1102) kills the isolate. Login is rate-limited (5 attempts /
+  15 min / IP, successes reset) and hashes are versioned (`nn1$…`), so a
+  future pass can upgrade to a heavier KDF via the `users.password_hash`
+  column without invalidating sessions.
+- **Sessions: HS256 JWT + D1 row.** Upstream uses opaque uuid tokens;
+  verifying a JWT per request costs microseconds (no KDF), while login stays
+  the only hashing operation. The D1 `sessions` row preserves logout/expiry
+  revocation. Tokens live 1 year by default (`SESSION_TTL_SECONDS`).
+- **No per-group SQLite files.** `group-*.sqlite` changelogs become D1
+  `messages(group_id, timestamp, content)` with a PK range scan; `file-*.blob`
+  snapshots become R2 `files/<fileId>.blob`. No full-log read/write anywhere
+  (D1 2 MB row / 50 MB result caps): reads are `timestamp > ?` indexed scans,
+  writes are ≤100-statement batches.
+- **Out of scope for Phase 1:** `/api-keys/*`, `/secret/*`, `/admin/*`,
+  `/openid/*`, `/cors-proxy`, and all bank-provider routes
+  (`/simplefin`, `/gocardless`, `/pluggyai`, `/akahu`, `/enablebanking`) return
+  `404 not-found`. Those arrive in Phase 1.5+.
+
+## Deploy
+
+Prerequisites: a Cloudflare account + `wrangler` logged in (`wrangler login`).
+
+```bash
+cd api
+
+# 1. Create the database and bucket (note the printed IDs/names)
+wrangler d1 create nickel-note
+wrangler r2 bucket create nickel-note-blobs
+
+# 2. Point wrangler.toml at them: set database_id and bucket_name.
+
+# 3. Apply the schema (local first, then remote)
+wrangler d1 execute nickel-note --file migrations/0001_init.sql
+wrangler d1 execute nickel-note --remote --file migrations/0001_init.sql
+
+# 4. Set the JWT signing secret (required -- /account/* 500s without it)
+wrangler secret put JWT_SECRET
+
+# 5. Sanity-check the bundle without uploading
+wrangler deploy --dry-run
+
+# 6. Deploy
+wrangler deploy
+```
+
+Point the web client at the worker URL as its server URL (the client appends
+`/sync` and `/account` itself), then use the normal Bootstrap screen to set
+the password.
+
+## Verify
+
+```bash
+cd api
+
+# Unit + round-trip tests (zero deps, node >= 22): 29 tests, exit 0
+node --test test/*.test.js
+
+# Wire-compat against the real @actual-app/crdt protobuf implementation
+# (scratch install only -- never a dependency of api/):
+mkdir -p /tmp/crdt-check && cd /tmp/crdt-check && npm i @actual-app/crdt
+cd /path/to/nickel-note/api
+NODE_PATH=/tmp/crdt-check/node_modules node --test test/*.test.js  # 31 tests
+
+# Static checks
+for f in src/*.js test/*.js; do node --check "$f"; done
+wrangler deploy --dry-run
+```
+
+Manual smoke test against a deployment (replace `$BASE`):
+
+```bash
+# Bootstrap + capture token
+TOKEN=$(curl -s $BASE/account/bootstrap -d '{"password":"pw"}' \
+  | python3 -c 'import sys,json; print(json.load(sys.stdin)["data"]["token"])')
+curl -s $BASE/account/validate -H "X-ACTUAL-TOKEN: $TOKEN" | head -c 200
+curl -s $BASE/health
+curl -s $BASE/metrics
+```
+
+## Free-tier budget notes
+
+- Per `/sync`: 1 HMAC verify + 1 indexed D1 lookup (session) + 1 file lookup
+  + 1 range scan + batched writes. No scans, no KDF, no crypto beyond SHA/HMAC.
+- D1 billed rows ≈ messages returned + messages written (never the full log).
+- Rate limiting is isolate-local (best effort); sessions/JWT expiry is global.
+```
+
+(Plan §4 target: `POST /sync` does verify-JWT → indexed `SELECT since` →
+`INSERT batch` → return `{merkle, messages}`. That is exactly `handleSync`.)
