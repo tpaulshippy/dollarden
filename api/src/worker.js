@@ -577,13 +577,9 @@ async function handleUploadUserFile(req, env) {
   // written before this fix.) Guarded on deleted = 0: a concurrent delete
   // tombstoning the file after the initial read must not resurrect its data
   // under a groupId the client can never use (list/download/sync all treat
-  // tombstones as missing).
-  try {
-    await env.BUDGET_BLOBS.put(r2Key(fileId), bytes);
-  } catch (e) {
-    console.log('Error writing file', e);
-    return json({ status: 'error' }, 500);
-  }
+  // tombstones as missing). The blob write runs AFTER the guarded UPDATEs so
+  // the guard covers the bytes too -- a tombstoned file's blob is never
+  // overwritten (same rule as the resurrection claim above).
   const updated = await env.DB.prepare(
     'UPDATE files SET sync_version = ?, encrypt_meta = ?, encrypt_key_id = ?, name = ? WHERE id = ? AND deleted = 0',
   )
@@ -597,6 +593,12 @@ async function handleUploadUserFile(req, env) {
     .run();
   if ((updated.meta?.changes ?? 0) !== 1) {
     return new Response('file-not-found', { status: 400 });
+  }
+  try {
+    await env.BUDGET_BLOBS.put(r2Key(fileId), bytes);
+  } catch (e) {
+    console.log('Error writing file', e);
+    return json({ status: 'error' }, 500);
   }
   return ok({ groupId });
 }

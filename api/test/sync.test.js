@@ -451,9 +451,14 @@ describe('sync round-trip', () => {
       env,
     );
     // The tombstone won: report file-not-found instead of a groupId whose
-    // list/download/sync calls would all treat the file as missing.
+    // list/download/sync calls would all treat the file as missing -- and the
+    // tombstoned blob is untouched (the put runs after the guarded UPDATE).
     assert.equal(res.status, 400);
     assert.equal(await res.text(), 'file-not-found');
+    assert.deepEqual(
+      (await env.BUDGET_BLOBS.get('files/budget1.blob')).bytes,
+      new Uint8Array([1, 2, 3]),
+    );
   });
 
   it('re-uploading a deleted file resurrects it with a fresh group', async () => {
