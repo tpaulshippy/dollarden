@@ -1,0 +1,46 @@
+.github/workflows/nickel-note-api.yml
+  h_6bbd00fe0a456a 29-32,37-40,60,74,103-111,113-115,121,127,130
+api/README.md
+  h_6bbd00fe0a456a 41-45,73-75,93-99,120,124-125,128,132,151-155
+api/package.json
+  h_6bbd00fe0a456a 9-11
+api/src/auth.js
+  h_6bbd00fe0a456a 136-139,164-166,193-202,204-211,214-219,221-227,229-230,232
+api/src/proto.js
+  h_6bbd00fe0a456a 16-59,61-62,71-72,75-77,80,82-83,86,88-89,92-94,100-105,110-112,114-115,117,129,131,133-137,142,144,146-147,169-172
+api/src/sync.js
+  h_6bbd00fe0a456a 12-18,32-68,70,73-76,95-97,99,102-103,107-111,116,127,161-164,168-188
+api/src/timestamp.js
+  h_6bbd00fe0a456a 14-22,28-34,39
+api/src/validation.js
+  h_6bbd00fe0a456a 20-22,24
+api/src/worker.js
+  h_6bbd00fe0a456a 15,93-100,206,211-213,222-230,240,259-260,270-274,298,325-326,342-347,480-485,491-495,505,508-511,513-537,547-552,554,559,610-611,614-616,650-651,666-667,682-684,689-693,698-699,721-722,738-739,776-807,813-814,847,850
+api/test/auth.test.js
+  h_6bbd00fe0a456a 8-9,11,81,83-85,87-90,152-231
+api/test/helpers.js
+  h_6bbd00fe0a456a 88-89,91-98
+api/test/helpers.test.js
+  h_6bbd00fe0a456a 1-37
+api/test/murmur.test.js
+  h_6bbd00fe0a456a 59-70,75-77,109-132
+api/test/proto-compat.test.js
+  h_6bbd00fe0a456a 3-8
+api/test/proto.test.js
+  h_6bbd00fe0a456a 54-117
+api/test/sync.test.js
+  h_6bbd00fe0a456a 286-294,330-532
+api/test/validation.test.js
+  h_6bbd00fe0a456a 1-129
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "3521cffbbe69f55a9aa87a5d6ddbab2c3ed6dadd",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}

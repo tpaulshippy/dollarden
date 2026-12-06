@@ -1,0 +1,30 @@
+api/README.md
+  h_6bbd00fe0a456a 132,169-177,182-184,187-188,197-199,225-229
+api/migrations/0002_email_sync.sql
+  h_6bbd00fe0a456a 8-12,14-16,21-23,59-63,65-67,75-78,99,101-103,108-110,113-128
+api/src/email.js
+  h_6bbd00fe0a456a 20-21,31-33,35,189-192,195,197,199,209-214,223-227,252-255,260,276,349-350,353-361,443-445,447-449,467-485,487-490,492-493,496-511,513-520,534-538,541,544-545,556,558,561,572-577,589-592,594-600,605,608-615,617,623-624,630,664
+api/src/validation.js
+  h_6bbd00fe0a456a 9-16,39-44
+api/src/worker.js
+  h_6bbd00fe0a456a 818-819,826-833,835-837
+api/test/email.test.js
+  h_6bbd00fe0a456a 10-11,54,57-58,69,191-195,310-364,392-393,397-398,407,409,411,417,420-426,434,438,443-444,455-533,567-568,571,582-587,592,598-717,728,735-740,742-757,760,769-797,845-846,877-999
+api/test/validation.test.js
+  h_6bbd00fe0a456a 76-83
+api/wrangler.toml
+  h_6bbd00fe0a456a 12-15
+upcoming-release-notes/dollarden-phase-1-5-email-sync.md
+  h_6bbd00fe0a456a 2,6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "2aa7ffeaec8ae85ed18d667e962b76388a2ca36c",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
