@@ -1,0 +1,16 @@
+api/src/worker.js
+  h_6bbd00fe0a456a 551-567,599-602,621-636
+api/test/sync.test.js
+  h_6bbd00fe0a456a 356-413
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8bbda2ce387e4799794ec15874680c10576687c6",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
