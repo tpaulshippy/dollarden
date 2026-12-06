@@ -1,0 +1,28 @@
+api/README.md
+  h_6bbd00fe0a456a 17,22,49,51-52,74-82,122,147-194,201-203
+api/migrations/0002_email_sync.sql
+  h_6bbd00fe0a456a 1-100
+api/src/email.js
+  h_6bbd00fe0a456a 1-585
+api/src/worker.js
+  h_6bbd00fe0a456a 7-8,29,52-55,65-68,710-746,762-765,769-779,806-807,832-837
+api/test/email.test.js
+  h_6bbd00fe0a456a 1-581
+api/test/helpers.js
+  h_6bbd00fe0a456a 15,19-24
+api/wrangler.toml
+  h_6bbd00fe0a456a 11-19
+upcoming-release-notes/nickel-note-phase-1-5-email-sync.md
+  h_6bbd00fe0a456a 1-6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "8112ba006fd82a012c36ab100a667339401bfb1a",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}

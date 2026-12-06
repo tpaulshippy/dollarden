@@ -1,0 +1,28 @@
+.github/workflows/nickel-note-api.yml
+  h_6bbd00fe0a456a 1,54,98-99,105-106
+api/README.md
+  h_6bbd00fe0a456a 1,59-60,65-66,87-88,116
+api/migrations/0001_init.sql
+  h_6bbd00fe0a456a 1
+api/package.json
+  h_6bbd00fe0a456a 2,5
+api/src/worker.js
+  h_6bbd00fe0a456a 1
+api/test/helpers.js
+  h_6bbd00fe0a456a 136
+api/wrangler.toml
+  h_6bbd00fe0a456a 1-2,13-14,19-20
+upcoming-release-notes/dollarden-phase-1-worker-shim.md
+  h_6bbd00fe0a456a 3
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "e039fc74df7a377c2eb676f04b8b0a5b5b9d02a6",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
