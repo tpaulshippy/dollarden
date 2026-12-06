@@ -42,7 +42,7 @@ public struct MonthlyPlanView: View {
 
   public var body: some View {
     TabView {
-      BudgetHomeView(store: store)
+      BudgetHomeView(store: store, outbox: outbox)
         .tabItem { Label("Budget", systemImage: "chart.pie") }
       TransactionsView(store: store)
         .tabItem { Label("Track", systemImage: "arrow.left.arrow.right") }
@@ -54,22 +54,37 @@ public struct MonthlyPlanView: View {
 
 // MARK: - Budget home (EveryDollar hero)
 
-/// Single Budget home tab: month title + "Left to Budget" banner,
-/// Planned / Spent / Remaining summary, paycheck income row, then
-/// collapsible category groups with per-category assign + track rows.
+/// Budget home tab: month title + "Left to Budget" banner, Planned / Spent /
+/// Remaining summary, paycheck income row, then collapsible category groups
+/// with per-category assign + track rows. Also surfaces snapshot/outbox
+/// load + persist failures (read-only: the stores expose them, this view only
+/// reads) as a dismissible banner so failures are never silent.
 public struct BudgetHomeView: View {
   @ObservedObject var store: BudgetStore
+  @ObservedObject var outbox: OutboxStore
   @State private var editingIncome = false
   @State private var editingCategory: BudgetCategory?
   @State private var coveringCategory: BudgetCategory?
   @State private var collapsedGroups = Set<UUID>()
+  @State private var errorBannerDismissed = false
 
-  public init(store: BudgetStore) { self.store = store }
+  public init(store: BudgetStore, outbox: OutboxStore) {
+    self.store = store
+    self.outbox = outbox
+  }
+
+  /// First unsettled failure across the snapshot and outbox stores, if any.
+  private var syncErrorMessage: String? {
+    store.lastLoadError ?? outbox.lastLoadError ?? outbox.lastPersistError
+  }
 
   public var body: some View {
     NavigationStack {
       ScrollView {
         VStack(spacing: 16) {
+          if let message = syncErrorMessage, !errorBannerDismissed {
+            errorBanner(message)
+          }
           leftToBudgetBanner
           summaryCard
           incomeCard
@@ -85,6 +100,7 @@ public struct BudgetHomeView: View {
         .padding()
       }
       .navigationTitle(monthTitle(store.month.monthKey))
+      .onChange(of: syncErrorMessage) { _, _ in errorBannerDismissed = false }
       .sheet(isPresented: $editingIncome) {
         EditIncomeSheet(store: store)
       }
@@ -98,6 +114,31 @@ public struct BudgetHomeView: View {
   }
 
   // MARK: Hero banner — the zero-based answer: plannedIncome - totalPlanned.
+
+  /// Dismissible failure banner (snapshot/outbox load or persist error).
+  /// Dismissal is view-local state; the underlying store error is untouched.
+  private func errorBanner(_ message: String) -> some View {
+    HStack(alignment: .top, spacing: 8) {
+      Image(systemName: "exclamationmark.triangle")
+        .foregroundStyle(.red)
+      Text(message)
+        .font(.footnote)
+        .foregroundStyle(.primary)
+      Spacer()
+      Button { errorBannerDismissed = true } label: {
+        Image(systemName: "xmark")
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Dismiss sync error")
+    }
+    .padding()
+    .background(
+      RoundedRectangle(cornerRadius: 12)
+        .fill(Color.red.opacity(0.12))
+    )
+  }
 
   private var leftToBudgetBanner: some View {
     let left = EnvelopeMath.leftToAssign(store.month)
@@ -362,28 +403,107 @@ public struct BudgetHomeView: View {
 /// Anything larger is rejected by `centsFromDollars` (never traps on Int conversion).
 public let maxAmountCents: Int = 9_999_999_999
 
+/// Locale-aware dollars text for prefilling amount fields (2 fraction digits,
+/// current locale), so prefilled text always round-trips through
+/// `centsFromDollars` — including in comma-decimal locales where a hardcoded
+/// "%.2f" string would misparse ("." reads as grouping there).
+func dollarsText(cents: Int) -> String {
+  let formatter = NumberFormatter()
+  formatter.locale = Locale.current
+  formatter.numberStyle = .decimal
+  formatter.minimumFractionDigits = 2
+  formatter.maximumFractionDigits = 2
+  if let text = formatter.string(from: NSNumber(value: Double(cents) / 100.0)) {
+    return text
+  }
+  return String(format: "%.2f", Double(cents) / 100.0)
+}
+
 /// Parse a dollars string ("4500.00") into integer cents.
 ///
-/// Locale-aware: the device decimal/grouping separators are normalized to "."
-/// before parsing. `Decimal`-based with a sane cap (`maxAmountCents`);
-/// infinities/NaN and anything unparseable return nil.
+/// Locale-aware: the device decimal/grouping separators determine how input
+/// is read, so amount fields must be prefilled with `dollarsText(cents:)`.
+/// Grouping separators must be correctly placed (`1,234`, never `1,,234` or
+/// `12,34`); anything else — letters, trailing garbage (`12abc`), exponents
+/// (`1e20`), extra separators — returns nil. Fractional cents round to the
+/// nearest cent (`.plain`/half-up: `1.999` → 200, `1.994` → 199).
+/// `Decimal`-based with a sane cap (`maxAmountCents`); infinities/NaN and
+/// anything unparseable return nil.
 func centsFromDollars(_ text: String) -> Int? {
   var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
   guard !s.isEmpty else { return nil }
-  s = s.replacingOccurrences(of: "\u{00A0}", with: "")
-  s = s.replacingOccurrences(of: " ", with: "")
-  guard !s.isEmpty else { return nil }
-  let decimalSep = Locale.current.decimalSeparator ?? "."
+  var decimalSep = Locale.current.decimalSeparator ?? "."
+  if decimalSep.isEmpty { decimalSep = "." }
   let groupingSep = Locale.current.groupingSeparator ?? ""
-  if !groupingSep.isEmpty, groupingSep != decimalSep {
-    s = s.replacingOccurrences(of: groupingSep, with: "")
-  }
-  if decimalSep != "." {
-    s = s.replacingOccurrences(of: decimalSep, with: ".")
+  let hasGrouping = !groupingSep.isEmpty && groupingSep != decimalSep
+
+  // Space-like characters (regular space, NBSP, narrow NBSP, thin space) are
+  // grouping separators in some locales (e.g. fr-FR) and visual noise in
+  // others. Normalize them to the locale grouping separator when it is
+  // space-like so placement gets validated strictly; otherwise drop them.
+  let spaceVariants = [" ", "\u{00A0}", "\u{202F}", "\u{2009}"] // space, NBSP, narrow NBSP, thin space
+  let groupingIsSpace = hasGrouping && spaceVariants.contains(groupingSep)
+  for variant in spaceVariants
+  where variant != decimalSep && (!hasGrouping || variant != groupingSep) {
+    s = s.replacingOccurrences(of: variant, with: groupingIsSpace ? groupingSep : "")
   }
   guard !s.isEmpty else { return nil }
-  guard let decimal = Decimal(string: s), !decimal.isNaN, decimal >= 0 else { return nil }
-  let centsNumber = (decimal * 100) as NSDecimalNumber
+
+  // Full-string validation: only ASCII digits plus the two locale separators.
+  // This rejects trailing garbage ("12abc"), exponents ("1e20"), signs
+  // ("-5"), and words ("inf", "nan") with no second pass needed.
+  var digitCount = 0
+  for ch in s {
+    if ch.isASCII && ch.isNumber {
+      digitCount += 1
+    } else {
+      let token = String(ch)
+      if token != decimalSep && (!hasGrouping || token != groupingSep) {
+        return nil
+      }
+    }
+  }
+  guard digitCount > 0 else { return nil }
+
+  // At most one decimal separator; the fraction is digits only (it may be
+  // empty, so a trailing separator reads as whole dollars).
+  let parts = s.components(separatedBy: decimalSep)
+  guard parts.count <= 2 else { return nil }
+  var intPart = parts[0]
+  let fracPart = parts.count == 2 ? parts[1] : ""
+  guard fracPart.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+
+  // Grouping separators must sit in valid thousands positions: 1–3 leading
+  // digits followed by groups of exactly 3.
+  if hasGrouping, intPart.contains(groupingSep) {
+    let groups = intPart.components(separatedBy: groupingSep)
+    guard groups.count >= 2,
+      let first = groups.first,
+      (1...3).contains(first.count),
+      first.allSatisfy({ $0.isASCII && $0.isNumber })
+    else { return nil }
+    for group in groups.dropFirst() {
+      guard group.count == 3, group.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+        return nil
+      }
+    }
+    intPart = groups.joined()
+  }
+  guard intPart.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+
+  // Normalized form is now strictly digits with at most one "." — safe for
+  // Decimal(string:) with no residual locale dependence.
+  let normalized = "\(intPart.isEmpty ? "0" : intPart)\(parts.count == 2 ? ".\(fracPart)" : "")"
+  guard let decimal = Decimal(string: normalized), !decimal.isNaN, decimal >= 0 else {
+    return nil
+  }
+  // Round fractional cents to the nearest cent instead of truncating
+  // (1.999 → 200, 1.994 → 199).
+  let scaled = decimal * 100
+  var rounded = Decimal()
+  var mutable = scaled
+  NSDecimalRound(&rounded, &mutable, 0, .plain)
+  let centsNumber = NSDecimalNumber(decimal: rounded)
   if centsNumber == NSDecimalNumber.notANumber { return nil }
   let asDouble = centsNumber.doubleValue
   guard asDouble.isFinite, asDouble >= 0, asDouble <= Double(maxAmountCents) else { return nil }
@@ -421,7 +541,7 @@ private struct EditIncomeSheet: View {
       }
       .navigationTitle("Planned income")
       .onAppear {
-        draft = String(format: "%.2f", Double(store.month.plannedIncome) / 100.0)
+        draft = dollarsText(cents: store.month.plannedIncome)
       }
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
@@ -462,7 +582,7 @@ private struct EditPlannedSheet: View {
       }
       .navigationTitle("Assign dollars")
       .onAppear {
-        draft = String(format: "%.2f", Double(category.planned) / 100.0)
+        draft = dollarsText(cents: category.planned)
       }
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
@@ -548,10 +668,10 @@ public struct MoveMoneySheet: View {
           }
         }
         Section("Amount") {
-          TextField("e.g. \(String(format: "%.2f", Double(max(needed, 0)) / 100.0))", text: $amount)
+          TextField("e.g. \(dollarsText(cents: max(needed, 0)))", text: $amount)
             .decimalKeyboard()
             .onAppear {
-              amount = String(format: "%.2f", Double(max(needed, 0)) / 100.0)
+              amount = dollarsText(cents: max(needed, 0))
             }
           if sourceID != nil {
             Text("Up to \(Money.string(cents: moveCap)) — limited by \(selectedSource?.name ?? "source")'s remaining and what \(target.name) still needs.")

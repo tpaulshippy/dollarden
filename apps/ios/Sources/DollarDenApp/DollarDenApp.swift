@@ -1,5 +1,10 @@
 import DollarDen
+import Foundation
 import SwiftUI
+
+#if canImport(CryptoKit)
+  import CryptoKit
+#endif
 
 /// App entry. Works in light + dark mode via system color scheme (no custom
 /// appearance code — all views use semantic colors).
@@ -56,16 +61,21 @@ public struct DollarDenApp: App {
 
   /// Account-scoped container: one subdirectory per user so two accounts on
   /// one device never share budget snapshots or the outbox FIFO.
-  /// `nil` (signed out) maps to a deliberately empty placeholder.
+  /// `nil`/empty (signed out) maps to a deliberately empty placeholder.
+  ///
+  /// The leaf is `<sanitized-prefix>-<hash8>` where `hash8` is the first 8
+  /// hex chars of SHA256(accountID) (CryptoKit; FNV-1a fallback where
+  /// CryptoKit is unavailable). The hash — not the sanitized name — is the
+  /// identity: pure sanitizing collides (`a/b` vs `a_b`) and leaves `.`/`..`
+  /// unsafe, so the raw ID never touches the filesystem.
   public static func directory(for accountID: String?) -> URL {
     let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-    let leaf: String
-    if let raw = accountID.map(sanitizeAccountID), !raw.isEmpty {
-      leaf = raw
-    } else {
-      leaf = "__signedOut"
+    guard let raw = accountID, !raw.isEmpty else {
+      return base.appendingPathComponent("__signedOut", isDirectory: true)
     }
-    return base.appendingPathComponent(leaf, isDirectory: true)
+    let sanitized = sanitizeAccountID(raw)
+    let stem = sanitized.isEmpty ? "acct" : String(sanitized.prefix(32))
+    return base.appendingPathComponent("\(stem)-\(shortHash(raw))", isDirectory: true)
   }
 
   private static func sanitizeAccountID(_ raw: String) -> String {
@@ -73,12 +83,56 @@ public struct DollarDenApp: App {
     return raw.unicodeScalars.map { allowed.contains($0) ? String($0) : "_" }.joined()
   }
 
+  /// Stable 8-hex-char fingerprint of the raw account ID. CryptoKit SHA256
+  /// where available; FNV-1a otherwise (still collision-safe for directory
+  /// purposes — the point is only that distinct IDs map to distinct leaves).
+  private static func shortHash(_ raw: String) -> String {
+    let bytes = Array(raw.utf8)
+    #if canImport(CryptoKit)
+      let digest = SHA256.hash(data: Data(bytes))
+      return digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+    #else
+      var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+      for byte in bytes {
+        hash ^= UInt64(byte)
+        hash &*= 0x100_0000_01b3
+      }
+      return String(format: "%08x", UInt32(truncatingIfNeeded: hash))
+    #endif
+  }
+
   /// Swap in fresh stores for `accountID`/`monthKey` (sign-in/out, account
   /// switch, or month rollover). The previous account's files stay on disk.
   /// The token is captured by value: it only ever changes on sign-in/out,
   /// both of which route through here via the `isSignedIn`/`accountID`
   /// observers below.
+  ///
+  /// Ordering vs an in-flight sync: `SyncEngine.syncNow` snapshots the
+  /// outbox, awaits the network, then calls `removeFirst` and persists the
+  /// cursor. On a same-account rebuild (month rollover) the new `OutboxStore`
+  /// memory-maps the same `outbox.json`, so swapping mid-flight would let
+  /// the stale completion clobber the new file (last-writer-wins) and drop
+  /// entries the new engine also pushes. The swap therefore waits for the
+  /// old engine's quiescence (`isSyncing == false`) with a bounded ~2s poll
+  /// on the main actor; on timeout the swap still proceeds so the UI never
+  /// wedges (the stale completion then touches only the detached old
+  /// instances, never the new ones).
   private func rebuild(accountID: String?, monthKey newMonth: String) {
+    let oldEngine = engine
+    guard oldEngine.isSyncing else {
+      performRebuild(accountID: accountID, monthKey: newMonth)
+      return
+    }
+    Task { @MainActor in
+      let deadline = Date().addingTimeInterval(2)
+      while oldEngine.isSyncing, Date() < deadline {
+        try? await Task.sleep(for: .milliseconds(100))
+      }
+      performRebuild(accountID: accountID, monthKey: newMonth)
+    }
+  }
+
+  private func performRebuild(accountID: String?, monthKey newMonth: String) {
     let directory = Self.directory(for: accountID)
     try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let box = OutboxStore(directory: directory)

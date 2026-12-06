@@ -52,7 +52,29 @@ final class E2EKeyManagerTests: XCTestCase {
     XCTAssertEqual(E2EKeyManager.mapStatus(errSecAuthFailed), .keychain(errSecAuthFailed))
   }
 
+  /// Live-Keychain probe: runners without Keychain access (CI containers,
+  /// locked keychains) fail even a trivial generate+delete round-trip.
+  /// Returns true when the Keychain is usable.
+  private func keychainAvailable() -> Bool {
+    let probeID = "probe-\(UUID().uuidString)"
+    do {
+      try E2EKeyManager.generateFileKey(fileID: probeID)
+      E2EKeyManager.deleteFileKey(fileID: probeID)
+      return true
+    } catch {
+      E2EKeyManager.deleteFileKey(fileID: probeID)
+      return false
+    }
+  }
+
+  private func requiresKeychain() throws {
+    guard keychainAvailable() else {
+      throw XCTSkip("Keychain unavailable on this runner — skipping live-Keychain test.")
+    }
+  }
+
   func testGenerateTwiceThrowsDuplicate() throws {
+    try requiresKeychain()
     let fileID = "test-\(UUID().uuidString)"
     defer { E2EKeyManager.deleteFileKey(fileID: fileID) }
     try E2EKeyManager.generateFileKey(fileID: fileID)
@@ -62,13 +84,18 @@ final class E2EKeyManagerTests: XCTestCase {
   }
 
   func testRotateReplacesKey() throws {
+    try requiresKeychain()
     let fileID = "test-\(UUID().uuidString)"
     defer { E2EKeyManager.deleteFileKey(fileID: fileID) }
     let first = try E2EKeyManager.generateFileKey(fileID: fileID)
+    // Ciphertext sealed BEFORE the rotation must stay readable (depth-1 `.prev`).
+    let legacyPayload = Data("sealed-before-rotation".utf8)
+    let legacySealed = try E2EKeyManager.seal(legacyPayload, fileID: fileID)
     let second = try E2EKeyManager.rotateFileKey(fileID: fileID)
     let firstRaw = first.withUnsafeBytes { Data($0) }
     let secondRaw = second.withUnsafeBytes { Data($0) }
     XCTAssertNotEqual(firstRaw, secondRaw)
+    XCTAssertEqual(try E2EKeyManager.open(legacySealed, fileID: fileID), legacyPayload)
     // The stored key is the rotated one: seal/open round-trips against it.
     let payload = Data("hello".utf8)
     let sealed = try E2EKeyManager.seal(payload, fileID: fileID)
@@ -121,7 +148,45 @@ private struct FileSnapshot: Codable {
 private func makeTempDir() throws -> URL {
   let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+  // The calling tests never clean these up, so register every minted directory
+  // for removal when the test bundle finishes — no per-test `defer` needed.
+  TempDirCleanup.register(dir)
   return dir
+}
+
+/// Tracks directories minted by `makeTempDir()` and removes them when the
+/// test bundle finishes, so the suite never leaks temp dirs on the runner.
+private enum TempDirCleanup {
+  private static let lock = NSLock()
+  private static var dirs: [URL] = []
+  private static var observerInstalled = false
+
+  static func register(_ dir: URL) {
+    lock.lock()
+    defer { lock.unlock() }
+    if !observerInstalled {
+      XCTestObservationCenter.shared.addTestObserver(TempDirReaper.shared)
+      observerInstalled = true
+    }
+    dirs.append(dir)
+  }
+
+  static func reap() {
+    lock.lock()
+    let pending = dirs
+    dirs.removeAll()
+    lock.unlock()
+    for dir in pending {
+      try? FileManager.default.removeItem(at: dir)
+    }
+  }
+}
+
+private final class TempDirReaper: NSObject, XCTestObservation {
+  static let shared = TempDirReaper()
+  func testBundleDidFinish(_ testBundle: Bundle) {
+    TempDirCleanup.reap()
+  }
 }
 
 private func seedMonth(sourcePlanned: Int, sourceSpent: Int, targetPlanned: Int, targetSpent: Int)

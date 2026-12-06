@@ -35,12 +35,12 @@ final class SyncClientDecodeTests: XCTestCase {
 
   func testMalformedBase64PropagatesUnwrapped() {
     // A bad blob is a protocol violation, not a shape change: it must arrive
-    // as `.malformedMessage`, never wrapped in `.decode`.
+    // as `.malformedMessage`, never wrapped in `.decode` — or anything else.
     XCTAssertThrowsError(
       try SyncClient.decodeResponse(from: responseJSON(messages: ["***"]))
     ) { error in
-      if case SyncClient.SyncError.decode = error {
-        XCTFail("malformed base64 must not be wrapped in .decode")
+      guard case SyncClient.SyncError.malformedMessage = error else {
+        return XCTFail("expected .malformedMessage, got \(error)")
       }
     }
   }

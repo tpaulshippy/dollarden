@@ -41,15 +41,31 @@ public final class SessionManager: ObservableObject {
 
   public init(baseURL: URL = Config.shimBaseURL) {
     self.baseURL = baseURL
-    self.token = Self.readToken()
-    self.username = UserDefaults.standard.string(forKey: Self.usernameKey)
+    let storedName = UserDefaults.standard.string(forKey: Self.usernameKey)
+    let stored = Self.readToken()
+    if stored != nil, (storedName ?? "").isEmpty {
+      // Orphan token with no username (e.g. post-reinstall: UserDefaults was
+      // wiped but the Keychain entry survived). Drop it so `isSignedIn`
+      // (`token != nil`) can never disagree with `accountID` (`username`).
+      let query: [String: Any] = [
+        kSecClass as String: kSecClassGenericPassword,
+        kSecAttrService as String: Self.service,
+        kSecAttrAccount as String: Self.account,
+      ]
+      SecItemDelete(query as CFDictionary)
+      self.token = nil
+      self.username = nil
+    } else {
+      self.token = stored
+      self.username = storedName
+    }
   }
 
   public struct LoginResponse: Decodable {
     public var token: String
   }
 
-  public enum SessionError: Error {
+  public enum SessionError: Error, LocalizedError {
     /// 401/403 from the shim: wrong credentials or forbidden.
     /// The raw HTTP status is kept.
     case authentication(status: Int)
@@ -63,6 +79,25 @@ public final class SessionManager: ObservableObject {
     case decode(Error)
     /// Keychain read/write/delete failed. The raw OSStatus is kept.
     case keychain(OSStatus)
+
+    /// Human-readable text for UI surfaces (sign-in/sign-out banners). Never
+    /// surfaces raw `NSError` text to the user; the underlying values above
+    /// stay attached for logs/diagnostics.
+    public var errorDescription: String? {
+      switch self {
+      case .authentication:
+        return "Wrong username or password. Try again."
+      case .network:
+        return
+          "Can't reach the server. Check your connection and the server URL, then try again."
+      case .server(let status):
+        return "The server returned an unexpected response (HTTP \(status)). Try again later."
+      case .decode:
+        return "The server returned an unexpected response. Try again later."
+      case .keychain:
+        return "Could not access the device keychain. Try again."
+      }
+    }
   }
 
   public func signIn(username: String, password: String) async throws {

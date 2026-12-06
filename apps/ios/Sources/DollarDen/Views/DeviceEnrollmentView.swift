@@ -63,10 +63,10 @@ public struct DeviceEnrollmentView: View {
           .neverAutocapitalize()
           .autocorrectionDisabled()
           .onChange(of: joinCode) { _, _ in
-            if joinBlockedCode != nil, joinCode != joinBlockedCode {
-              joinBlockedCode = nil
-              joinMessage = nil
-            }
+            // Clear on ANY edit so stale invalid/expired/skeleton messages
+            // disappear while typing (and a blocked code unblocks for retry).
+            joinBlockedCode = nil
+            joinMessage = nil
           }
         Button("Join") {
           join()

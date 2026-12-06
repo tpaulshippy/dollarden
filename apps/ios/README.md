@@ -58,7 +58,11 @@ without editing code, in priority order:
    `DOLLAR_DEN_SHIM_URL=https://dollar-den.<you>.workers.dev`
 2. `Info.plist` key `DollarDenShimURL` (for the .xcodeproj/.xcconfig wrapper
    when one is added).
-3. Fallback: `http://localhost:5006` (local `wrangler dev`).
+3. Fallback: `http://localhost:5006` (local `wrangler dev`) — **`#if DEBUG`
+   only** (`Config.shimBaseURL`). Release builds have no fallback: without
+   the environment variable or the `Info.plist` key they trap with a
+   `preconditionFailure` telling you to set one, so the localhost URL can
+   never ship to production.
 
 ## Enroll a device (E2E) — prototype, not functional yet
 
@@ -70,12 +74,13 @@ The enrollment screen exists (Settings → **Devices** → **Enroll a device**,
   (`seal`/`open`). But nothing in the app calls `generateFileKey` yet, so
   on a fresh install tapping **Generate invite code** fails with
   "Could not generate an invite on this device."
-- What does not work yet: the **Join** button is a no-op (a pasted code is
-  never decoded or imported), there is no QR-code scanning (the join side
-  is a paste field only — just the host can *display* a QR), and there is
-  no X25519 exchange. The invite wraps the file key with itself as a
-  structural placeholder; production must use an ephemeral X25519 exchange
-  bound to the joining device's public key.
+- What does not work yet: the **Join** button decodes the pasted code
+  (raw JSON or base64) and rejects malformed or expired codes, but it stops
+  there — a valid code is *not* imported because there is no X25519 exchange
+  yet (the invite wraps the file key with itself as a structural
+  placeholder; production must use an ephemeral X25519 exchange bound to the
+  joining device's public key). There is also no QR-code scanning (the join
+  side is a paste field only — just the host can *display* a QR).
 
 ## Sync contract (against the Phase 1 shim)
 
