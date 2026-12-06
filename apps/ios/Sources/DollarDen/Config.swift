@@ -1,10 +1,10 @@
 import Foundation
 
-/// Build-time configuration for the Nickel Note iOS client.
+/// Build-time configuration for the Dollar Den iOS client.
 ///
 /// The shim base URL is resolved in order:
-/// 1. `NICKEL_NOTE_SHIM_URL` environment variable (Xcode scheme / Test Plan)
-/// 2. `NickelNoteShimURL` key in the app's Info.plist
+/// 1. `DOLLAR_DEN_SHIM_URL` environment variable (Xcode scheme / Test Plan)
+/// 2. `DollarDenShimURL` key in the app's Info.plist
 /// 3. `defaultShimURL` below (local dev default)
 ///
 /// Production builds must override this — never hard-code a production URL.
@@ -12,12 +12,12 @@ public enum Config {
   public static let defaultShimURL = URL(string: "http://localhost:5006")!
 
   public static var shimBaseURL: URL {
-    if let env = ProcessInfo.processInfo.environment["NICKEL_NOTE_SHIM_URL"],
+    if let env = ProcessInfo.processInfo.environment["DOLLAR_DEN_SHIM_URL"],
       let url = URL(string: env)
     {
       return url
     }
-    if let plist = Bundle.main.object(forInfoDictionaryKey: "NickelNoteShimURL") as? String,
+    if let plist = Bundle.main.object(forInfoDictionaryKey: "DollarDenShimURL") as? String,
       let url = URL(string: plist)
     {
       return url

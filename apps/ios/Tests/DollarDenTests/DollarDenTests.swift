@@ -1,6 +1,6 @@
 import XCTest
 
-@testable import NickelNote
+@testable import DollarDen
 
 final class EnvelopeMathTests: XCTestCase {
   private func sampleMonth() -> BudgetMonth {

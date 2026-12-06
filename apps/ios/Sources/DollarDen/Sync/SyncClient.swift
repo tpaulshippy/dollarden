@@ -1,6 +1,6 @@
 import Foundation
 
-/// Minimal HTTP client for the nickel-note Worker shim (plan.md §4 + §12/Phase 1).
+/// Minimal HTTP client for the dollar-den Worker shim (plan.md §4 + §12/Phase 1).
 ///
 /// Contract (documented, Phase 1 lane owns the server side):
 /// - `POST {baseURL}/sync` with header `X-ACTUAL-SYNC-METHOD: simple`

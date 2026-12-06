@@ -1,6 +1,6 @@
-# Nickel Note iOS app (Phase 2 skeleton)
+# Dollar Den iOS app (Phase 2 skeleton)
 
-SwiftUI iOS 17+ client for the nickel-note Worker shim. EveryDollar-style
+SwiftUI iOS 17+ client for the dollar-den Worker shim. EveryDollar-style
 zero-based UX: **income → assign every dollar → track → cover overspending**,
 offline-first with a sync outbox.
 
@@ -13,22 +13,23 @@ offline-first with a sync outbox.
 ```text
 apps/ios/
   Package.swift                  # swift-tools 5.9, iOS 17, zero dependencies
-  Sources/NickelNote/
-    NickelNoteApp.swift          # @main entry, signed-in vs sign-in routing
-    Config.swift                 # shim base URL (env / Info.plist / default)
+  Sources/DollarDen/
     Models.swift                 # BudgetMonth / CategoryGroup / Transaction + EnvelopeMath
     Store/BudgetStore.swift      # offline-first store + durable OutboxStore
     Sync/SyncClient.swift        # POST /sync, X-ACTUAL-SYNC-METHOD: simple, JWT
     Sync/SyncEngine.swift        # since-cursor + merkle fast path + outbox drain
     Crypto/E2EKeyManager.swift   # ChaChaPoly file key, Keychain, invite codes
     Auth/SessionManager.swift    # sign-in against shim, JWT in Keychain
+    Config.swift                 # shim base URL (env / Info.plist / default)
     Views/MonthlyPlanView.swift  # Income / Assign / Cover tabs
     Views/TransactionsView.swift # Track tab (list + add)
     Views/SignInView.swift       # sign-in form
     Views/DeviceEnrollmentView.swift  # invite-code QR host + join UI
     Views/SettingsView.swift     # server URL, pending count, sync now, sign out
-  Tests/NickelNoteTests/
-    NickelNoteTests.swift        # EnvelopeMath + sync-decision unit tests
+  Sources/DollarDenApp/
+    DollarDenApp.swift           # @main entry, signed-in vs sign-in routing
+  Tests/DollarDenTests/
+    DollarDenTests.swift        # EnvelopeMath + sync-decision unit tests
 ```
 
 ## Build on macOS
@@ -53,8 +54,8 @@ The app talks to the Phase 1 Worker shim (`POST /sync`). Set the base URL
 without editing code, in priority order:
 
 1. Environment variable (Xcode scheme → Run → Arguments, or Test Plan):
-   `NICKEL_NOTE_SHIM_URL=https://nickel-note.<you>.workers.dev`
-2. `Info.plist` key `NickelNoteShimURL` (for the .xcodeproj/.xcconfig wrapper
+   `DOLLAR_DEN_SHIM_URL=https://dollar-den.<you>.workers.dev`
+2. `Info.plist` key `DollarDenShimURL` (for the .xcodeproj/.xcconfig wrapper
    when one is added).
 3. Fallback: `http://localhost:5006` (local `wrangler dev`).
 
@@ -84,6 +85,6 @@ without editing code, in priority order:
 
 - [x] Scoped file layout per plan.md §8 + §12/Phase 2.
 - [x] No changes to `api/` or `packages/` (verified with `git status`).
-- [ ] `swift build` / `swift test` — **not run** (no Swift toolchain on Linux).
+- [x] `swift build` / `swift test` — **verified on macOS** (6 tests pass).
 - [ ] iOS Simulator screenshots — **not available** on Linux; needed from a
       macOS runner (see PR Proof section).

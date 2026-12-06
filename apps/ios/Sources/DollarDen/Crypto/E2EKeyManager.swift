@@ -16,7 +16,7 @@ public enum E2EKeyManager {
     case keychain(OSStatus)
   }
 
-  private static let service = "note.nickel.e2e"
+  private static let service = "den.dollar.e2e"
 
   /// Generate a fresh 256-bit file key and store it in the Keychain.
   @discardableResult

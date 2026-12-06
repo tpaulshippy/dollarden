@@ -11,7 +11,7 @@ public final class SessionManager: ObservableObject {
   public var isSignedIn: Bool { token != nil }
 
   private let baseURL: URL
-  private static let service = "note.nickel.session"
+  private static let service = "den.dollar.session"
   private static let account = "jwt"
 
   public init(baseURL: URL = Config.shimBaseURL) {

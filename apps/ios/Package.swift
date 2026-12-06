@@ -1,26 +1,33 @@
 // swift-tools-version: 5.9
 import PackageDescription
 
-// Nickel Note iOS client — SwiftPM layout so the package opens directly in
+// Dollar Den iOS client — SwiftPM layout so the package opens directly in
 // Xcode on macOS (File > Open > apps/ios). No third-party dependencies:
 // SwiftUI + Foundation + CryptoKit + Security only.
 let package = Package(
-  name: "NickelNote",
+  name: "DollarDen",
   platforms: [
     .iOS(.v17),
+    .macOS(.v14),
   ],
   products: [
-    .library(name: "NickelNote", targets: ["NickelNote"]),
+    .library(name: "DollarDen", targets: ["DollarDen"]),
+    .executable(name: "DollarDenApp", targets: ["DollarDenApp"]),
   ],
   targets: [
     .target(
-      name: "NickelNote",
-      path: "Sources/NickelNote"
+      name: "DollarDen",
+      path: "Sources/DollarDen"
+    ),
+    .executableTarget(
+      name: "DollarDenApp",
+      dependencies: ["DollarDen"],
+      path: "Sources/DollarDenApp"
     ),
     .testTarget(
-      name: "NickelNoteTests",
-      dependencies: ["NickelNote"],
-      path: "Tests/NickelNoteTests"
+      name: "DollarDenTests",
+      dependencies: ["DollarDen"],
+      path: "Tests/DollarDenTests"
     ),
   ]
 )

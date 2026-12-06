@@ -87,3 +87,19 @@ public enum EnvelopeMath {
     month.groups.flatMap(\.categories).filter(\.isOverspent)
   }
 }
+
+public enum MonthKey {
+  public static var current: String {
+    let parts = Calendar.current.dateComponents([.year, .month], from: Date())
+    return String(format: "%04d-%02d", parts.year ?? 2000, parts.month ?? 1)
+  }
+}
+
+public enum Money {
+  public static func string(cents: Int) -> String {
+    let f = NumberFormatter()
+    f.numberStyle = .currency
+    f.currencyCode = Locale.current.currencyCode ?? "USD"
+    return f.string(from: NSNumber(value: Double(cents) / 100.0)) ?? "\(cents)"
+  }
+}
