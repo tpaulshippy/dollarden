@@ -1014,6 +1014,11 @@ describe('/email/* routes + scheduled wiring', () => {
     // Disabling with garbage input keeps the stored mailbox (binds null).
     const disableGarbage = await post(JSON.stringify({ fileId: 'budget1', enabled: false, gmailAddress: 'not-an-address' }));
     assert.equal(disableGarbage.status, 200);
+    // Over-long mailboxes are rejected before storage (RFC 5321: 254 max).
+    assert.equal(
+      (await post(JSON.stringify({ fileId: 'budget1', gmailAddress: `${'a'.repeat(250)}@x.com` }))).status,
+      400,
+    );
     assert.equal(
       (await env.DB.prepare(`SELECT gmail_address AS a FROM email_accounts WHERE file_id = 'budget1'`).first()).a,
       'me@x.com',

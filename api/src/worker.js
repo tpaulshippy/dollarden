@@ -875,8 +875,11 @@ async function handleEmailOptIn(req, env) {
   // never match the cron's To/Cc check and the file would stage nothing.
   let mailbox = null;
   if (enabled) {
+    // Single mailbox, RFC 5321 cap (254 chars): an unbounded value would be
+    // stored and re-sent as the Gmail `to:` query on every cron tick.
     if (
       typeof gmailAddress !== 'string' ||
+      gmailAddress.trim().length > 254 ||
       !/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(
         gmailAddress.trim(),
       )
