@@ -92,3 +92,11 @@ US/CA: SimpleFIN ($15/yr flat, ~daily refresh) — cheapest, no per-bank fee. EU
 - Web + PWA + community iOS sync against the Worker with E2E on.
 - Single-user free-tier budgets green for 30 days (req/CPU/D1/R2 dashboards linked in README).
 - Multi-tenant mode flagged experimental until Paid-tier load test passes.
+
+## 12. Build order (decided 2026-12-06 — plan only, no code yet)
+
+- Full native iOS build with sync, backend = the nickel-note Worker shim in this repo (not upstream `actual-server`, not local-only-first).
+- Phase 1 — Worker shim (`api/` only, do not touch `packages/`): Hono/plain Worker, D1 (`users, sessions, files, messages, merkle`) + R2 (`file-*.blob`), `POST /sync` protobuf compat + JWT sessions (bcrypt at login only), `wrangler.toml` + migrations + deploy README. Contract: unmodified upstream Actual web client syncs against it. Validate: `wrangler deploy --dry-run` + sync round-trip tests.
+- Phase 1.5 — Bank cron (opt-in): single hourly cron → Queue → Workflow → provider passthrough (SimpleFIN / Enable Banking / Pluggy.ai / Akahu), per plan §5. Deferred until on-demand sync is green.
+- Phase 2 — Native iOS app (`apps/ios/` only): SwiftUI iOS 17+, EveryDollar-style zero-based UX (monthly plan: income → assign every dollar → track → cover overspending), offline-first store, sign-in + sync against the shim, invite-code device enrollment + opaque E2E blobs mirroring `tpaulshippy/keep-cooking`. No PWA wrapper, no Electron, no changes to `api/` or `packages/`.
+- Repo layout mirrors keep-cooking: `api/` (Worker) + `apps/ios/` (SwiftUI). Upstream `packages/` stays pristine so monthly Actual rebases stay a small tax (plan §"stay current": thin shim, never fork `loot-core`).
