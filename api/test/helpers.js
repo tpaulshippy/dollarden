@@ -12,10 +12,16 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 
 const root = join(dirname(fileURLToPath(import.meta.url)), '..');
-export const MIGRATION_SQL = readFileSync(
+export const MIGRATION_SQL_0001 = readFileSync(
   join(root, 'migrations', '0001_init.sql'),
   'utf8',
 );
+export const MIGRATION_SQL_0002 = readFileSync(
+  join(root, 'migrations', '0002_email_sync.sql'),
+  'utf8',
+);
+// All migrations in order (Phase 1 + Phase 1.5).
+export const MIGRATION_SQL = MIGRATION_SQL_0001 + '\n' + MIGRATION_SQL_0002;
 
 function normalizeValue(v) {
   // node:sqlite may return BigInt for INTEGER; D1 returns numbers.
