@@ -17,7 +17,8 @@
 // as the follow-up).
 
 import { syncMessages } from './sync.js';
-import { timestampToString, ZERO_TIMESTAMP } from './timestamp.js';
+import { parseTimestamp, timestampToString, ZERO_TIMESTAMP } from './timestamp.js';
+import { EMAIL_GROUP_SUFFIX } from './validation.js';
 
 export const VERSION = '1.5.0';
 
@@ -27,9 +28,11 @@ export const MAX_EMAILS_PER_RUN = 20;
 export const DEDUP_WINDOW_DAYS = 2;
 
 // Template for adding the next bank's parser (covers every column the engine
-// reads; copy, fill in, INSERT into email_parsers). Fidelity rows are seeded
-// in migrations/0002_email_sync.sql.
+// reads; copy, fill in (file_id = the target file id for a per-file row,
+// NULL for a global library row), INSERT into email_parsers). Fidelity rows
+// are seeded in migrations/0002_email_sync.sql.
 export const PARSER_TEMPLATE = {
+  file_id: '<file-id-or-null>',
   name: 'bank_name_event',
   from_pattern: 'alerts@bank.example',
   subject_pattern: 'transaction alert',
@@ -183,12 +186,17 @@ export async function idempotencyKey(fields) {
 // Server-minted HULC timestamp for cron-inserted envelopes. Distinct node id
 // (`E4...`) so server messages never collide with client counters; validated
 // by the same parseTimestamp + future-drift checks as client messages.
+// notBeforeMillis (unixepoch ms) pins the floor: callers pass the group's
+// current MAX so the minted timestamp is strictly greater than every
+// existing message -- otherwise a client syncing `since` its maximum could
+// miss this insert during clock drift or concurrent sync.
 const EMAIL_SYNC_NODE = 'E41159C000000001';
 let serverCounter = Math.floor(Math.random() * 0xffff);
-export function mintServerTimestamp(now = Date.now()) {
+export function mintServerTimestamp(now = Date.now(), notBeforeMillis = 0) {
   serverCounter = (serverCounter + 1) & 0xffff;
+  const millis = notBeforeMillis >= now ? notBeforeMillis + 1 : now;
   return timestampToString({
-    millis: now,
+    millis,
     counter: serverCounter,
     node: EMAIL_SYNC_NODE,
   });
@@ -198,8 +206,12 @@ export function toCents(amount) {
   return Math.round(Number(amount) * 100);
 }
 
-// Load this file's parsers: per-file rows shadow globals; globals (file_id
-// NULL) form the shared template library. One indexed query.
+// Load this file's parsers: per-file rows shadow same-name globals; globals
+// (file_id NULL) form the shared template library. One indexed query, with
+// the shadowing applied in JS so a per-file override can never double-stage
+// alongside the library row it replaces (their idempotency keys would
+// otherwise collapse only when the parses agree, and double-sync when they
+// differ).
 export async function loadParsers(db, fileId) {
   const res = await db
     .prepare(
@@ -208,7 +220,11 @@ export async function loadParsers(db, fileId) {
     )
     .bind(fileId)
     .all();
-  return (res.results ?? []).filter(p => validateParser(p) == null);
+  const valid = (res.results ?? []).filter(p => validateParser(p) == null);
+  const perFileNames = new Set(
+    valid.filter(p => p.file_id != null).map(p => p.name),
+  );
+  return valid.filter(p => p.file_id != null || !perFileNames.has(p.name));
 }
 
 // --- Gmail fetch (Workers have no raw TCP, so IMAP is impossible here;
@@ -233,12 +249,15 @@ function gmailBody(payload) {
   return '';
 }
 
-export async function fetchAlertEmails(env, { maxResults = MAX_EMAILS_PER_RUN } = {}) {
+export async function fetchAlertEmails(
+  env,
+  { maxResults = MAX_EMAILS_PER_RUN, query = 'newer_than:2d' } = {},
+) {
   const token = env.GMAIL_API_TOKEN;
   if (!token) return { emails: [], skipped: 'no-email-credentials' };
   const base = 'https://gmail.googleapis.com/gmail/v1/users/me/messages';
   const listRes = await fetch(
-    `${base}?q=${encodeURIComponent('newer_than:2d')}&maxResults=${maxResults}`,
+    `${base}?q=${encodeURIComponent(query)}&maxResults=${maxResults}`,
     { headers: { Authorization: `Bearer ${token}` } },
   );
   if (!listRes.ok) return { emails: [], skipped: `list-${listRes.status}` };
@@ -254,19 +273,10 @@ export async function fetchAlertEmails(env, { maxResults = MAX_EMAILS_PER_RUN } 
     emails.push({
       emailId: full.id,
       from: headers.From ?? '',
+      to: headers.To ?? '',
       subject: headers.Subject ?? '',
       body: gmailBody(full.payload),
     });
-    // Last-run watermark for the next cron (cheap, per run).
-    try {
-      await env.DB.prepare(
-        `UPDATE email_accounts SET last_message_id = ? WHERE enabled = 1 AND (last_message_id IS NULL OR last_message_id < ?)`,
-      )
-        .bind(full.id, full.id)
-        .run();
-    } catch {
-      // Watermark is best-effort; the email itself is already captured.
-    }
   }
   return { emails };
 }
@@ -336,9 +346,19 @@ export async function stageEmail(db, fileId, email, parsers, opts = {}) {
            WHERE file_id = ? AND transaction_type = 'authorization'
              AND amount = ? AND card_last_four = ?
              AND matched_posted_id IS NULL
+             AND ((account = ?) OR (account IS NULL AND ? IS NULL))
+             AND transaction_date BETWEEN date(?, '-30 days') AND date(?)
            ORDER BY transaction_date DESC, id DESC LIMIT 1`,
         )
-        .bind(fileId, parsed.amount, parsed.cardLastFour)
+        .bind(
+          fileId,
+          parsed.amount,
+          parsed.cardLastFour,
+          parsed.account,
+          parsed.account,
+          parsed.transactionDate,
+          parsed.transactionDate,
+        )
         .first();
       if (auth) {
         matchedAuthId = auth.id;
@@ -420,8 +440,13 @@ export async function stageEmail(db, fileId, email, parsers, opts = {}) {
     }
     const stagedId = ins.meta.last_row_id;
     if (matchedAuthId) {
+      // The authorization is consumed by this posted charge: link it and move
+      // it to `linked` so it is never sync-inserted -- otherwise the one card
+      // charge would enter the ledger twice (once as auth, once as posted).
       await db
-        .prepare(`UPDATE email_transactions SET matched_posted_id = ? WHERE id = ?`)
+        .prepare(
+          `UPDATE email_transactions SET matched_posted_id = ?, sync_state = 'linked' WHERE id = ?`,
+        )
         .bind(stagedId, matchedAuthId)
         .run();
     }
@@ -439,19 +464,60 @@ export async function stageEmail(db, fileId, email, parsers, opts = {}) {
   return { staged, skipped };
 }
 
-// Insert a staged row into the file's sync changelog via syncMessages() --
-// the SAME path POST /sync uses, so merkle/trie stay correct and clients
-// merge it like any other message. The envelope is opaque JSON the client
-// (Phase 2 iOS/web) maps onto ledger transactions; the server never writes
-// client tables directly.
+// Email envelopes live in a dedicated per-file message group (`<group>:email`)
+// rather than the file's own changelog group. Unmodified Actual clients sync
+// only the file's group and decode every envelope's content as a protobuf
+// `Message` applied to a client table -- an opaque JSON envelope there would
+// fail decode/apply and break sync for the whole file. The Phase 2 client
+// syncs the `:email` group explicitly (same POST /sync path and merkle
+// mechanics, disjoint history).
+// Single source of truth lives in validation.js (the sync validator must
+// accept the suffixed group); re-exported here for the email pipeline.
+export { EMAIL_GROUP_SUFFIX };
+
+export function emailGroupFor(groupId) {
+  return `${groupId}${EMAIL_GROUP_SUFFIX}`;
+}
+
+// Insert a staged row into the file's email message group via syncMessages()
+// -- the SAME path POST /sync uses, so merkle/trie stay correct. The envelope
+// is opaque JSON the envelope-aware client (Phase 2 iOS/web) maps onto
+// ledger transactions; the server never writes client tables directly.
 export async function syncInsertStaged(db, fileId, groupId, stagedId) {
-  const row = await db
+  // Atomic claim: only the winner moves ready -> syncing, so overlapping
+  // cron ticks cannot sync-insert one staged row twice (each would mint a
+  // distinct timestamp, i.e. a duplicate ledger entry).
+  const claim = await db
     .prepare(
-      `SELECT * FROM email_transactions WHERE id = ? AND file_id = ? AND sync_state = 'ready'`,
+      `UPDATE email_transactions SET sync_state = 'syncing', claimed_at = unixepoch()
+       WHERE id = ? AND file_id = ? AND sync_state = 'ready'`,
     )
     .bind(stagedId, fileId)
+    .run();
+  if ((claim.meta?.changes ?? 0) === 0) {
+    return { inserted: false, reason: 'not-ready' };
+  }
+  const fail = async reason => {
+    await db
+      .prepare(
+        `UPDATE email_transactions SET sync_state = 'ready', claimed_at = NULL WHERE id = ?`,
+      )
+      .bind(stagedId)
+      .run();
+    return { inserted: false, reason };
+  };
+  const row = await db
+    .prepare(`SELECT * FROM email_transactions WHERE id = ? AND file_id = ?`)
+    .bind(stagedId, fileId)
     .first();
-  if (!row) return { inserted: false, reason: 'not-ready' };
+  if (!row) return fail('not-ready');
+  // Authorizations never sync-insert: they exist to enrich the posted charge
+  // (merchant) and are marked `linked` on match. Syncing them would double
+  // the ledger entry -- and an unmatched auth is card activity, not money
+  // movement, so it stays staged for the client to surface, never synced.
+  if (row.transaction_type === 'authorization') {
+    return fail('authorization');
+  }
   const envelope = JSON.stringify({
     type: 'email-transaction',
     version: 1,
@@ -465,13 +531,18 @@ export async function syncInsertStaged(db, fileId, groupId, stagedId) {
     transactionType: row.transaction_type,
     emailSubject: row.email_subject,
   });
-  // Cheap indexed MAX so `since` stays a tight range scan, never a full log.
+  // Cheap indexed MAX so `since` stays a tight range scan, never a full log;
+  // its millis also floor the minted timestamp (monotonic group clock: the
+  // new timestamp is strictly greater than the group maximum, so clients
+  // syncing `since` their maximum cannot miss it during drift/concurrency).
+  const emailGroup = emailGroupFor(groupId);
   const maxRow = await db
     .prepare(`SELECT MAX(timestamp) AS m FROM messages WHERE group_id = ?`)
-    .bind(groupId)
+    .bind(emailGroup)
     .first();
   const since = maxRow?.m ?? ZERO_TIMESTAMP;
-  const msgTs = mintServerTimestamp();
+  const maxMillis = maxRow?.m ? (parseTimestamp(maxRow.m)?.millis ?? 0) : 0;
+  const msgTs = mintServerTimestamp(Date.now(), maxMillis);
   const result = await syncMessages(
     db,
     [
@@ -482,12 +553,12 @@ export async function syncInsertStaged(db, fileId, groupId, stagedId) {
       },
     ],
     since,
-    groupId,
+    emailGroup,
   );
-  if (result.error) return { inserted: false, reason: result.error };
+  if (result.error) return fail(result.error);
   await db
     .prepare(
-      `UPDATE email_transactions SET sync_state = 'synced', actual_message_timestamp = ? WHERE id = ?`,
+      `UPDATE email_transactions SET sync_state = 'synced', actual_message_timestamp = ? WHERE id = ? AND sync_state = 'syncing'`,
     )
     .bind(msgTs, stagedId)
     .run();
@@ -498,6 +569,12 @@ export async function syncInsertStaged(db, fileId, groupId, stagedId) {
 // Returns counts only -- never email content (nothing PII leaves in logs).
 export async function handleEmailCron(env, opts = {}) {
   const fetchEmails = opts.fetchEmails ?? fetchAlertEmails;
+  // Reclaim claims stranded by a crashed tick (older than an hour -- never a
+  // live tick's claim) so their rows retry instead of sticking in `syncing`.
+  await env.DB.prepare(
+    `UPDATE email_transactions SET sync_state = 'ready', claimed_at = NULL
+     WHERE sync_state = 'syncing' AND (claimed_at IS NULL OR claimed_at < unixepoch() - 3600)`,
+  ).run();
   const accounts = (
     (
       await env.DB.prepare(
@@ -506,31 +583,51 @@ export async function handleEmailCron(env, opts = {}) {
     ).results ?? []
   );
   if (accounts.length === 0) return { files: 0, staged: 0, inserted: 0, skipped: 0 };
-  const { emails } = await fetchEmails(env);
-  if (emails.length === 0) return { files: accounts.length, staged: 0, inserted: 0, skipped: 0 };
   let staged = 0;
   let inserted = 0;
   let skipped = 0;
+  // Tick-wide email cap: per-account fetches stop drawing once the tick has
+  // seen MAX_EMAILS_PER_RUN emails, bounding Gmail + D1 work per run no
+  // matter how many files are opted in.
+  let emailBudget = MAX_EMAILS_PER_RUN;
   for (const acct of accounts) {
+    // No address, no mailbox: without a gmail_address the tick cannot scope
+    // the fetch to this file's mailbox, and sharing one fetch across files
+    // would stage file A's alerts into file B. Skip loudly (counted).
+    if (!acct.gmail_address) {
+      skipped += 1;
+      continue;
+    }
     const file = await env.DB.prepare(`SELECT * FROM files WHERE id = ?`)
       .bind(acct.file_id)
       .first();
     if (!file || file.deleted) {
-      skipped += emails.length;
+      skipped += emailBudget;
       continue;
     }
+    if (emailBudget <= 0) break;
+    // Per-account mailbox query: each file fetches only its own alerts, so
+    // one file's charges can never leak into another file's staging.
+    const { emails } = await fetchEmails(env, {
+      query: `to:${acct.gmail_address} newer_than:2d`,
+      maxResults: Math.min(emailBudget, MAX_EMAILS_PER_RUN),
+    });
+    emailBudget -= emails.length;
     const parsers = await loadParsers(env.DB, acct.file_id);
-    for (const email of emails.slice(0, MAX_EMAILS_PER_RUN)) {
+    for (const email of emails) {
       const r = await stageEmail(env.DB, acct.file_id, email, parsers);
       staged += r.staged;
       skipped += r.skipped;
       if (!file.group_id) continue;
       // Sync-insert what this email just staged (scoped, newest first).
+      // Authorizations are excluded: they enrich posted charges and are
+      // never money movement (syncInsertStaged refuses them regardless).
       const ready = (
         (
           await env.DB.prepare(
             `SELECT id FROM email_transactions
              WHERE file_id = ? AND sync_state = 'ready' AND email_id = ?
+               AND transaction_type != 'authorization'
              ORDER BY id DESC LIMIT 5`,
           ).bind(acct.file_id, email.emailId ?? null).all()
         ).results ?? []
@@ -564,7 +661,7 @@ export async function getEmailStatus(db, fileId) {
     .bind(fileId)
     .first();
   const acct = await db
-    .prepare(`SELECT enabled, last_run_at, last_message_id FROM email_accounts WHERE file_id = ?`)
+    .prepare(`SELECT enabled, last_run_at FROM email_accounts WHERE file_id = ?`)
     .bind(fileId)
     .first();
   const parserCount = await db
@@ -577,7 +674,6 @@ export async function getEmailStatus(db, fileId) {
     fileId,
     enabled: (acct?.enabled ?? 0) === 1,
     lastRunAt: acct?.last_run_at ?? null,
-    lastMessageId: acct?.last_message_id ?? null,
     staged: byState,
     openFlags: openFlags?.n ?? 0,
     parsers: parserCount?.n ?? 0,

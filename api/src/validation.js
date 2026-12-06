@@ -6,6 +6,14 @@
 // SYNC_FORMAT_VERSION = 2).
 export const SYNC_FORMAT_VERSION = 2;
 
+// Dollar Den extension (no upstream equivalent): email-alert envelopes live
+// in a dedicated per-file message group (`<groupId>:email`) so unmodified
+// clients syncing the file's own group never see opaque envelopes they would
+// fail to decode/apply. The envelope-aware (Phase 2) client syncs the
+// suffixed group explicitly through the same POST /sync path. Mirrored as
+// EMAIL_GROUP_SUFFIX in api/src/email.js -- keep the two identical.
+export const EMAIL_GROUP_SUFFIX = ':email';
+
 export function validateSyncedFile(groupId, keyId, currentFile) {
   const syncVersion =
     currentFile.syncVersion == null ? null : Number(currentFile.syncVersion);
@@ -28,7 +36,12 @@ export function validateSyncedFile(groupId, keyId, currentFile) {
   }
 
   if (groupId !== currentFile.groupId) {
-    return 'file-has-reset';
+    // The email message group is a side channel of the same file, not a
+    // reset: accept `<groupId>:email` alongside the file's own group.
+    const isEmailGroup =
+      currentFile.groupId != null &&
+      groupId === `${currentFile.groupId}${EMAIL_GROUP_SUFFIX}`;
+    if (!isEmailGroup) return 'file-has-reset';
   }
 
   if (keyId !== currentFile.encryptKeyId) {

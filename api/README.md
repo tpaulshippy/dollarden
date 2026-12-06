@@ -148,7 +148,7 @@ wrangler secret put JWT_SECRET
 ```bash
 cd api
 
-# Unit + round-trip tests (zero deps, node >= 22): 69 tests, exit 0
+# Unit + round-trip tests (zero deps, node >= 22): 112 tests, exit 0
 node --test test/*.test.js
 
 # Wire-compat against the real @actual-app/crdt protobuf implementation
@@ -185,19 +185,26 @@ stages results in D1, dedups, and inserts confirmed transactions through the
 shim's **own `POST /sync` message path** -- never direct ledger writes, so
 the changelog/merkle + E2E stay correct.
 
-Pipeline per tick: `handleEmailCron` → Gmail REST fetch (≤20 msgs) → per-file
-`loadParsers` (one indexed query) → `stageEmail` (idempotency key
-`UNIQUE(file_id, key)` + ±2d amount/payee window) → `syncInsertStaged`
-(opaque `email-transaction` JSON envelope into `messages` + `merkle_nodes`).
-The iOS/web client (Phase 2) maps envelopes onto ledger transactions.
+Pipeline per tick: `handleEmailCron` → per-account Gmail REST fetch (`to:`
+scoped to the file's mailbox, tick-wide ≤20-email cap) → per-file
+`loadParsers` (same-name globals shadowed, one indexed query) → `stageEmail`
+(idempotency key `UNIQUE(file_id, key)` + ±2d amount/payee window) →
+`syncInsertStaged` (opaque `email-transaction` JSON envelope into the file's
+dedicated `:email` message group + `merkle_nodes`). The Phase 2 client syncs
+the `:email` group explicitly; unmodified clients syncing the file's own
+group never see the envelopes (their decoders expect protobuf `Message`
+payloads applied to client tables, which opaque JSON is not).
 
 Setup per budget file (after deploy + secrets above):
 
 ```bash
-# Opt in (authenticated; fileId must belong to your user):
+# Opt in (authenticated; fileId must belong to your user; gmailAddress is
+# required -- it scopes the Gmail fetch to this file's mailbox so one
+# file's alerts can never stage into another file):
 curl -s $BASE/email/opt-in -H "X-ACTUAL-TOKEN: $TOKEN" \
   -d '{"fileId":"<file-id>","gmailAddress":"you@gmail.com"}'
-# Status (counts only -- no email content ever leaves the server):
+# Status (counts only -- the transaction subjects merchants live in the
+# sync envelopes the file's own clients fetch, never in this endpoint):
 curl -s $BASE/email/status -H "X-ACTUAL-TOKEN: $TOKEN" \
   -H "X-ACTUAL-FILE-ID: <file-id>"
 ```
@@ -206,8 +213,9 @@ Parser setup: the three seeded Fidelity rows (`fidelity_card`,
 `fidelity_card_posted`, `fidelity_direct_debit`) are globals (`file_id NULL`)
 and apply to every opted-in file. A per-file `INSERT INTO email_parsers`
 with the same shape (`PARSER_TEMPLATE` in `src/email.js` documents every
-column) shadows them for that file; map `account` to the file's Actual
-account id. Invalid regexes fail closed (parser skipped, cron continues).
+column -- set `file_id` to the target file id) shadows the same-name global
+for that file; map `account` to the file's Actual account id. Invalid regexes
+fail closed (parser skipped, cron continues).
 
 Deliberate limits:
 
@@ -233,9 +241,11 @@ Deliberate limits:
   response cursor, so this matches upstream `sync-simple.ts`, which runs the
   same unbounded SELECT.
 - Rate limiting is isolate-local (best effort); sessions/JWT expiry is global.
-- Email cron per opted-in file: 1 account lookup + ≤20 Gmail fetches (network
-  wait, no CPU) + 1 parser query + indexed stage/dedup writes + ≤5 changelog
-  inserts per email. No scans; malformed parsers fail closed.
+- Email cron per tick: 1 enabled-accounts probe + 1 file lookup and 1 parser
+  query per processed file, ≤20 Gmail fetches total (network wait, no CPU),
+  indexed stage/dedup writes, ≤5 changelog inserts per email, one watermark
+  write per account. All D1 access is file-scoped over covering indexes
+  (ready/auth/flags/status probes); malformed parsers fail closed.
 ```
 
 (Plan §4 target: `POST /sync` does verify-JWT → indexed `SELECT since` →

@@ -853,15 +853,26 @@ async function handleEmailStatus(req, env) {
 }
 
 async function handleEmailOptIn(req, env) {
-  const { body, invalid } = await readJson(req);
-  if (invalid) return err('invalid-payload');
+  const { body, invalid, tooLarge } = await readJson(req);
+  if (invalid || tooLarge) return err('invalid-payload');
   const { session, response } = await requireSession(req, env, body);
   if (!session) return response;
   const { fileId, enabled = true, gmailAddress = null } = body;
   if (typeof fileId !== 'string' || !isValidFileId(fileId)) {
     return err('invalid fileId', 400);
   }
+  // Strict boolean: truthiness would treat `enabled: "false"` as opted in.
+  if (typeof enabled !== 'boolean') return err('invalid-payload');
+  // The per-file mailbox is mandatory: without it the cron cannot scope the
+  // Gmail fetch to this file's mailbox (see handleEmailCron), so opt-in must
+  // name it.
+  if (typeof gmailAddress !== 'string' || gmailAddress.trim() === '') {
+    return err('invalid-payload');
+  }
   const file = await getFile(env, fileId);
+  // Unknown files are a client error (400), matching handleEmailStatus and
+  // the key handlers -- not an access error.
+  if (!file) return err('file-not-found', 400);
   const access = fileAccessError(file, session.user_id);
   if (access) return new Response(access, { status: 403 });
   await env.DB.prepare(

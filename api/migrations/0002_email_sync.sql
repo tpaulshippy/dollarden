@@ -5,16 +5,22 @@
 --   email_transaction_flags <- transaction_flags (issue tracking)
 --   email_accounts     <- per-file opt-in (Phase 1 had no cron; this gates it)
 --
--- Multi-tenant notes (plan §§2,6): every query is scoped by file_id with a
--- covering index -- never a full scan, so staged rows bill only what the
--- hourly cron touches. Confirmed transactions are NEVER applied here as
+-- Multi-tenant notes (plan §§2,6): every query is file_id-scoped with a
+-- covering index (ready/auth/flags/status probes all hit (file_id, ...)
+-- indexes; the hourly cron fans out over an enabled-index probe) -- never a
+-- full scan, so staged rows bill only what the hourly cron touches.
+-- Confirmed transactions are NEVER applied here as
 -- ledger writes; they go through the shim's own POST /sync changelog path
--- (messages + merkle_nodes from 0001), keeping E2E/merkle correct.
+-- in a dedicated per-file `:email` message group (see syncInsertStaged), so
+-- unmodified clients syncing the file's own group never see them and
+-- E2E/merkle stay correct.
 
 CREATE TABLE IF NOT EXISTS email_parsers (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   -- NULL file_id = global template-library parser shared by all files.
-  -- A per-file row (file_id set) shadows globals for that file only.
+  -- A per-file row (file_id set) with the same name shadows the global for
+  -- that file only (loadParsers filters same-name globals, so a per-file
+  -- override can never double-stage alongside the library row).
   file_id TEXT,
   name TEXT NOT NULL,
   from_pattern TEXT,
@@ -50,8 +56,15 @@ CREATE TABLE IF NOT EXISTS email_transactions (
   -- Idempotency key: sha256(file|account|date|merchant|amount|email).
   -- UNIQUE so reprocessed emails collapse even under cron retries.
   idempotency_key TEXT NOT NULL,
-  -- staged -> ready -> synced | duplicate | flagged
+  -- staged -> ready -> syncing -> synced | duplicate | linked.
+  -- `ready` rows are claimed to `syncing` (single atomic UPDATE) before the
+  -- changelog insert so overlapping cron ticks cannot sync one row twice;
+  -- `linked` marks an authorization consumed by its posted charge and is
+  -- never sync-inserted (one card charge must enter the ledger once).
   sync_state TEXT NOT NULL DEFAULT 'staged',
+  -- Monotonic-claim timestamp (unixepoch seconds): tick-start recovery only
+  -- reclaims `syncing` rows older than an hour, never a live tick's claim.
+  claimed_at INTEGER,
   -- changelog timestamp of the envelope inserted via POST /sync path.
   actual_message_timestamp TEXT,
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
@@ -59,6 +72,10 @@ CREATE TABLE IF NOT EXISTS email_transactions (
 CREATE UNIQUE INDEX IF NOT EXISTS idx_email_tx_idem ON email_transactions (file_id, idempotency_key);
 -- Dedup window lookups: scoped candidates, merchant compared in JS.
 CREATE INDEX IF NOT EXISTS idx_email_tx_dedup ON email_transactions (file_id, account, amount, transaction_date);
+-- Cron ready-row lookup: exact file + state + email probe (no full scan).
+CREATE INDEX IF NOT EXISTS idx_email_tx_ready ON email_transactions (file_id, sync_state, email_id);
+-- Posted -> authorization linking: same file, type, amount and card.
+CREATE INDEX IF NOT EXISTS idx_email_tx_authlink ON email_transactions (file_id, transaction_type, amount, card_last_four);
 
 CREATE TABLE IF NOT EXISTS email_transaction_flags (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -79,22 +96,33 @@ CREATE TABLE IF NOT EXISTS email_accounts (
   file_id TEXT PRIMARY KEY,
   enabled INTEGER NOT NULL DEFAULT 0,
   gmail_address TEXT,
-  last_run_at INTEGER,
-  last_message_id TEXT
+  last_run_at INTEGER
 );
+-- Hourly cron fan-out: one indexed probe for all opted-in files (never a
+-- full scan as the file count grows).
+CREATE INDEX IF NOT EXISTS idx_email_accounts_enabled ON email_accounts (enabled);
 
 -- Seed parser library: Fidelity alerts first (upstream MVP), plus a commented
 -- template row shape for the next bank (see api/README.md + src/email.js
 -- PARSER_TEMPLATE). Globals (file_id NULL) apply to every opted-in file.
+-- Guarded (WHERE NOT EXISTS): the deploy job replays every migration file,
+-- so seeds must not duplicate on rerun. Amount patterns accept thousands
+-- separators (a $1,000+ authorization alert must parse, not vanish).
 INSERT INTO email_parsers
   (file_id, name, from_pattern, subject_pattern, merchant_pattern, amount_pattern, card_pattern, account_pattern, date_pattern, transaction_type, account, is_spending, matches_auth_on_card)
-VALUES
-  (NULL, 'fidelity_card', 'fidelityealerts', 'charge was authorized',
-    'charged\s*\$\d+\.\d+\s*at\s+(.+?)\.', '\$(\d+\.\d+)', 'ending\s*in\s*(\d{4})',
-    NULL, NULL, 'authorization', NULL, 1, 0),
-  (NULL, 'fidelity_card_posted', 'fidelityealerts', 'credit card debit posted',
-    'at\s+(.+?)\.', 'A debit of \$([\d,]+\.\d+)', 'ending in (\d{4})',
-    NULL, 'on (\d{2}/\d{2}/\d{4})', 'withdrawal', NULL, 1, 1),
-  (NULL, 'fidelity_direct_debit', 'fidelity.alerts@fidelity.com', 'Direct Debit Withdrawal',
-    'by\s+(.+?)(?:\s*\(|$)', 'amount of \$(\d+[,\d]*\.\d+)', NULL,
-    'account ending in\s+(\d{4})', NULL, 'withdrawal', NULL, 1, 0);
+SELECT NULL, 'fidelity_card', 'fidelityealerts', 'charge was authorized',
+  'charged\s*\$[\d,]+\.\d+\s*at\s+(.+?)\.', '\$([\d,]+\.\d+)', 'ending\s*in\s*(\d{4})',
+  NULL, NULL, 'authorization', NULL, 1, 0
+WHERE NOT EXISTS (SELECT 1 FROM email_parsers WHERE name = 'fidelity_card' AND file_id IS NULL);
+INSERT INTO email_parsers
+  (file_id, name, from_pattern, subject_pattern, merchant_pattern, amount_pattern, card_pattern, account_pattern, date_pattern, transaction_type, account, is_spending, matches_auth_on_card)
+SELECT NULL, 'fidelity_card_posted', 'fidelityealerts', 'credit card debit posted',
+  'at\s+(.+?)\.', 'A debit of \$([\d,]+\.\d+)', 'ending in (\d{4})',
+  NULL, 'on (\d{2}/\d{2}/\d{4})', 'withdrawal', NULL, 1, 1
+WHERE NOT EXISTS (SELECT 1 FROM email_parsers WHERE name = 'fidelity_card_posted' AND file_id IS NULL);
+INSERT INTO email_parsers
+  (file_id, name, from_pattern, subject_pattern, merchant_pattern, amount_pattern, card_pattern, account_pattern, date_pattern, transaction_type, account, is_spending, matches_auth_on_card)
+SELECT NULL, 'fidelity_direct_debit', 'fidelity.alerts@fidelity.com', 'Direct Debit Withdrawal',
+  'by\s+(.+?)(?:\s*\(|$)', 'amount of \$(\d+[,\d]*\.\d+)', NULL,
+  'account ending in\s+(\d{4})', NULL, 'withdrawal', NULL, 1, 0
+WHERE NOT EXISTS (SELECT 1 FROM email_parsers WHERE name = 'fidelity_direct_debit' AND file_id IS NULL);

@@ -7,6 +7,8 @@ import { describe, it } from 'node:test';
 import {
   DEDUP_WINDOW_DAYS,
   decodeBody,
+  emailGroupFor,
+  EMAIL_GROUP_SUFFIX,
   getEmailStatus,
   handleEmailCron,
   idempotencyKey,
@@ -49,10 +51,11 @@ function fidelityParsers() {
   return [
     {
       name: 'fidelity_card',
+      file_id: null,
       from_pattern: 'fidelityealerts',
       subject_pattern: 'charge was authorized',
-      merchant_pattern: 'charged\\s*\\$\\d+\\.\\d+\\s*at\\s+(.+?)\\.',
-      amount_pattern: '\\$(\\d+\\.\\d+)',
+      merchant_pattern: 'charged\\s*\\$[\\d,]+\\.\\d+\\s*at\\s+(.+?)\\.',
+      amount_pattern: '\\$([\\d,]+\\.\\d+)',
       card_pattern: 'ending\\s*in\\s*(\\d{4})',
       account_pattern: null,
       date_pattern: null,
@@ -63,6 +66,7 @@ function fidelityParsers() {
     },
     {
       name: 'fidelity_card_posted',
+      file_id: null,
       from_pattern: 'fidelityealerts',
       subject_pattern: 'credit card debit posted',
       merchant_pattern: 'at\\s+(.+?)\\.',
@@ -184,7 +188,11 @@ describe('validateParser', () => {
     );
   });
   it('fails closed on missing keys', () => {
-    assert.equal(validateParser({ name: 'x' }), 'missing-from_pattern');
+    assert.equal(validateParser({ name: 'x' }), 'missing-file_id');
+    assert.equal(
+      validateParser({ name: 'x', file_id: null }),
+      'missing-from_pattern',
+    );
   });
 });
 
@@ -299,6 +307,61 @@ describe('auth -> posted linking (matches_auth_on_card)', () => {
     assert.ok(back.matched_posted_id);
   });
 
+  it('stale authorizations do not link to new postings', async () => {
+    const env = makeEnv();
+    const [auth, posted] = fidelityParsers();
+    await stageEmail(
+      env.DB,
+      'file1',
+      { emailId: 'auth-old', ...FIDELITY_AUTH },
+      [auth],
+      { todayISO: '2026-01-01' },
+    );
+    const r = await stageEmail(
+      env.DB,
+      'file1',
+      { emailId: 'post-1', ...FIDELITY_POSTED, body: FIDELITY_POSTED.body.replace('AMAZON MKTPLACE', 'AMZN MKTP US').replace('1,234.56', '42.50').replace('03/10/2026', '03/11/2026') },
+      [posted],
+      { todayISO: TODAY },
+    );
+    assert.equal(r.staged, 1);
+    const row = await env.DB.prepare(
+      `SELECT merchant, matched_auth_id FROM email_transactions WHERE email_id = 'post-1'`,
+    ).first();
+    // 70 days old: outside the 30-day link window, so the parsed merchant
+    // stands and no link is recorded.
+    assert.equal(row.merchant, 'AMZN MKTP US');
+    assert.equal(row.matched_auth_id, null);
+    const flag = await env.DB.prepare(
+      `SELECT type FROM email_transaction_flags WHERE file_id = 'file1'`,
+    ).first();
+    assert.equal(flag.type, 'unmatched_posted');
+  });
+
+  it('authorizations on another account do not link', async () => {
+    const env = makeEnv();
+    const [auth, posted] = fidelityParsers();
+    await stageEmail(
+      env.DB,
+      'file1',
+      { emailId: 'auth-other', ...FIDELITY_AUTH },
+      [{ ...auth, account: 'acct-other' }],
+      { todayISO: '2026-03-10' },
+    );
+    const r = await stageEmail(
+      env.DB,
+      'file1',
+      { emailId: 'post-1', ...FIDELITY_POSTED, body: FIDELITY_POSTED.body.replace('AMAZON MKTPLACE', 'AMZN MKTP US').replace('1,234.56', '42.50').replace('03/10/2026', '03/11/2026') },
+      [posted],
+      { todayISO: TODAY },
+    );
+    assert.equal(r.staged, 1);
+    const row = await env.DB.prepare(
+      `SELECT matched_auth_id FROM email_transactions WHERE email_id = 'post-1'`,
+    ).first();
+    assert.equal(row.matched_auth_id, null);
+  });
+
   it('posted with no auth match still stages, flagged open', async () => {
     const env = makeEnv();
     const [, posted] = fidelityParsers();
@@ -326,11 +389,13 @@ describe('stage -> sync-insert path (own POST /sync messages, never direct write
     )
       .bind(groupId)
       .run();
+    // Posted (withdrawal) parser: authorizations enrich but never sync (see
+    // below), so the sync path stages posted money movement.
     await stageEmail(
       env.DB,
       'file1',
-      { emailId: 'msg-1', ...FIDELITY_AUTH },
-      fidelityParsers().slice(0, 1),
+      { emailId: 'msg-1', ...FIDELITY_POSTED },
+      fidelityParsers().slice(1, 2),
       { todayISO: TODAY },
     );
     const staged = await env.DB.prepare(
@@ -339,18 +404,26 @@ describe('stage -> sync-insert path (own POST /sync messages, never direct write
     return { env, groupId, stagedId: staged.id };
   }
 
-  it('inserts an envelope into the changelog and advances the merkle trie', async () => {
+  it('inserts an envelope into the email group, never the file group', async () => {
     const { env, groupId, stagedId } = await readyDb();
+    const emailGroup = emailGroupFor(groupId);
     const before = await env.DB.prepare(`SELECT COUNT(*) AS n FROM messages WHERE group_id = ?`)
-      .bind(groupId)
+      .bind(emailGroup)
       .first();
     const res = await syncInsertStaged(env.DB, 'file1', groupId, stagedId);
     assert.equal(res.inserted, true);
     assert.ok(parseTimestamp(res.messageTimestamp));
     const after = await env.DB.prepare(`SELECT COUNT(*) AS n FROM messages WHERE group_id = ?`)
-      .bind(groupId)
+      .bind(emailGroup)
       .first();
     assert.equal(after.n, before.n + 1);
+    // The file's own group is untouched: unmodified clients syncing it never
+    // see the opaque envelope (they decode every content as a protobuf
+    // Message applied to a client table, which JSON is not).
+    const own = await env.DB.prepare(`SELECT COUNT(*) AS n FROM messages WHERE group_id = ?`)
+      .bind(groupId)
+      .first();
+    assert.equal(own.n, 0);
     const row = await env.DB.prepare(
       `SELECT sync_state, actual_message_timestamp FROM email_transactions WHERE id = ?`,
     )
@@ -358,17 +431,17 @@ describe('stage -> sync-insert path (own POST /sync messages, never direct write
       .first();
     assert.equal(row.sync_state, 'synced');
     assert.equal(row.actual_message_timestamp, res.messageTimestamp);
-    // Envelope content: opaque JSON the client maps to ledger rows.
+    // Envelope content: opaque JSON the envelope-aware client maps to rows.
     const msg = await env.DB.prepare(
       `SELECT content FROM messages WHERE group_id = ? AND timestamp = ?`,
     )
-      .bind(groupId, res.messageTimestamp)
+      .bind(emailGroup, res.messageTimestamp)
       .first();
     const envelope = JSON.parse(Buffer.from(msg.content).toString('utf8'));
     assert.equal(envelope.type, 'email-transaction');
     assert.equal(envelope.version, 1);
-    assert.equal(envelope.merchant, 'STARBUCKS STORE 123');
-    assert.equal(envelope.amountCents, toCents(-42.5));
+    assert.equal(envelope.merchant, 'AMAZON MKTPLACE');
+    assert.equal(envelope.amountCents, toCents(-1234.56));
     assert.equal(envelope.account, 'acct-card');
   });
 
@@ -377,6 +450,85 @@ describe('stage -> sync-insert path (own POST /sync messages, never direct write
     await syncInsertStaged(env.DB, 'file1', groupId, stagedId);
     const res = await syncInsertStaged(env.DB, 'file1', groupId, stagedId);
     assert.deepEqual(res, { inserted: false, reason: 'not-ready' });
+  });
+
+  it('authorization rows are never sync-inserted (no double ledger entry)', async () => {
+    const env = makeEnv();
+    await env.DB.prepare(`INSERT INTO users (id, user_name) VALUES ('u1', '')`).run();
+    await env.DB.prepare(
+      `INSERT INTO files (id, group_id, name, owner) VALUES ('file1', 'group-1', 'Budget', 'u1')`,
+    ).run();
+    await stageEmail(
+      env.DB,
+      'file1',
+      { emailId: 'auth-1', ...FIDELITY_AUTH },
+      fidelityParsers().slice(0, 1),
+      { todayISO: TODAY },
+    );
+    const staged = await env.DB.prepare(
+      `SELECT id FROM email_transactions WHERE file_id = 'file1' AND sync_state = 'ready'`,
+    ).first();
+    assert.ok(staged);
+    const res = await syncInsertStaged(env.DB, 'file1', 'group-1', staged.id);
+    assert.deepEqual(res, { inserted: false, reason: 'authorization' });
+    // Refused claims revert to ready (retryable); nothing was written.
+    const after = await env.DB.prepare(
+      `SELECT sync_state FROM email_transactions WHERE id = ?`,
+    )
+      .bind(staged.id)
+      .first();
+    assert.equal(after.sync_state, 'ready');
+    const n = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM messages WHERE group_id = ?`,
+    )
+      .bind(emailGroupFor('group-1'))
+      .first();
+    assert.equal(n.n, 0);
+  });
+
+  it('concurrent inserts of one staged row sync exactly once', async () => {
+    const { env, groupId, stagedId } = await readyDb();
+    const [a, b] = await Promise.all([
+      syncInsertStaged(env.DB, 'file1', groupId, stagedId),
+      syncInsertStaged(env.DB, 'file1', groupId, stagedId),
+    ]);
+    const wins = [a, b].filter(r => r.inserted);
+    const losses = [a, b].filter(r => !r.inserted);
+    assert.equal(wins.length, 1);
+    assert.equal(losses.length, 1);
+    assert.equal(losses[0].reason, 'not-ready');
+    const n = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM messages WHERE group_id = ?`,
+    )
+      .bind(emailGroupFor(groupId))
+      .first();
+    assert.equal(n.n, 1);
+  });
+
+  it('minted timestamps stay ahead of the group maximum', async () => {
+    const { env, groupId } = await readyDb();
+    // A client message from the near future (inside the drift cap) sets the
+    // bar; the cron insert must still sort strictly after it.
+    const future = mintServerTimestamp(Date.now() + 60_000);
+    await syncMessages(
+      env.DB,
+      [{ timestamp: future, isEncrypted: false, content: new Uint8Array([1]) }],
+      ZERO_TIMESTAMP,
+      emailGroupFor(groupId),
+    );
+    await stageEmail(
+      env.DB,
+      'file1',
+      { emailId: 'msg-2', ...FIDELITY_POSTED },
+      fidelityParsers().slice(1, 2),
+      { todayISO: TODAY },
+    );
+    const staged = await env.DB.prepare(
+      `SELECT id FROM email_transactions WHERE file_id = 'file1' AND sync_state = 'ready'`,
+    ).first();
+    const res = await syncInsertStaged(env.DB, 'file1', groupId, staged.id);
+    assert.equal(res.inserted, true);
+    assert.ok(res.messageTimestamp > future);
   });
 
   it('server timestamps validate and sort after ZERO_TIMESTAMP', () => {
@@ -412,9 +564,11 @@ describe('cron fan-out', () => {
 
   it('stages + sync-inserts fetched emails end to end', async () => {
     const env = await cronEnv();
+    // Posted money movement (authorizations stage but never sync -- they are
+    // not money movement until the posted charge arrives).
     const res = await handleEmailCron(env, {
       fetchEmails: async () => ({
-        emails: [{ emailId: 'gmail-1', ...FIDELITY_AUTH }],
+        emails: [{ emailId: 'gmail-1', ...FIDELITY_POSTED }],
       }),
     });
     assert.equal(res.files, 1);
@@ -425,15 +579,141 @@ describe('cron fan-out', () => {
     assert.equal(status.staged.synced, 1);
     assert.equal(status.parsers, 3); // seeded Fidelity library
     assert.ok(status.lastRunAt);
+    assert.ok(!('lastMessageId' in status), 'status carries no mailbox state');
+    // The envelope went to the :email side channel, not the file's group.
+    const own = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM messages WHERE group_id = 'group-1'`,
+    ).first();
+    assert.equal(own.n, 0);
   });
 
   it('second identical tick stages nothing new (idempotent)', async () => {
     const env = await cronEnv();
-    const fetch = async () => ({ emails: [{ emailId: 'gmail-1', ...FIDELITY_AUTH }] });
+    const fetch = async () => ({ emails: [{ emailId: 'gmail-1', ...FIDELITY_POSTED }] });
     await handleEmailCron(env, { fetchEmails: fetch });
     const res = await handleEmailCron(env, { fetchEmails: fetch });
     assert.equal(res.staged, 0);
     assert.equal(res.inserted, 0);
+  });
+
+  it('each file fetches only its own mailbox (no cross-file leaks)', async () => {
+    const env = makeEnv();
+    await env.DB.prepare(`INSERT INTO users (id, user_name) VALUES ('u1', '')`).run();
+    for (const [f, g, addr] of [
+      ['f1', 'g1', 'a@x.com'],
+      ['f2', 'g2', 'b@x.com'],
+    ]) {
+      await env.DB.prepare(
+        `INSERT INTO files (id, group_id, name, owner) VALUES (?, ?, 'B', 'u1')`,
+      ).bind(f, g).run();
+      await env.DB.prepare(
+        `INSERT INTO email_accounts (file_id, enabled, gmail_address) VALUES (?, 1, ?)`,
+      ).bind(f, addr).run();
+    }
+    const seen = [];
+    const res = await handleEmailCron(env, {
+      fetchEmails: async (_env, { query }) => {
+        seen.push(query);
+        const who = query.includes('a@x.com') ? 'a' : 'b';
+        return {
+          emails: [
+            {
+              emailId: `gmail-${who}`,
+              from: FIDELITY_POSTED.from,
+              subject: FIDELITY_POSTED.subject,
+              body: who === 'a'
+                ? FIDELITY_POSTED.body
+                : FIDELITY_POSTED.body.replace('AMAZON MKTPLACE', 'OTHER SHOP'),
+            },
+          ],
+        };
+      },
+    });
+    assert.equal(res.files, 2);
+    assert.equal(res.staged, 2);
+    assert.ok(seen.some(q => q.includes('to:a@x.com')), `queries: ${seen}`);
+    assert.ok(seen.some(q => q.includes('to:b@x.com')), `queries: ${seen}`);
+    for (const [f, merchant] of [['f1', 'AMAZON MKTPLACE'], ['f2', 'OTHER SHOP']]) {
+      const rows = await env.DB.prepare(
+        `SELECT merchant FROM email_transactions WHERE file_id = ?`,
+      ).bind(f).all();
+      assert.deepEqual(rows.results.map(r => r.merchant), [merchant]);
+    }
+  });
+
+  it('accounts without a mailbox address are skipped loudly', async () => {
+    const env = makeEnv();
+    await env.DB.prepare(`INSERT INTO users (id, user_name) VALUES ('u1', '')`).run();
+    await env.DB.prepare(
+      `INSERT INTO files (id, group_id, name, owner) VALUES ('f1', 'g1', 'B', 'u1')`,
+    ).run();
+    await env.DB.prepare(
+      `INSERT INTO email_accounts (file_id, enabled, gmail_address) VALUES ('f1', 1, NULL)`,
+    ).run();
+    let fetched = false;
+    const res = await handleEmailCron(env, {
+      fetchEmails: async () => {
+        fetched = true;
+        return { emails: [] };
+      },
+    });
+    assert.equal(fetched, false);
+    assert.deepEqual(res, { files: 1, staged: 0, inserted: 0, skipped: 1 });
+  });
+
+  it('tick-wide email cap bounds multi-file work', async () => {
+    const env = makeEnv();
+    await env.DB.prepare(`INSERT INTO users (id, user_name) VALUES ('u1', '')`).run();
+    for (const [f, g] of [['f1', 'g1'], ['f2', 'g2']]) {
+      await env.DB.prepare(
+        `INSERT INTO files (id, group_id, name, owner) VALUES (?, ?, 'B', 'u1')`,
+      ).bind(f, g).run();
+      await env.DB.prepare(
+        `INSERT INTO email_accounts (file_id, enabled, gmail_address) VALUES (?, 1, ?)`,
+      ).bind(f, `${f}@x.com`).run();
+    }
+    const res = await handleEmailCron(env, {
+      fetchEmails: async (_ignored, { maxResults } = {}) => ({
+        // 15 distinct postings per file; the tick cap is 20 total.
+        emails: Array.from({ length: 15 }, (_, i) => ({
+          emailId: `m-${i}-${Math.random()}`,
+          from: FIDELITY_POSTED.from,
+          subject: FIDELITY_POSTED.subject,
+          body: FIDELITY_POSTED.body.replace('AMAZON MKTPLACE', `SHOP ${i}`),
+        })).slice(0, maxResults ?? 15),
+      }),
+    });
+    assert.ok(res.staged <= 20, `staged ${res.staged} exceeds tick cap`);
+  });
+
+  it('stranded syncing claims are reclaimed by the next tick', async () => {
+    const env = await cronEnv();
+    await stageEmail(
+      env.DB,
+      'file1',
+      { emailId: 'stuck-1', ...FIDELITY_POSTED },
+      fidelityParsers().slice(1, 2),
+      { todayISO: TODAY },
+    );
+    const stuck = await env.DB.prepare(
+      `SELECT id FROM email_transactions WHERE file_id = 'file1' AND sync_state = 'ready'`,
+    ).first();
+    // Simulate a crashed tick: claimed over an hour ago, never finalized.
+    await env.DB.prepare(
+      `UPDATE email_transactions SET sync_state = 'syncing', claimed_at = unixepoch() - 7200 WHERE id = ?`,
+    )
+      .bind(stuck.id)
+      .run();
+    const res = await handleEmailCron(env, {
+      fetchEmails: async () => ({ emails: [] }),
+    });
+    assert.equal(res.files, 1);
+    const row = await env.DB.prepare(
+      `SELECT sync_state FROM email_transactions WHERE id = ?`,
+    )
+      .bind(stuck.id)
+      .first();
+    assert.equal(row.sync_state, 'ready');
   });
 });
 
@@ -445,20 +725,39 @@ describe('seeded parser library', () => {
     assert.deepEqual(names, ['fidelity_card', 'fidelity_card_posted', 'fidelity_direct_debit']);
   });
 
-  it('per-file rows shadow globals', async () => {
+  it('per-file rows shadow same-name globals (never double-stage)', async () => {
     const env = makeEnv();
     await env.DB.prepare(
       `INSERT INTO email_parsers (file_id, name, from_pattern, subject_pattern, merchant_pattern, amount_pattern,
         card_pattern, account_pattern, date_pattern, transaction_type, account, is_spending, matches_auth_on_card)
        VALUES ('file9', 'custom', 'x', 'y', 'm', 'a', NULL, NULL, NULL, 'posted', NULL, 1, 0)`,
     ).run();
+    // A per-file override of a library name hides the global for that file.
+    await env.DB.prepare(
+      `INSERT INTO email_parsers (file_id, name, from_pattern, subject_pattern, merchant_pattern, amount_pattern,
+        card_pattern, account_pattern, date_pattern, transaction_type, account, is_spending, matches_auth_on_card)
+       VALUES ('file9', 'fidelity_card', 'x', 'y', 'm', 'a', NULL, NULL, NULL, 'posted', NULL, 1, 0)`,
+    ).run();
     const parsers = await loadParsers(env.DB, 'file9');
-    assert.equal(parsers.length, 4);
-    // Per-file rows sort before globals: they shadow the library for that file.
-    assert.equal(parsers[0].name, 'custom');
+    const names = parsers.map(p => p.name);
+    assert.ok(names.includes('custom'));
+    assert.equal(names.filter(n => n === 'fidelity_card').length, 1);
+    assert.equal(parsers.find(p => p.name === 'fidelity_card').file_id, 'file9');
+    // Other files still see the global.
+    const others = await loadParsers(env.DB, 'file-other');
+    assert.ok(others.some(p => p.name === 'fidelity_card' && p.file_id == null));
+    // And one email stages once even when overlapping parsers match it.
+    const r = await stageEmail(
+      env.DB,
+      'file9',
+      { emailId: 'e1', from: 'x', subject: 'y', body: '' },
+      parsers,
+      { todayISO: TODAY },
+    );
+    assert.deepEqual(r, { staged: 0, skipped: 0 });
   });
 
-  it('invalid parsers fail closed at load time', async () => {
+  it('invalid parsers fail closed at load time (seeded library intact)', async () => {
     const env = makeEnv();
     await env.DB.prepare(
       `INSERT INTO email_parsers (file_id, name, from_pattern, subject_pattern, merchant_pattern, amount_pattern,
@@ -467,6 +766,35 @@ describe('seeded parser library', () => {
     ).run();
     const parsers = await loadParsers(env.DB, 'file1');
     assert.ok(parsers.every(p => p.name !== 'broken'));
+    // Non-vacuous: the seeded library is still fully present.
+    assert.deepEqual(
+      parsers.map(p => p.name).sort(),
+      ['fidelity_card', 'fidelity_card_posted', 'fidelity_direct_debit'],
+    );
+  });
+
+  it('replaying the migration never duplicates the seeded parsers', async () => {
+    const { MIGRATION_SQL_0002 } = await import('./helpers.js');
+    const env = makeEnv();
+    const count = () =>
+      env.DB.prepare(`SELECT COUNT(*) AS n FROM email_parsers`).first().n;
+    assert.equal(count(), 3);
+    env.DB.exec(MIGRATION_SQL_0002);
+    assert.equal(count(), 3);
+  });
+
+  it('seeded auth parser accepts thousands separators', async () => {
+    const env = makeEnv();
+    const parsers = await loadParsers(env.DB, 'file1');
+    const auth = parsers.find(p => p.name === 'fidelity_card');
+    const tx = parseEmailBody(
+      'A charge was authorized: You charged $1,234.56 at BIG STORE 1. on card ending in 1234.',
+      auth,
+      TODAY,
+    );
+    assert.ok(tx);
+    assert.equal(tx.amount, -1234.56);
+    assert.equal(tx.merchant, 'BIG STORE 1');
   });
 });
 
@@ -514,8 +842,8 @@ describe('/email/* routes + scheduled wiring', () => {
     const token = (await boot.json()).data.token;
     await env.DB.prepare(`INSERT INTO users (id, user_name) VALUES ('u1', '')`).run();
     await env.DB.prepare(
-      `INSERT INTO files (id, group_id, name, owner)
-       VALUES ('budget1', 'group-1', 'Budget', (SELECT id FROM users LIMIT 1))`,
+      `INSERT INTO files (id, group_id, sync_version, name, owner)
+       VALUES ('budget1', 'group-1', 2, 'Budget', (SELECT id FROM users LIMIT 1))`,
     ).run();
     return { env, token, handleRequest };
   }
@@ -544,6 +872,129 @@ describe('/email/* routes + scheduled wiring', () => {
     assert.equal(data.enabled, true);
     assert.equal(data.parsers, 3);
     assert.ok(!('emails' in data), 'status leaks no email content');
+  });
+
+  it('opt-in validates its payload strictly', async () => {
+    const { env, token, handleRequest } = await authedEnv();
+    const post = body =>
+      handleRequest(
+        new Request('https://dollarden.test/email/opt-in', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-ACTUAL-TOKEN': token },
+          body,
+        }),
+        env,
+      );
+    // Null JSON body: 400, never 500.
+    assert.equal((await post('null')).status, 400);
+    // Oversized body: 400, never 500.
+    assert.equal((await post(JSON.stringify({ fileId: 'x'.repeat(2_000_000) }))).status, 400);
+    // Truthy non-boolean enabled is rejected (enabled: "false" must not opt in).
+    assert.equal(
+      (await post(JSON.stringify({ fileId: 'budget1', enabled: 'false', gmailAddress: 'm@x.com' })))
+        .status,
+      400,
+    );
+    // A mailbox address is mandatory -- without it the cron cannot scope the
+    // Gmail fetch to this file's mailbox.
+    assert.equal(
+      (await post(JSON.stringify({ fileId: 'budget1' }))).status,
+      400,
+    );
+    // Unknown files are a client error (400), matching status and key routes.
+    assert.equal(
+      (await post(JSON.stringify({ fileId: 'nope', gmailAddress: 'm@x.com' }))).status,
+      400,
+    );
+  });
+
+  it('envelope-aware clients sync the :email group through POST /sync', async () => {
+    const { env, token, handleRequest } = await authedEnv();
+    await handleRequest(
+      new Request('https://dollarden.test/email/opt-in', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'X-ACTUAL-TOKEN': token },
+        body: JSON.stringify({ fileId: 'budget1', gmailAddress: 'me@x.com' }),
+      }),
+      env,
+    );
+    await handleEmailCron(env, {
+      fetchEmails: async () => ({
+        emails: [{ emailId: 'gmail-1', ...FIDELITY_POSTED }],
+      }),
+    });
+    // The file's own group syncs clean (no envelopes for unmodified clients).
+    const { encodeSyncRequest, decodeSyncResponse } = await import('../src/proto.js');
+    const syncBody = encodeSyncRequest({
+      messages: [],
+      fileId: 'budget1',
+      groupId: 'group-1',
+      keyId: '',
+      since: ZERO_TIMESTAMP,
+    });
+    let res = await handleRequest(
+      new Request('https://dollarden.test/sync/sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/actual-sync',
+          'X-ACTUAL-TOKEN': token,
+        },
+        body: syncBody,
+      }),
+      env,
+    );
+    assert.equal(res.status, 200);
+    assert.deepEqual(
+      decodeSyncResponse(new Uint8Array(await res.arrayBuffer())).messages,
+      [],
+    );
+    // The :email side channel carries the envelope for Phase 2 clients.
+    const emailBody = encodeSyncRequest({
+      messages: [],
+      fileId: 'budget1',
+      groupId: emailGroupFor('group-1'),
+      keyId: '',
+      since: ZERO_TIMESTAMP,
+    });
+    res = await handleRequest(
+      new Request('https://dollarden.test/sync/sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/actual-sync',
+          'X-ACTUAL-TOKEN': token,
+        },
+        body: emailBody,
+      }),
+      env,
+    );
+    assert.equal(res.status, 200);
+    const decoded = decodeSyncResponse(new Uint8Array(await res.arrayBuffer()));
+    assert.equal(decoded.messages.length, 1);
+    const envelope = JSON.parse(
+      Buffer.from(decoded.messages[0].content).toString('utf8'),
+    );
+    assert.equal(envelope.type, 'email-transaction');
+    // ...while an unrelated group is still rejected as a reset.
+    const badBody = encodeSyncRequest({
+      messages: [],
+      fileId: 'budget1',
+      groupId: 'other-group',
+      keyId: '',
+      since: ZERO_TIMESTAMP,
+    });
+    res = await handleRequest(
+      new Request('https://dollarden.test/sync/sync', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/actual-sync',
+          'X-ACTUAL-TOKEN': token,
+        },
+        body: badBody,
+      }),
+      env,
+    );
+    assert.equal(res.status, 400);
+    assert.equal(await res.text(), 'file-has-reset');
   });
 
   it('status rejects unknown files and unauthenticated callers', async () => {
