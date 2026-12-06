@@ -1,0 +1,46 @@
+apps/ios/Package.swift
+  h_6bbd00fe0a456a 1-26
+apps/ios/README.md
+  h_6bbd00fe0a456a 1-89
+apps/ios/Sources/NickelNote/Auth/SessionManager.swift
+  h_6bbd00fe0a456a 1-83
+apps/ios/Sources/NickelNote/Config.swift
+  h_6bbd00fe0a456a 1-33
+apps/ios/Sources/NickelNote/Crypto/E2EKeyManager.swift
+  h_6bbd00fe0a456a 1-107
+apps/ios/Sources/NickelNote/Models.swift
+  h_6bbd00fe0a456a 1-89
+apps/ios/Sources/NickelNote/NickelNoteApp.swift
+  h_6bbd00fe0a456a 1-44
+apps/ios/Sources/NickelNote/Store/BudgetStore.swift
+  h_6bbd00fe0a456a 1-125
+apps/ios/Sources/NickelNote/Sync/SyncClient.swift
+  h_6bbd00fe0a456a 1-81
+apps/ios/Sources/NickelNote/Sync/SyncEngine.swift
+  h_6bbd00fe0a456a 1-61
+apps/ios/Sources/NickelNote/Views/DeviceEnrollmentView.swift
+  h_6bbd00fe0a456a 1-73
+apps/ios/Sources/NickelNote/Views/MonthlyPlanView.swift
+  h_6bbd00fe0a456a 1-126
+apps/ios/Sources/NickelNote/Views/SettingsView.swift
+  h_6bbd00fe0a456a 1-48
+apps/ios/Sources/NickelNote/Views/SignInView.swift
+  h_6bbd00fe0a456a 1-50
+apps/ios/Sources/NickelNote/Views/TransactionsView.swift
+  h_6bbd00fe0a456a 1-66
+apps/ios/Tests/NickelNoteTests/NickelNoteTests.swift
+  h_6bbd00fe0a456a 1-66
+upcoming-release-notes/nickel-note-phase-2-ios.md
+  h_6bbd00fe0a456a 1-6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "788c66512a130dd81f8fb8b30f6257e9b58d2f98",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
