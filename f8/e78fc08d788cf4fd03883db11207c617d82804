@@ -1,0 +1,14 @@
+plan.md
+  h_6bbd00fe0a456a 77-79,102
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "f8e78fc08d788cf4fd03883db11207c617d82804",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
