@@ -1,4 +1,4 @@
--- Nickel Note Phase 1.5 D1 schema: email-alert bank sync staging.
+-- Dollar Den Phase 1.5 D1 schema: email-alert bank sync staging.
 -- Mirrors tpaulshippy/actual-email-sync spending.db (MIT, same owner):
 --   email_parsers      <- email_parsers (regex parser library)
 --   email_transactions <- transactions (staged parses)

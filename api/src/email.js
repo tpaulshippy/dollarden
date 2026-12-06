@@ -1,4 +1,4 @@
-// Nickel Note Phase 1.5: email-alert bank sync (ported from
+// Dollar Den Phase 1.5: email-alert bank sync (ported from
 // tpaulshippy/actual-email-sync, MIT, same owner -- adaptation pre-authorized).
 //
 // Pipeline (plan §12 Phase 1.5):

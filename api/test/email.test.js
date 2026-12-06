@@ -503,7 +503,7 @@ describe('/email/* routes + scheduled wiring', () => {
     const env = makeEnv();
     resetRateLimits();
     const boot = await handleRequest(
-      new Request('https://nickel-note.test/account/bootstrap', {
+      new Request('https://dollarden.test/account/bootstrap', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ password: 'pw' }),
@@ -523,7 +523,7 @@ describe('/email/* routes + scheduled wiring', () => {
   it('opt-in enables the file; status reports counts only', async () => {
     const { env, token, handleRequest } = await authedEnv();
     const optIn = await handleRequest(
-      new Request('https://nickel-note.test/email/opt-in', {
+      new Request('https://dollarden.test/email/opt-in', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json', 'X-ACTUAL-TOKEN': token },
         body: JSON.stringify({ fileId: 'budget1', gmailAddress: 'me@x.com' }),
@@ -533,7 +533,7 @@ describe('/email/* routes + scheduled wiring', () => {
     assert.equal(optIn.status, 200);
     assert.equal((await optIn.json()).data.enabled, true);
     const status = await handleRequest(
-      new Request('https://nickel-note.test/email/status', {
+      new Request('https://dollarden.test/email/status', {
         headers: { 'X-ACTUAL-TOKEN': token, 'X-ACTUAL-FILE-ID': 'budget1' },
       }),
       env,
@@ -549,14 +549,14 @@ describe('/email/* routes + scheduled wiring', () => {
   it('status rejects unknown files and unauthenticated callers', async () => {
     const { env, token, handleRequest } = await authedEnv();
     const badFile = await handleRequest(
-      new Request('https://nickel-note.test/email/status', {
+      new Request('https://dollarden.test/email/status', {
         headers: { 'X-ACTUAL-TOKEN': token, 'X-ACTUAL-FILE-ID': 'nope' },
       }),
       env,
     );
     assert.equal(badFile.status, 400);
     const noAuth = await handleRequest(
-      new Request('https://nickel-note.test/email/status', {
+      new Request('https://dollarden.test/email/status', {
         headers: { 'X-ACTUAL-FILE-ID': 'budget1' },
       }),
       env,
@@ -573,7 +573,7 @@ describe('/email/* routes + scheduled wiring', () => {
     const metrics = await (
       await import('../src/worker.js')
     ).handleRequest(
-      new Request('https://nickel-note.test/metrics'),
+      new Request('https://dollarden.test/metrics'),
       env,
     ).then(r => r.json());
     assert.equal(metrics.data.emailRuns, 1);
