@@ -1,0 +1,14 @@
+{
+  "name": "dollarden-sync",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Dollar Den Phase 1: minimal Cloudflare Worker shim replacing actual-server (sync + auth + file blobs on D1/R2).",
+  "type": "module",
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "deploy": "npx -y wrangler@4.171.0 deploy",
+    "deploy:dry-run": "npx -y wrangler@4.171.0 deploy --dry-run",
+    "dev": "npx -y wrangler@4.171.0 dev"
+  },
+  "devDependencies": {}
+}
