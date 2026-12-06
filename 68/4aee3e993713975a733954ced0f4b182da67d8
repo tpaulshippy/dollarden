@@ -1,0 +1,84 @@
+apps/ios/Sources/NickelNote/Views/SettingsView.swift
+  h_6bbd00fe0a456a 1-48
+apps/ios/Sources/NickelNote/Views/SignInView.swift
+  h_6bbd00fe0a456a 1-50
+apps/ios/README.md
+  h_6bbd00fe0a456a 1-89
+upcoming-release-notes/nickel-note-phase-2-ios.md
+  h_6bbd00fe0a456a 1-6
+apps/ios/Tests/NickelNoteTests/NickelNoteTests.swift
+  h_6bbd00fe0a456a 1-66
+apps/ios/Sources/NickelNote/Auth/SessionManager.swift
+  h_6bbd00fe0a456a 1-83
+apps/ios/Sources/NickelNote/Models.swift
+  h_6bbd00fe0a456a 1-89
+apps/ios/Sources/NickelNote/Crypto/E2EKeyManager.swift
+  h_6bbd00fe0a456a 1-107
+apps/ios/Package.swift
+  h_6bbd00fe0a456a 1-26
+apps/ios/Sources/NickelNote/Sync/SyncClient.swift
+  h_6bbd00fe0a456a 1-81
+apps/ios/Sources/NickelNote/Store/BudgetStore.swift
+  h_6bbd00fe0a456a 1-125
+apps/ios/Sources/NickelNote/Views/TransactionsView.swift
+  h_6bbd00fe0a456a 1-66
+apps/ios/Sources/NickelNote/Views/DeviceEnrollmentView.swift
+  h_6bbd00fe0a456a 1-73
+apps/ios/Sources/NickelNote/Config.swift
+  h_6bbd00fe0a456a 1-33
+apps/ios/Sources/NickelNote/Views/MonthlyPlanView.swift
+  h_6bbd00fe0a456a 1-126
+apps/ios/Sources/NickelNote/Sync/SyncEngine.swift
+  h_6bbd00fe0a456a 1-61
+apps/ios/Sources/NickelNote/NickelNoteApp.swift
+  h_6bbd00fe0a456a 1-44
+api/README.md
+  h_6bbd00fe0a456a 1-121
+api/migrations/0001_init.sql
+  h_6bbd00fe0a456a 1-69
+api/package.json
+  h_6bbd00fe0a456a 1-14
+api/src/auth.js
+  h_6bbd00fe0a456a 1-222
+api/src/merkle.js
+  h_6bbd00fe0a456a 1-109
+api/src/murmur.js
+  h_6bbd00fe0a456a 1-80
+api/src/proto.js
+  h_6bbd00fe0a456a 1-212
+api/src/sync.js
+  h_6bbd00fe0a456a 1-130
+api/src/timestamp.js
+  h_6bbd00fe0a456a 1-54
+api/src/validation.js
+  h_6bbd00fe0a456a 1-77
+api/src/worker.js
+  h_6bbd00fe0a456a 1-768
+api/test/auth.test.js
+  h_6bbd00fe0a456a 1-157
+api/test/helpers.js
+  h_6bbd00fe0a456a 1-154
+api/test/murmur.test.js
+  h_6bbd00fe0a456a 1-94
+api/test/proto-compat.test.js
+  h_6bbd00fe0a456a 1-98
+api/test/proto.test.js
+  h_6bbd00fe0a456a 1-83
+api/test/sync.test.js
+  h_6bbd00fe0a456a 1-334
+api/wrangler.toml
+  h_6bbd00fe0a456a 1-20
+upcoming-release-notes/nickel-note-phase-1-worker-shim.md
+  h_6bbd00fe0a456a 1-6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "684aee3e993713975a733954ced0f4b182da67d8",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
