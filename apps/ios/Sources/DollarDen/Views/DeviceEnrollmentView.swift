@@ -15,8 +15,12 @@ public struct DeviceEnrollmentView: View {
   var fileID: String
 
   @State private var invite: E2EKeyManager.InviteCode?
+  @State private var qrImage: PlatformImage?
+  @State private var inviteCodeString: String?
   @State private var error: String?
   @State private var joinCode = ""
+  @State private var joinMessage: String?
+  @State private var joinBlockedCode: String?
 
   public init(fileID: String) { self.fileID = fileID }
 
@@ -30,48 +34,51 @@ public struct DeviceEnrollmentView: View {
       Section("Host a new device") {
         Button("Generate invite code") {
           do {
-            invite = try E2EKeyManager.makeInvite(fileID: fileID)
+            let fresh = try E2EKeyManager.makeInvite(fileID: fileID)
+            let payload = try JSONEncoder().encode(fresh)
+            invite = fresh
+            qrImage = renderQRImage(data: payload)
+            inviteCodeString = payload.base64EncodedString()
             error = nil
           } catch {
             self.error = "Could not generate an invite on this device."
           }
         }
-        if let invite {
-          #if canImport(UIKit)
-            if let qr = qrImage(for: invite) {
-              Image(uiImage: qr)
-                .interpolation(.none)
-                .resizable()
-                .scaledToFit()
-                .frame(maxWidth: 240)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .accessibilityLabel("Device invite QR code")
+        if invite != nil {
+          // Re-rendered on a 15s tick so the 10-min TTL is enforced in UI:
+          // once expired the QR is replaced by an "expired" notice.
+          TimelineView(.periodic(from: Date(), by: 15)) { _ in
+            if let invite, !invite.isExpired {
+              qrSection(for: invite)
+            } else {
+              Text("Invite expired — generate a new code.")
+                .font(.footnote)
+                .foregroundStyle(.red)
             }
-          #elseif canImport(AppKit)
-            if let qr = qrImage(for: invite) {
-              Image(nsImage: qr)
-                .interpolation(.none)
-                .resizable()
-                .scaledToFit()
-                .frame(maxWidth: 240)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .accessibilityLabel("Device invite QR code")
-            }
-          #endif
-          Text("Invite expires \(invite.expiresAt, style: .relative) — scan it soon.")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
+          }
         }
       }
       Section("Join with a code") {
         TextField("Paste invite code", text: $joinCode)
           .neverAutocapitalize()
           .autocorrectionDisabled()
+          .onChange(of: joinCode) { _, _ in
+            if joinBlockedCode != nil, joinCode != joinBlockedCode {
+              joinBlockedCode = nil
+              joinMessage = nil
+            }
+          }
         Button("Join") {
-          // Skeleton: decode + import the wrapped key via E2EKeyManager.
-          // Full X25519-bound exchange is Phase-2 hardening work.
+          join()
         }
-        .disabled(joinCode.isEmpty)
+        .disabled(
+          joinCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            || (joinBlockedCode != nil && joinCode == joinBlockedCode))
+        if let joinMessage {
+          Text(joinMessage)
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
       }
       if let error {
         Section {
@@ -83,8 +90,79 @@ public struct DeviceEnrollmentView: View {
     .navigationTitle("Devices")
   }
 
-  private func qrImage(for invite: E2EKeyManager.InviteCode) -> PlatformImage? {
-    guard let payload = try? JSONEncoder().encode(invite) else { return nil }
+  @ViewBuilder
+  private func qrSection(for invite: E2EKeyManager.InviteCode) -> some View {
+    #if canImport(UIKit)
+      if let qrImage {
+        Image(uiImage: qrImage)
+          .interpolation(.none)
+          .resizable()
+          .scaledToFit()
+          .frame(maxWidth: 240)
+          .frame(maxWidth: .infinity, alignment: .center)
+          .accessibilityLabel("Device invite QR code")
+      }
+    #elseif canImport(AppKit)
+      if let qrImage {
+        Image(nsImage: qrImage)
+          .interpolation(.none)
+          .resizable()
+          .scaledToFit()
+          .frame(maxWidth: 240)
+          .frame(maxWidth: .infinity, alignment: .center)
+          .accessibilityLabel("Device invite QR code")
+      }
+    #endif
+    Text("Invite expires \(invite.expiresAt, style: .relative) — scan it soon.")
+      .font(.footnote)
+      .foregroundStyle(.secondary)
+    if let inviteCodeString {
+      Text(inviteCodeString)
+        .font(.caption.monospaced())
+        .foregroundStyle(.secondary)
+        #if os(iOS)
+          .textSelection(.enabled)
+        #endif
+        .accessibilityLabel("Invite code text")
+    }
+  }
+
+  private func join() {
+    let trimmed = joinCode.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return }
+    guard let code = decodeInvite(trimmed) else {
+      joinBlockedCode = nil
+      joinMessage = "That code doesn't look like a Dollar Den invite. Paste the full code and try again."
+      return
+    }
+    if code.isExpired {
+      joinBlockedCode = nil
+      joinMessage = "That code expired — ask the host for a new one."
+      return
+    }
+    // Decoded and unexpired, but importing still needs the ephemeral X25519
+    // exchange bound to this device's public key — so stop here, honestly.
+    joinBlockedCode = joinCode
+    joinMessage =
+      "Code checks out, but device joining lands with the X25519 exchange (skeleton) — no key was imported."
+  }
+
+  private func decodeInvite(_ text: String) -> E2EKeyManager.InviteCode? {
+    if let raw = text.data(using: .utf8),
+      let code = try? JSONDecoder().decode(E2EKeyManager.InviteCode.self, from: raw)
+    {
+      return code
+    }
+    if let data = Data(base64Encoded: text),
+      let code = try? JSONDecoder().decode(E2EKeyManager.InviteCode.self, from: data)
+    {
+      return code
+    }
+    return nil
+  }
+
+  /// Rendered ONCE per Generate tap; the body only reads the stored image.
+  private func renderQRImage(data payload: Data) -> PlatformImage? {
     guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
     filter.setValue(payload, forKey: "inputMessage")
     filter.setValue("M", forKey: "inputCorrectionLevel")

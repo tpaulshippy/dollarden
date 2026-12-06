@@ -52,7 +52,13 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
   public var date: Date
   public var payee: String
   public var categoryID: UUID?
-  public var amountCents: Int  // outflow positive
+  /// Outflow in minor units (cents). Positive = money spent.
+  ///
+  /// Uncategorized transactions (`categoryID == nil`) never land on a
+  /// category's `spent`; include them via
+  /// `EnvelopeMath.totalSpentIncludingUnassigned`. `BudgetStore.addTransaction`
+  /// ignores negative amounts (UI validates separately).
+  public var amountCents: Int
   public var note: String
 
   public init(
@@ -78,6 +84,18 @@ public enum EnvelopeMath {
     month.groups.flatMap(\.categories).reduce(0) { $0 + $1.spent }
   }
 
+  /// Total spent including unassigned (uncategorized) transactions.
+  ///
+  /// Categorized transactions are already folded into their category's
+  /// `spent` by `BudgetStore.addTransaction`, so only `categoryID == nil`
+  /// entries are added on top (no double-counting).
+  public static func totalSpentIncludingUnassigned(
+    _ month: BudgetMonth, transactions: [BudgetTransaction]
+  ) -> Int {
+    totalSpent(month)
+      + transactions.filter { $0.categoryID == nil }.reduce(0) { $0 + $1.amountCents }
+  }
+
   /// Every-dollar rule: income minus assigned must reach exactly zero.
   public static func leftToAssign(_ month: BudgetMonth) -> Int {
     month.plannedIncome - totalPlanned(month)
@@ -90,16 +108,25 @@ public enum EnvelopeMath {
 
 public enum MonthKey {
   public static var current: String {
-    let parts = Calendar.current.dateComponents([.year, .month], from: Date())
+    var calendar = Calendar(identifier: .gregorian)
+    calendar.timeZone = .current
+    let parts = calendar.dateComponents([.year, .month], from: Date())
     return String(format: "%04d-%02d", parts.year ?? 2000, parts.month ?? 1)
   }
 }
 
 public enum Money {
-  public static func string(cents: Int) -> String {
+  private static let formatter: NumberFormatter = {
     let f = NumberFormatter()
     f.numberStyle = .currency
-    f.currencyCode = Locale.current.currencyCode ?? "USD"
+    return f
+  }()
+
+  /// Device-locale currency by default; pass `currencyCode` to override.
+  /// Call-site behavior is unchanged when the parameter is omitted.
+  public static func string(cents: Int, currencyCode: String? = nil) -> String {
+    let f = formatter
+    f.currencyCode = currencyCode ?? Locale.current.currencyCode ?? "USD"
     return f.string(from: NSNumber(value: Double(cents) / 100.0)) ?? "\(cents)"
   }
 }

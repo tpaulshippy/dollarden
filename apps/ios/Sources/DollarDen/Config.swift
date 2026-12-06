@@ -22,7 +22,15 @@ public enum Config {
     {
       return url
     }
+#if DEBUG
     return defaultShimURL
+#else
+    preconditionFailure(
+      "Missing shim URL: set the DOLLAR_DEN_SHIM_URL environment variable or the "
+        + "DollarDenShimURL Info.plist key to your sync-server URL. "
+        + "The localhost fallback is DEBUG-only and must never ship in Release."
+    )
+#endif
   }
 
   /// Header value sent on every `/sync` request (plan.md §4 contract).

@@ -21,7 +21,8 @@ apps/ios/
     Crypto/E2EKeyManager.swift   # ChaChaPoly file key, Keychain, invite codes
     Auth/SessionManager.swift    # sign-in against shim, JWT in Keychain
     Config.swift                 # shim base URL (env / Info.plist / default)
-    Views/MonthlyPlanView.swift  # Income / Assign / Cover tabs
+    Views/MonthlyPlanView.swift  # Budget / Track / Settings tabs (cover
+                                 # overspending inline via move-money sheet)
     Views/TransactionsView.swift # Track tab (list + add)
     Views/SignInView.swift       # sign-in form
     Views/DeviceEnrollmentView.swift  # invite-code QR host + join UI
@@ -59,23 +60,32 @@ without editing code, in priority order:
    when one is added).
 3. Fallback: `http://localhost:5006` (local `wrangler dev`).
 
-## Enroll a device (E2E)
+## Enroll a device (E2E) — prototype, not functional yet
 
-1. On the host device: Settings → **Enroll a device** → Generate invite code.
-   A QR code appears (valid 10 minutes).
-2. On the joining device: same screen → **Join with a code** → scan/enter it.
-3. The wrapped file key is imported into the joining device's Keychain. The
-   shim only ever relays ciphertext — it cannot read budget content
-   (keep-cooking pattern, plan.md §7).
+The enrollment screen exists (Settings → **Devices** → **Enroll a device**,
+`DeviceEnrollmentView`) but the flow is not wired end to end:
 
-> Hardening note (skeleton limitation): the invite currently wraps the file
-> key with itself for structure; production must use an ephemeral X25519
-> exchange bound to the joining device's public key.
+- What works: generating a 256-bit file key into the Keychain
+  (`E2EKeyManager.generateFileKey`) and sealing/opening data with it
+  (`seal`/`open`). But nothing in the app calls `generateFileKey` yet, so
+  on a fresh install tapping **Generate invite code** fails with
+  "Could not generate an invite on this device."
+- What does not work yet: the **Join** button is a no-op (a pasted code is
+  never decoded or imported), there is no QR-code scanning (the join side
+  is a paste field only — just the host can *display* a QR), and there is
+  no X25519 exchange. The invite wraps the file key with itself as a
+  structural placeholder; production must use an ephemeral X25519 exchange
+  bound to the joining device's public key.
 
 ## Sync contract (against the Phase 1 shim)
 
 - `POST {baseURL}/sync?since=<cursor>` + `X-ACTUAL-SYNC-METHOD: simple` +
-  `Authorization: Bearer <JWT>`; body is one opaque E2E blob.
+  `Authorization: Bearer <JWT>`; the request body is JSON-encoded outbox
+  changes (plaintext for now).
+- Planned, not yet done: `E2EKeyManager.seal` will encrypt the body into one
+  opaque blob once it is wired into `SyncEngine.encrypt` (whose default is
+  still a plain `JSONEncoder`). Do not treat today's body as opaque or
+  E2E-encrypted.
 - Response JSON: `{ merkle, messages: [base64…], since }`.
 - Fast path: empty outbox + matching merkle head → no network push needed.
 - Local changes apply instantly (offline-first) and are queued in `outbox.json`

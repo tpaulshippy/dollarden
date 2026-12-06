@@ -5,22 +5,64 @@ import Security
 ///
 /// The shim issues a JWT at login (bcrypt happens server-side, once); every
 /// `/sync` request presents it as `Authorization: Bearer <token>`.
-/// The token never touches UserDefaults or disk — Keychain only.
+/// The token never touches UserDefaults or disk — Keychain only. The username
+/// (a stable per-account identifier, exposed as `accountID` so the app can
+/// scope on-disk stores per user) lives in UserDefaults — it is not secret —
+/// and is cleared on sign-out.
+///
+/// `@MainActor`: sign-in resolves on a background `URLSession` callback, so
+/// without main-actor isolation the `@Published token` update would publish
+/// from a background thread. All state mutation here is main-actor bound.
+@MainActor
 public final class SessionManager: ObservableObject {
   @Published public private(set) var token: String?
+  @Published public private(set) var username: String?
   public var isSignedIn: Bool { token != nil }
+
+  /// Stable per-account identifier used to scope on-disk state (budget and
+  /// outbox directories, sync-cursor UserDefaults keys). Nil when signed out.
+  public var accountID: String? { username }
 
   private let baseURL: URL
   private static let service = "den.dollar.session"
   private static let account = "jwt"
+  private static let usernameKey = "den.dollar.session.username"
+
+  /// Last signed-in username without needing an instance (used by the app
+  /// entry to pick the account-scoped directory before the session exists).
+  /// Nonisolated: a plain UserDefaults read, safe from any thread.
+  public nonisolated static var storedAccountID: String? {
+    UserDefaults.standard.string(forKey: usernameKey)
+  }
+
+  /// Keychain-stored JWT without needing an instance (same use as above).
+  /// Nonisolated: `readToken` only touches the thread-safe Security API.
+  public nonisolated static var storedToken: String? { readToken() }
 
   public init(baseURL: URL = Config.shimBaseURL) {
     self.baseURL = baseURL
     self.token = Self.readToken()
+    self.username = UserDefaults.standard.string(forKey: Self.usernameKey)
   }
 
   public struct LoginResponse: Decodable {
     public var token: String
+  }
+
+  public enum SessionError: Error {
+    /// 401/403 from the shim: wrong credentials or forbidden.
+    /// The raw HTTP status is kept.
+    case authentication(status: Int)
+    /// 5xx (or any other unexpected status). The raw HTTP status is kept.
+    case server(status: Int)
+    /// Transport failure before an HTTP response existed.
+    /// The raw URLError is kept.
+    case network(URLError)
+    /// A 200 whose body did not decode as `LoginResponse` — a contract
+    /// violation, not an auth failure. The underlying error is kept.
+    case decode(Error)
+    /// Keychain read/write/delete failed. The raw OSStatus is kept.
+    case keychain(OSStatus)
   }
 
   public func signIn(username: String, password: String) async throws {
@@ -28,29 +70,57 @@ public final class SessionManager: ObservableObject {
     request.httpMethod = "POST"
     request.setValue("application/json", forHTTPHeaderField: "Content-Type")
     request.httpBody = try JSONEncoder().encode(["username": username, "password": password])
-    let (data, response) = try await URLSession.shared.data(for: request)
-    guard (response as? HTTPURLResponse)?.statusCode == 200,
-      let login = try? JSONDecoder().decode(LoginResponse.self, from: data)
-    else {
-      throw URLError(.userAuthenticationRequired)
+    let data: Data
+    let response: URLResponse
+    do {
+      (data, response) = try await URLSession.shared.data(for: request)
+    } catch let urlError as URLError {
+      throw SessionError.network(urlError)
+    }
+    guard let http = response as? HTTPURLResponse else {
+      throw SessionError.network(URLError(.badServerResponse))
+    }
+    switch http.statusCode {
+    case 200: break
+    case 401, 403: throw SessionError.authentication(status: http.statusCode)
+    default: throw SessionError.server(status: http.statusCode)
+    }
+    let login: LoginResponse
+    do {
+      login = try JSONDecoder().decode(LoginResponse.self, from: data)
+    } catch {
+      throw SessionError.decode(error)
     }
     try Self.writeToken(login.token)
+    UserDefaults.standard.set(username, forKey: Self.usernameKey)
     token = login.token
+    self.username = username
   }
 
-  public func signOut() {
+  /// Deletes the Keychain token and clears the in-memory session + stored
+  /// username. Throws `SessionError.keychain` (raw OSStatus kept) when the
+  /// Keychain delete fails — in that case in-memory state is left untouched
+  /// so the app does not desync from the stored credential. Callers
+  /// (SettingsView sign-out) must surface the failure; the app root observes
+  /// `isSignedIn` and tears down account-scoped stores on success.
+  public func signOut() throws {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: Self.service,
       kSecAttrAccount as String: Self.account,
     ]
-    SecItemDelete(query as CFDictionary)
+    let status = SecItemDelete(query as CFDictionary)
+    guard status == errSecSuccess || status == errSecItemNotFound else {
+      throw SessionError.keychain(status)
+    }
+    UserDefaults.standard.removeObject(forKey: Self.usernameKey)
     token = nil
+    username = nil
   }
 
   // MARK: - Keychain
 
-  private static func readToken() -> String? {
+  private nonisolated static func readToken() -> String? {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service,
@@ -69,8 +139,8 @@ public final class SessionManager: ObservableObject {
     let data = Data(token.utf8)
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
-      kSecAttrService as String: service,
-      kSecAttrAccount as String: account,
+      kSecAttrService as String: Self.service,
+      kSecAttrAccount as String: Self.account,
     ]
     let attrs: [String: Any] = [
       kSecValueData as String: data,
@@ -78,6 +148,6 @@ public final class SessionManager: ObservableObject {
     ]
     SecItemDelete(query as CFDictionary)
     let status = SecItemAdd((query.merging(attrs) { _, new in new }) as CFDictionary, nil)
-    guard status == errSecSuccess else { throw URLError(.cannotCreateFile) }
+    guard status == errSecSuccess else { throw SessionError.keychain(status) }
   }
 }

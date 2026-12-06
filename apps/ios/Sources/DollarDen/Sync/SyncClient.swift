@@ -35,9 +35,19 @@ public struct SyncClient {
     public init(from decoder: Decoder) throws {
       let c = try decoder.container(keyedBy: CodingKeys.self)
       merkle = try c.decode(String.self, forKey: .merkle)
-      // Server sends base64-encoded opaque blobs.
+      // Server sends base64-encoded opaque blobs. A malformed entry is a
+      // protocol violation, not skippable data: silently dropping it (e.g.
+      // `compactMap`) would desync the client without a trace, so throw.
       let encoded = try c.decode([String].self, forKey: .messages)
-      messages = encoded.compactMap { Data(base64Encoded: $0) }
+      var decoded: [Data] = []
+      decoded.reserveCapacity(encoded.count)
+      for entry in encoded {
+        guard let data = Data(base64Encoded: entry) else {
+          throw SyncError.malformedMessage(entry)
+        }
+        decoded.append(data)
+      }
+      messages = decoded
       since = try c.decode(Int64.self, forKey: .since)
     }
   }
@@ -46,7 +56,51 @@ public struct SyncClient {
     case missingToken
     case http(Int)
     case clockDrift
-    case decode
+    /// A `messages` entry was not valid base64. The offending string is kept
+    /// for diagnostics (it is an opaque blob, never plaintext).
+    case malformedMessage(String)
+    /// Response-body JSON failed to decode. The underlying `DecodingError`
+    /// is kept so callers (and logs) see the real shape mismatch.
+    case decode(Error)
+  }
+
+  /// Clock-drift detection shared by `sync` and unit tests (no network needed
+  /// to exercise it): the shim signals drift either with a 401 carrying
+  /// `X-Actual-Reason: clock-drift`, or with HTTP 400 whose body mentions
+  /// `clock-drift` (plan.md §4 clock tolerance).
+  public static func isClockDrift(
+    statusCode: Int, headers: [AnyHashable: Any]?, body: Data
+  ) -> Bool {
+    if statusCode == 401 {
+      for (key, value) in headers ?? [:] {
+        if "\(key)".caseInsensitiveCompare("X-Actual-Reason") == .orderedSame,
+          "\(value)".caseInsensitiveCompare("clock-drift") == .orderedSame
+        {
+          return true
+        }
+      }
+    }
+    if statusCode == 400,
+      let text = String(data: body, encoding: .utf8),
+      text.lowercased().contains("clock-drift")
+    {
+      return true
+    }
+    return false
+  }
+
+  /// Decode a `/sync` response body. `DecodingError`s surface as
+  /// `SyncError.decode(underlying)`; `SyncError.malformedMessage` from bad
+  /// base64 propagates unchanged so callers can distinguish a protocol
+  /// violation (bad blob) from a shape change (bad JSON).
+  public static func decodeResponse(from data: Data) throws -> SyncResponse {
+    do {
+      return try JSONDecoder().decode(SyncResponse.self, from: data)
+    } catch let syncError as SyncError {
+      throw syncError
+    } catch {
+      throw SyncError.decode(error)
+    }
   }
 
   /// Push `payload` (already E2E-encrypted) and pull messages since `cursor`.
@@ -66,16 +120,19 @@ public struct SyncClient {
     request.httpBody = payload
 
     let (data, response) = try await URLSession.shared.data(for: request)
-    guard let http = response as? HTTPURLResponse else { throw SyncError.decode }
+    guard let http = response as? HTTPURLResponse else {
+      throw SyncError.decode(URLError(.badServerResponse))
+    }
     switch http.statusCode {
     case 200..<300: break
-    case 401 where (http.value(forHTTPHeaderField: "X-Actual-Reason") == "clock-drift"):
-      throw SyncError.clockDrift
-    default: throw SyncError.http(http.statusCode)
+    default:
+      if Self.isClockDrift(
+        statusCode: http.statusCode, headers: http.allHeaderFields, body: data)
+      {
+        throw SyncError.clockDrift
+      }
+      throw SyncError.http(http.statusCode)
     }
-    guard let decoded = try? JSONDecoder().decode(SyncResponse.self, from: data) else {
-      throw SyncError.decode
-    }
-    return decoded
+    return try Self.decodeResponse(from: data)
   }
 }

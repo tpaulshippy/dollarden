@@ -9,6 +9,8 @@ import Foundation
 public final class BudgetStore: ObservableObject {
   @Published public private(set) var month: BudgetMonth
   @Published public private(set) var transactions: [BudgetTransaction]
+  /// Set when the on-disk snapshot fails to decode (file moved aside, see `load()`).
+  @Published public private(set) var lastLoadError: String?
 
   private let fileURL: URL
   private let outbox: OutboxStore
@@ -34,13 +36,24 @@ public final class BudgetStore: ObservableObject {
   }
 
   /// Move planned money from one category to another (cover overspending).
+  ///
+  /// Defensive clamp (signature stays non-throwing; UI validates independently):
+  /// `amount = max(0, min(cents, source.remaining, max(0, target.spent - target.planned)))`.
+  /// Same-category or non-positive results are a no-op (nothing enqueued).
   public func coverOverspending(from sourceID: UUID, to targetID: UUID, cents: Int) {
-    mutateCategory(id: sourceID) { $0.planned -= cents }
-    mutateCategory(id: targetID) { $0.planned += cents }
-    save(enqueue: .cover(from: sourceID, to: targetID, cents: cents))
+    guard sourceID != targetID, cents > 0 else { return }
+    guard let source = findCategory(id: sourceID), let target = findCategory(id: targetID)
+    else { return }
+    let amount = max(0, min(cents, source.remaining, max(0, target.spent - target.planned)))
+    guard amount > 0 else { return }
+    mutateCategory(id: sourceID) { $0.planned -= amount }
+    mutateCategory(id: targetID) { $0.planned += amount }
+    save(enqueue: .cover(from: sourceID, to: targetID, cents: amount))
   }
 
   public func addTransaction(_ tx: BudgetTransaction) {
+    // amountCents is positive-outflow; ignore invalid negatives (UI validates separately).
+    guard tx.amountCents >= 0 else { return }
     transactions.append(tx)
     if let categoryID = tx.categoryID {
       mutateCategory(id: categoryID) { $0.spent += tx.amountCents }
@@ -56,7 +69,7 @@ public final class BudgetStore: ObservableObject {
   }
 
   private func save(enqueue change: OutboxChange) {
-    outbox.append(change)
+    outbox.append(change, monthKey: month.monthKey)
     do {
       let data = try JSONEncoder().encode(Snapshot(month: month, transactions: transactions))
       try data.write(to: fileURL, options: .atomic)
@@ -67,11 +80,21 @@ public final class BudgetStore: ObservableObject {
   }
 
   private func load() {
-    guard let data = try? Data(contentsOf: fileURL),
-      let snapshot = try? JSONDecoder().decode(Snapshot.self, from: data)
-    else { return }
-    month = snapshot.month
-    transactions = snapshot.transactions
+    guard let data = try? Data(contentsOf: fileURL) else { return }
+    do {
+      let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
+      month = snapshot.month
+      transactions = snapshot.transactions
+    } catch {
+      // Preserve the corrupt file for forensics; the next successful save
+      // replaces only the live file, never the `.corrupt-*` copy.
+      lastLoadError = "Could not read \(fileURL.lastPathComponent): \(error.localizedDescription)"
+      moveAside(fileURL)
+    }
+  }
+
+  private func findCategory(id: UUID) -> BudgetCategory? {
+    month.groups.flatMap(\.categories).first { $0.id == id }
   }
 
   private func mutateCategory(id: UUID, _ f: (inout BudgetCategory) -> Void) {
@@ -85,8 +108,22 @@ public final class BudgetStore: ObservableObject {
 }
 
 /// Durable FIFO of changes not yet acknowledged by the shim.
+///
+/// Entries are month-scoped envelopes (`EnvelopedChange`); `pending` derives
+/// the plain changes so `SyncEngine` (which drains `[OutboxChange]`) is
+/// unaffected.
 public final class OutboxStore: ObservableObject {
-  @Published public private(set) var pending: [OutboxChange] = []
+  @Published private var enveloped: [EnvelopedChange] = []
+  /// Set when persisting the outbox fails; the mutation stays in memory.
+  @Published public private(set) var lastPersistError: String?
+  /// Set when the on-disk outbox fails to decode (file moved aside, see `load()`).
+  @Published public private(set) var lastLoadError: String?
+
+  /// Plain changes in FIFO order (derived from the stored envelopes).
+  public var pending: [OutboxChange] { enveloped.map(\.change) }
+  /// Month scope parallel to `pending` (same indices).
+  public var monthKeys: [String] { enveloped.map(\.monthKey) }
+
   private let fileURL: URL
 
   public init(directory: URL) {
@@ -95,25 +132,40 @@ public final class OutboxStore: ObservableObject {
   }
 
   public func append(_ change: OutboxChange) {
-    pending.append(change)
+    append(change, monthKey: "")
+  }
+
+  public func append(_ change: OutboxChange, monthKey: String) {
+    enveloped.append(EnvelopedChange(monthKey: monthKey, change: change))
     persist()
   }
 
   public func removeFirst(_ count: Int) {
-    pending.removeFirst(min(count, pending.count))
+    enveloped.removeFirst(min(count, enveloped.count))
     persist()
   }
 
   private func persist() {
-    guard let data = try? JSONEncoder().encode(pending) else { return }
-    try? data.write(to: fileURL, options: .atomic)
+    do {
+      let data = try JSONEncoder().encode(enveloped)
+      try data.write(to: fileURL, options: .atomic)
+      lastPersistError = nil
+    } catch {
+      lastPersistError = error.localizedDescription
+    }
   }
 
   private func load() {
-    guard let data = try? Data(contentsOf: fileURL),
-      let decoded = try? JSONDecoder().decode([OutboxChange].self, from: data)
-    else { return }
-    pending = decoded
+    guard let data = try? Data(contentsOf: fileURL) else { return }
+    do {
+      enveloped = try JSONDecoder().decode([EnvelopedChange].self, from: data)
+    } catch {
+      // Legacy `[OutboxChange]` files also land here; acceptable for the
+      // skeleton — start empty and preserve the file for forensics.
+      lastLoadError = "Could not read \(fileURL.lastPathComponent): \(error.localizedDescription)"
+      enveloped = []
+      moveAside(fileURL)
+    }
   }
 }
 
@@ -122,4 +174,25 @@ public enum OutboxChange: Codable, Equatable {
   case plan(categoryID: UUID, cents: Int)
   case cover(from: UUID, to: UUID, cents: Int)
   case transaction(BudgetTransaction)
+}
+
+/// Month/file scope for an outbox entry: which budget file the change belongs
+/// to. Persisted as the envelope around the opaque `OutboxChange`.
+public struct EnvelopedChange: Codable, Equatable {
+  public var monthKey: String
+  public var change: OutboxChange
+
+  public init(monthKey: String, change: OutboxChange) {
+    self.monthKey = monthKey
+    self.change = change
+  }
+}
+
+/// Move a corrupt file aside as `<name>.corrupt-<epoch>` for forensics.
+/// Callers keep serving fresh/empty state from the live path.
+func moveAside(_ url: URL) {
+  let stamp = Int(Date().timeIntervalSince1970)
+  let dst = url.deletingLastPathComponent()
+    .appendingPathComponent("\(url.lastPathComponent).corrupt-\(stamp)")
+  try? FileManager.default.moveItem(at: url, to: dst)
 }

@@ -127,13 +127,28 @@ struct AddTransactionView: View {
   }
 
   private var amountCents: Int? {
-    let trimmed = amount.trimmingCharacters(in: .whitespaces)
-    guard !trimmed.isEmpty, let value = Double(trimmed), value > 0 else { return nil }
-    return Int((value * 100).rounded())
+    guard let cents = centsFromDollars(amount), cents > 0 else { return nil }
+    return cents
   }
 
   private var isValid: Bool {
-    !payee.trimmingCharacters(in: .whitespaces).isEmpty && amountCents != nil
+    !payee.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && amountCents != nil
+  }
+
+  /// Closed date range for the budget month ("YYYY-MM"), e.g. 2026-12-01
+  /// through the last second of 2026-12-31. Nil when the key won't parse.
+  private var monthRange: ClosedRange<Date>? {
+    let parts = store.month.monthKey.split(separator: "-").compactMap { Int($0) }
+    guard parts.count == 2 else { return nil }
+    var comps = DateComponents()
+    comps.year = parts[0]
+    comps.month = parts[1]
+    comps.day = 1
+    let calendar = Calendar.current
+    guard let start = calendar.date(from: comps),
+      let next = calendar.date(byAdding: .month, value: 1, to: start)
+    else { return nil }
+    return start...(next.addingTimeInterval(-1))
   }
 
   var body: some View {
@@ -158,8 +173,15 @@ struct AddTransactionView: View {
             }
           }
         }
-        Section("When") {
-          DatePicker("Date", selection: $date, displayedComponents: .date)
+        Section("When (\(monthTitle(store.month.monthKey)))") {
+          if let range = monthRange {
+            DatePicker("Date", selection: $date, in: range, displayedComponents: .date)
+            Text("Only dates in \(monthTitle(store.month.monthKey)) count toward this plan.")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          } else {
+            DatePicker("Date", selection: $date, displayedComponents: .date)
+          }
         }
         Section("Note (optional)") {
           TextField("Note", text: $note)
@@ -169,6 +191,9 @@ struct AddTransactionView: View {
       .onAppear {
         if categoryID == nil {
           categoryID = allCategories.first?.category.id
+        }
+        if let range = monthRange {
+          date = min(max(date, range.lowerBound), range.upperBound)
         }
       }
       .toolbar {
@@ -181,10 +206,10 @@ struct AddTransactionView: View {
             store.addTransaction(
               BudgetTransaction(
                 date: date,
-                payee: payee.trimmingCharacters(in: .whitespaces),
+                payee: payee.trimmingCharacters(in: .whitespacesAndNewlines),
                 categoryID: categoryID,
                 amountCents: cents,
-                note: note.trimmingCharacters(in: .whitespaces)
+                note: note.trimmingCharacters(in: .whitespacesAndNewlines)
               ))
             dismiss()
           }

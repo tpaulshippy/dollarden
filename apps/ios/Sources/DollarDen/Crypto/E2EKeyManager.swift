@@ -4,21 +4,42 @@ import Security
 
 /// Client-side E2E key management (keep-cooking pattern, plan.md §7).
 ///
-/// - The file/data key is generated on-device with a cryptographically secure
-///   RNG and (where available) protected by the Secure Enclave.
+/// - The file/data key is a 256-bit ChaChaPoly key generated on-device with
+///   a cryptographically secure RNG and stored as a Keychain generic
+///   password (`service "den.dollar.e2e"`, `account == fileID`,
+///   `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`). It is NOT in the
+///   Secure Enclave: the Enclave cannot hold extractable symmetric keys,
+///   so the raw key material lives in the Keychain.
 /// - The server only ever sees ciphertext + wrapped keys.
 /// - New devices join via a short-lived invite code / QR carrying the wrapped
 ///   key; the shim relays the ciphertext without being able to read it.
 public enum E2EKeyManager {
-  public enum KeyError: Error {
+  public enum KeyError: Error, Equatable {
     case generationFailed
     case notFound
+    case duplicate
     case keychain(OSStatus)
   }
 
   private static let service = "den.dollar.e2e"
 
-  /// Generate a fresh 256-bit file key and store it in the Keychain.
+  /// Map a raw Keychain status to the matching `KeyError`.
+  /// Pure function — unit-tested without touching the Keychain.
+  static func mapStatus(_ status: OSStatus) -> KeyError {
+    switch status {
+    case errSecItemNotFound:
+      return .notFound
+    case errSecDuplicateItem:
+      return .duplicate
+    default:
+      return .keychain(status)
+    }
+  }
+
+  /// Generate a fresh 256-bit file key and store it in the Keychain as a
+  /// generic password. Throws `.duplicate` if a key already exists for
+  /// `fileID` — use `rotateFileKey(for:)` to replace one on purpose, so an
+  /// accidental double-generate can never silently destroy the old key.
   @discardableResult
   public static func generateFileKey(fileID: String) throws -> SymmetricKey {
     var bytes = [UInt8](repeating: 0, count: 32)
@@ -41,7 +62,7 @@ public enum E2EKeyManager {
     var item: CFTypeRef?
     let status = SecItemCopyMatching(query as CFDictionary, &item)
     guard status == errSecSuccess, let data = item as? Data else {
-      throw status == errSecItemNotFound ? KeyError.notFound : KeyError.keychain(status)
+      throw mapStatus(status)
     }
     return SymmetricKey(data: data)
   }
@@ -90,18 +111,57 @@ public enum E2EKeyManager {
 
   // MARK: - Private
 
-  private static func store(key: SymmetricKey, fileID: String) throws {
+  /// Store a key under `fileID`. Lets `SecItemAdd` fail on duplicates so
+  /// overwriting an existing key is always explicit (see `rotateFileKey`).
+  static func store(key: SymmetricKey, fileID: String) throws {
     let raw = key.withUnsafeBytes { Data($0) }
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service,
       kSecAttrAccount as String: fileID,
       kSecValueData as String: raw,
-      // Prefer Secure Enclave-backed access control where available.
+      // Symmetric key material is stored as a Keychain generic password.
       kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
     ]
-    SecItemDelete(query as CFDictionary)
     let status = SecItemAdd(query as CFDictionary, nil)
-    guard status == errSecSuccess else { throw KeyError.keychain(status) }
+    guard status == errSecSuccess else { throw mapStatus(status) }
+  }
+
+  /// Replace the file key for `fileID` with a freshly generated one.
+  /// This is the only path that overwrites an existing entry.
+  @discardableResult
+  public static func rotateFileKey(fileID: String) throws -> SymmetricKey {
+    var bytes = [UInt8](repeating: 0, count: 32)
+    guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+      throw KeyError.generationFailed
+    }
+    let key = SymmetricKey(data: bytes)
+    let raw = Data(bytes)
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: fileID,
+    ]
+    SecItemDelete(query as CFDictionary)
+    let add: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: fileID,
+      kSecValueData as String: raw,
+      kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+    ]
+    let status = SecItemAdd(add as CFDictionary, nil)
+    guard status == errSecSuccess else { throw mapStatus(status) }
+    return key
+  }
+
+  /// Delete the file key for `fileID`. Used for test cleanup.
+  static func deleteFileKey(fileID: String) {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: fileID,
+    ]
+    SecItemDelete(query as CFDictionary)
   }
 }

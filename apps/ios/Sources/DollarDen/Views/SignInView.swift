@@ -13,7 +13,8 @@ public struct SignInView: View {
   public init(session: SessionManager) { self.session = session }
 
   public var body: some View {
-    NavigationStack {
+    let trimmedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
+    return NavigationStack {
       ScrollView {
         VStack(spacing: 20) {
           VStack(spacing: 6) {
@@ -52,7 +53,28 @@ public struct SignInView: View {
                 busy = true
                 error = nil
                 do {
-                  try await session.signIn(username: username, password: password)
+                  try await session.signIn(username: trimmedUsername, password: password)
+                } catch let sessionError as SessionManager.SessionError {
+                  switch sessionError {
+                  case .authentication:
+                    self.error = "Wrong username or password. Try again."
+                  case .network:
+                    self.error =
+                      "Can't reach the server. Check your connection and the server URL, then try again."
+                  default:
+                    self.error = "Sign-in failed. Check the server URL and credentials."
+                  }
+                } catch let urlError as URLError {
+                  switch urlError.code {
+                  case .notConnectedToInternet, .timedOut, .cannotFindHost,
+                    .cannotConnectToHost, .networkConnectionLost, .dnsLookupFailed:
+                    self.error =
+                      "Can't reach the server. Check your connection and the server URL, then try again."
+                  case .userAuthenticationRequired:
+                    self.error = "Wrong username or password. Try again."
+                  default:
+                    self.error = "Sign-in failed. Check the server URL and credentials."
+                  }
                 } catch {
                   self.error = "Sign-in failed. Check the server URL and credentials."
                 }
@@ -63,7 +85,7 @@ public struct SignInView: View {
                 .frame(maxWidth: .infinity)
             }
             .buttonStyle(.borderedProminent)
-            .disabled(username.isEmpty || password.isEmpty || busy)
+            .disabled(trimmedUsername.isEmpty || password.isEmpty || busy)
           }
           .padding()
           .background(

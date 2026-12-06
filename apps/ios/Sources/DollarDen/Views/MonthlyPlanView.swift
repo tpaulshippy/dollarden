@@ -139,7 +139,8 @@ public struct BudgetHomeView: View {
 
   private var summaryCard: some View {
     let planned = EnvelopeMath.totalPlanned(store.month)
-    let spent = EnvelopeMath.totalSpent(store.month)
+    let spent = EnvelopeMath.totalSpentIncludingUnassigned(
+      store.month, transactions: store.transactions)
     let remaining = planned - spent
     let progress = planned > 0 ? Double(spent) / Double(planned) : 0
     return VStack(alignment: .leading, spacing: 8) {
@@ -357,11 +358,38 @@ public struct BudgetHomeView: View {
 
 // MARK: - Sheets (edit income / planned / move money)
 
+/// Maximum representable amount: $99,999,999.99 in cents.
+/// Anything larger is rejected by `centsFromDollars` (never traps on Int conversion).
+public let maxAmountCents: Int = 9_999_999_999
+
 /// Parse a dollars string ("4500.00") into integer cents.
+///
+/// Locale-aware: the device decimal/grouping separators are normalized to "."
+/// before parsing. `Decimal`-based with a sane cap (`maxAmountCents`);
+/// infinities/NaN and anything unparseable return nil.
 func centsFromDollars(_ text: String) -> Int? {
-  let trimmed = text.trimmingCharacters(in: .whitespaces)
-  guard !trimmed.isEmpty, let value = Double(trimmed), value >= 0 else { return nil }
-  return Int((value * 100).rounded())
+  var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+  guard !s.isEmpty else { return nil }
+  s = s.replacingOccurrences(of: "\u{00A0}", with: "")
+  s = s.replacingOccurrences(of: " ", with: "")
+  guard !s.isEmpty else { return nil }
+  let decimalSep = Locale.current.decimalSeparator ?? "."
+  let groupingSep = Locale.current.groupingSeparator ?? ""
+  if !groupingSep.isEmpty, groupingSep != decimalSep {
+    s = s.replacingOccurrences(of: groupingSep, with: "")
+  }
+  if decimalSep != "." {
+    s = s.replacingOccurrences(of: decimalSep, with: ".")
+  }
+  guard !s.isEmpty else { return nil }
+  guard let decimal = Decimal(string: s), !decimal.isNaN, decimal >= 0 else { return nil }
+  let centsNumber = (decimal * 100) as NSDecimalNumber
+  if centsNumber == NSDecimalNumber.notANumber { return nil }
+  let asDouble = centsNumber.doubleValue
+  guard asDouble.isFinite, asDouble >= 0, asDouble <= Double(maxAmountCents) else { return nil }
+  let cents = centsNumber.int64Value
+  guard cents >= 0, cents <= Int64(maxAmountCents) else { return nil }
+  return Int(cents)
 }
 
 /// "2026-12" → "December 2026" (falls back to the raw key).
@@ -478,6 +506,25 @@ public struct MoveMoneySheet: View {
     allCategories.filter { $0.id != target.id && $0.remaining > 0 }
   }
 
+  private var selectedSource: BudgetCategory? {
+    guard let sourceID else { return nil }
+    return allCategories.first(where: { $0.id == sourceID })
+  }
+
+  /// Most that can move: limited by BOTH what the source has left AND what
+  /// the target still needs. The store clamps defensively too; the UI enforces.
+  private var moveCap: Int {
+    guard let source = selectedSource else { return 0 }
+    return min(source.remaining, max(0, target.spent - target.planned))
+  }
+
+  private var moveCents: Int? { centsFromDollars(amount) }
+
+  private var canMove: Bool {
+    guard sourceID != nil, let cents = moveCents else { return false }
+    return cents > 0 && cents <= moveCap
+  }
+
   public var body: some View {
     NavigationStack {
       Form {
@@ -506,6 +553,20 @@ public struct MoveMoneySheet: View {
             .onAppear {
               amount = String(format: "%.2f", Double(max(needed, 0)) / 100.0)
             }
+          if sourceID != nil {
+            Text("Up to \(Money.string(cents: moveCap)) — limited by \(selectedSource?.name ?? "source")'s remaining and what \(target.name) still needs.")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          } else {
+            Text("Choose a source category to see the most you can move.")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          }
+          if let cents = moveCents, cents > moveCap, sourceID != nil {
+            Text("That exceeds the \(Money.string(cents: moveCap)) max.")
+              .font(.footnote)
+              .foregroundStyle(.red)
+          }
         }
       }
       .navigationTitle("Move money")
@@ -515,12 +576,12 @@ public struct MoveMoneySheet: View {
         }
         ToolbarItem(placement: .confirmationAction) {
           Button("Move") {
-            if let sourceID, let cents = centsFromDollars(amount), cents > 0 {
+            if let sourceID, let cents = moveCents, cents > 0, cents <= moveCap {
               store.coverOverspending(from: sourceID, to: target.id, cents: cents)
               dismiss()
             }
           }
-          .disabled(sourceID == nil || centsFromDollars(amount).map { $0 <= 0 } ?? true)
+          .disabled(!canMove)
         }
       }
     }

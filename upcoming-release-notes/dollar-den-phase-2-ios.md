@@ -3,4 +3,4 @@ category: Features
 authors: [tpaulshippy]
 ---
 
-Add the native iOS app skeleton (`apps/ios/`): SwiftUI zero-based monthly plan (income → assign → track → cover overspending), offline-first store with sync outbox, and sign-in + sync against the Dollar Den Worker shim.
+Add a native iOS app for planning each month's budget and tracking spending on the go
