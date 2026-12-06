@@ -79,6 +79,29 @@ Point the web client at the worker URL as its server URL (the client appends
 `/sync` and `/account` itself), then use the normal Bootstrap screen to set
 the password.
 
+## CI
+
+PR checks (`.github/workflows/nickel-note-api.yml`, job `test`) run the
+zero-dependency unit suite (`npm test --prefix api`) plus a
+`wrangler deploy --dry-run` bundle gate. Merging to `master` runs the `deploy`
+job: it resolves (creating on first run) the D1 `nickel-note` by name and
+injects `database_id`, idempotently creates the `nickel-note-blobs` R2 bucket,
+applies `migrations/*.sql` to the remote DB, then `wrangler deploy`s.
+
+Two repo secrets are required before the first deploy succeeds (repo
+Settings → Secrets and variables → Actions); until they exist the deploy job
+fails at the D1 step:
+
+- `CLOUDFLARE_API_TOKEN` — API token with Workers + D1 + R2 permissions.
+- `CLOUDFLARE_ACCOUNT_ID` — Cloudflare account ID.
+
+`JWT_SECRET` is deliberately NOT set by CI — secret material must never live
+in git. A maintainer runs it once per environment (see Deploy step 4 above):
+
+```bash
+wrangler secret put JWT_SECRET
+```
+
 ## Verify
 
 ```bash
