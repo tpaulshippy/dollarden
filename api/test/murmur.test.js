@@ -1,34 +1,35 @@
 // Murmur + timestamp + merkle unit tests. The merkle hashes must match
 // @actual-app/crdt bit-for-bit or clients will loop on `merkle.diff` and
-// report out-of-sync -- murmur.test.js pins our port against the real
-// `murmurhash` npm package (the same package the crdt workspace depends on).
+// report out-of-sync -- the vector table below pins our port against the
+// real `murmurhash` npm package (the same package the crdt workspace depends
+// on). Values generated once from murmurhash@2.0.1 `v3()`; the table keeps
+// api/ zero-dep (no network install in CI) while still failing loudly on
+// any port drift.
 
 import assert from 'node:assert/strict';
-import { createRequire } from 'node:module';
 import { describe, it } from 'node:test';
 
 import { diff, emptyTrie, insert, prune } from '../src/merkle.js';
 import { murmurV3 } from '../src/murmur.js';
 import { parseTimestamp, timestampToString } from '../src/timestamp.js';
 
-const require = createRequire('/home/ubuntu/repos/finance/package.json');
-const realMurmur = require('murmurhash');
-
 describe('murmurV3 port', () => {
+  // [input, expected murmurhash v3(seed 0)]. Regenerate with:
+  //   node -e "const r=require('murmurhash');for(const v of [...])console.log(JSON.stringify(v),r.v3(v))"
   const vectors = [
-    '',
-    'a',
-    'abc',
-    '1970-01-01T00:00:00.000Z-0000-0000000000000000',
-    '2026-12-06T12:00:00.000Z-0001-ABCDEF1234567890',
-    '2026-12-06T12:00:00.123Z-FFFF-FFFFFFFFFFFFFFFF',
-    'x'.repeat(4),
-    'y'.repeat(5),
-    'The quick brown fox jumps over the lazy dog',
+    ['', 0],
+    ['a', 1009084850],
+    ['abc', 3017643002],
+    ['1970-01-01T00:00:00.000Z-0000-0000000000000000', 4179357717],
+    ['2026-12-06T12:00:00.000Z-0001-ABCDEF1234567890', 428109597],
+    ['2026-12-06T12:00:00.123Z-FFFF-FFFFFFFFFFFFFFFF', 3256554776],
+    ['xxxx', 2878328643],
+    ['yyyyy', 3236002287],
+    ['The quick brown fox jumps over the lazy dog', 776992547],
   ];
-  for (const v of vectors) {
+  for (const [v, expected] of vectors) {
     it(`matches murmurhash package for ${JSON.stringify(v).slice(0, 40)}`, () => {
-      assert.equal(murmurV3(v, undefined), realMurmur.v3(v));
+      assert.equal(murmurV3(v, undefined), expected);
     });
   }
 });
