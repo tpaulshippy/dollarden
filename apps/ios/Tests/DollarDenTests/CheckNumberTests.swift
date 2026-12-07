@@ -358,14 +358,20 @@ final class CheckNumberTests: XCTestCase {
     await store.addTransaction(tx)
 
     let envelopes = try await engine.sealPendingEnvelopes(hash: hash, householdId: hid, kid: kid)
-    XCTAssertEqual(envelopes.count, 1)
-    let payload = try await engine.openEnvelope(envelopes[0], householdId: hid)
-    XCTAssertEqual(payload.change, .transaction(tx))
-    if case .transaction(let opened) = payload.change {
-      XCTAssertEqual(opened.checkNumber, "000123")
-    } else {
-      XCTFail("expected transaction payload")
+    // The transaction rides with its household payee + alias sidecars (plan 03).
+    XCTAssertEqual(envelopes.count, 3)
+    let txs = await store.transactions
+    let stored = try XCTUnwrap(txs.first)
+    var sawTransaction = false
+    for envelope in envelopes {
+      let payload = try await engine.openEnvelope(envelope, householdId: hid)
+      if case .transaction(let opened) = payload.change {
+        XCTAssertEqual(opened, stored)
+        XCTAssertEqual(opened.checkNumber, "000123")
+        sawTransaction = true
+      }
     }
+    XCTAssertTrue(sawTransaction, "expected a transaction payload in the sealed batch")
   }
 
   // MARK: - Totals invariant (web-client compat)

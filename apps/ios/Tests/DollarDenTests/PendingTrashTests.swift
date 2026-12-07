@@ -152,7 +152,9 @@ final class PendingTrashTests: XCTestCase {
     await store.addTransaction(BudgetTransaction(payee: "B", amountCents: 2_000))
     let ids = await store.transactions.map(\.id)
     let base = outbox.pending.count
-    XCTAssertEqual(base, 2)
+    // Two adds: each enqueues a month-scoped transaction write plus
+    // household-scoped payee + alias sidecars (plan 03).
+    XCTAssertEqual(base, 6)
 
     await store.setCleared(id: ids[0], cleared: true)
     let cleared0 = await store.transactions.first { $0.id == ids[0] }?.cleared

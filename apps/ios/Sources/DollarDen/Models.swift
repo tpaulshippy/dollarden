@@ -77,6 +77,15 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
   /// Emptying the trash removes the row and records a tombstone; a tombstone
   /// is NOT display state — it only suppresses older-or-equal live versions.
   public var deletedAt: Date?
+  /// Canonical payee link (plan 03): `nil` = unresolved legacy row (the
+  /// `payee` display string still renders). New/edited rows always resolve
+  /// to a `Payee.id`; the id rides the transaction envelope nil-safe so old
+  /// clients keep showing `payee`.
+  public var payeeID: UUID?
+  /// Raw import/entry text before canonicalization (plan 03). Kept for
+  /// audit; resolution reads this (falling back to `payee`) so a later
+  /// rename of the canonical payee never loses the original text.
+  public var importedName: String?
   /// Last local mutation time. Set at construction for adds, bumped by
   /// `BudgetStore` on every local edit; remote apply resolves same-id races
   /// last-writer-wins on this clock (ties keep the stored row, so
@@ -87,6 +96,7 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     id: UUID = UUID(), date: Date = Date(), payee: String, categoryID: UUID? = nil,
     amountCents: Int, note: String = "", checkNumber: String? = nil,
     cleared: Bool = false, deletedAt: Date? = nil,
+    payeeID: UUID? = nil, importedName: String? = nil,
     updatedAt: Date = Date()
   ) {
     self.id = id
@@ -98,12 +108,14 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     self.checkNumber = Self.normalizeCheckNumber(checkNumber)
     self.cleared = cleared
     self.deletedAt = deletedAt
+    self.payeeID = payeeID
+    self.importedName = importedName?.trimmingCharacters(in: .whitespacesAndNewlines)
     self.updatedAt = updatedAt
   }
 
   private enum CodingKeys: String, CodingKey {
     case id, date, payee, categoryID, amountCents, note, checkNumber, cleared,
-      deletedAt, updatedAt
+      deletedAt, payeeID, importedName, updatedAt
   }
 
   public init(from decoder: Decoder) throws {
@@ -122,6 +134,10 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     // were never pending-tracked, so history is not rewritten.
     cleared = try c.decodeIfPresent(Bool.self, forKey: .cleared) ?? true
     deletedAt = try c.decodeIfPresent(Date.self, forKey: .deletedAt)
+    // Pre-03 snapshots carry no canonical link — nil keeps the `payee`
+    // display string rendering; the store synthesizes rows on load.
+    payeeID = try c.decodeIfPresent(UUID.self, forKey: .payeeID)
+    importedName = try c.decodeIfPresent(String.self, forKey: .importedName)
     // Pre-updatedAt snapshots sort as oldest, so any real edit wins LWW.
     updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
   }
@@ -137,6 +153,8 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     try c.encodeIfPresent(checkNumber, forKey: .checkNumber)
     try c.encode(cleared, forKey: .cleared)
     try c.encodeIfPresent(deletedAt, forKey: .deletedAt)
+    try c.encodeIfPresent(payeeID, forKey: .payeeID)
+    try c.encodeIfPresent(importedName, forKey: .importedName)
     try c.encode(updatedAt, forKey: .updatedAt)
   }
 
@@ -167,6 +185,111 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     if !note.isEmpty, note.localizedCaseInsensitiveContains(q) { return true }
     if let check = checkNumber, check == q { return true }
     return false
+  }
+}
+
+/// Canonical payees (plan 03): merchants/sources promoted from a raw string
+/// to an entity. Transactions reference by id with a cached display string
+/// for offline-safe, back-compat rendering; the raw entry text is kept for
+/// audit. Income sources use the same list.
+public enum AliasMatch: String, Codable {
+  case exact
+  case contains
+}
+
+public struct Payee: Codable, Equatable, Identifiable {
+  public let id: UUID
+  /// Canonical display name (first-seen spelling for synthesized rows).
+  public var name: String
+  public var favorite: Bool
+  /// Auto-fill on entry: picked payees preset the transaction category
+  /// when the sheet has none selected.
+  public var defaultCategoryID: UUID?
+  /// Merged/deleted. History stays intact (transactions keep their
+  /// reassigned ids); restoring un-tombstones for undo.
+  public var tombstone: Bool
+  /// LWW clock. Synthesized rows stamp `.distantPast` so any real edit wins.
+  public var updatedAt: Date
+
+  public init(
+    id: UUID = UUID(), name: String, favorite: Bool = false,
+    defaultCategoryID: UUID? = nil, tombstone: Bool = false,
+    updatedAt: Date = Date()
+  ) {
+    self.id = id
+    self.name = name
+    self.favorite = favorite
+    self.defaultCategoryID = defaultCategoryID
+    self.tombstone = tombstone
+    self.updatedAt = updatedAt
+  }
+
+  public var isAlive: Bool { !tombstone }
+}
+
+public struct PayeeAlias: Codable, Equatable, Identifiable {
+  public let id: UUID
+  /// Canonical target (same forwarding idea as upstream `payee_mapping`,
+  /// but as data, not a separate table — repoints are idempotent).
+  public var payeeID: UUID
+  /// Raw text or substring that resolves to the target.
+  public var pattern: String
+  public var match: AliasMatch
+  /// Evaluation order for `contains` rules (exact always wins first).
+  public var position: Int
+  /// LWW clock. Synthesized rows stamp `.distantPast`.
+  public var updatedAt: Date
+  public var tombstone: Bool
+
+  public init(
+    id: UUID = UUID(), payeeID: UUID, pattern: String,
+    match: AliasMatch = .exact, position: Int = 0,
+    updatedAt: Date = Date(), tombstone: Bool = false
+  ) {
+    self.id = id
+    self.payeeID = payeeID
+    self.pattern = pattern
+    self.match = match
+    self.position = position
+    self.updatedAt = updatedAt
+    self.tombstone = tombstone
+  }
+
+  public var isAlive: Bool { !tombstone }
+}
+
+/// Deterministic entity ids for synthesized rows (plan 03 §3).
+///
+/// Legacy string → row synthesis must converge across devices WITHOUT sync
+/// traffic: two offline devices seeing the same raw name must mint the SAME
+/// payee id, or their transaction `payeeID`s would diverge. FNV-1a 128-bit
+/// (two 64-bit lanes, distinct seeds) over `"domain:key"` bytes, with the
+/// UUID version/variant bits set — stable across processes and devices,
+/// no crypto dependency in the model layer.
+public enum DeterministicID {
+  public static func uuid(domain: String, key: String) -> UUID {
+    let bytes = Array("\(domain):\(key)".utf8)
+    var lo = fnv(bytes, seed: 0xcbf29ce484222325)
+    var hi = fnv(bytes, seed: 0x84222325cbf29ce4)
+    // UUID version 4 + RFC 4122 variant bits (cosmetic: marks the source
+    // as derived, keeps the layout a valid UUID).
+    hi = (hi & 0xffffffffffff0fff) | 0x0000000000004000
+    lo = (lo & 0x3fffffffffffffff) | 0x8000000000000000
+    let raw = withUnsafeBytes(of: hi.bigEndian) { Array($0) }
+      + withUnsafeBytes(of: lo.bigEndian) { Array($0) }
+    return UUID(uuid: (
+      raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7],
+      raw[8], raw[9], raw[10], raw[11], raw[12], raw[13], raw[14], raw[15]
+    ))
+  }
+
+  private static func fnv(_ bytes: [UInt8], seed: UInt64) -> UInt64 {
+    var h = seed
+    for b in bytes {
+      h ^= UInt64(b)
+      h = h &* 0x100000001b3
+    }
+    return h
   }
 }
 

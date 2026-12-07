@@ -143,10 +143,13 @@ public struct DollarDenApp: App {
       baseURL: Config.shimBaseURL, tokenProvider: { capturedToken })
     _monthKey = State(initialValue: current)
     _outbox = State(initialValue: box)
-    _store = State(
-      initialValue: BudgetStore(monthKey: current, directory: directory, outbox: box))
-    _engine = State(
-      initialValue: SyncEngine(client: client, outbox: box, accountID: household))
+    let freshStore = BudgetStore(monthKey: current, directory: directory, outbox: box)
+    _store = State(initialValue: freshStore)
+    let freshEngine = SyncEngine(client: client, outbox: box, accountID: household)
+    // Route blind household entities (payees/aliases/…) to THIS store. The
+    // engine is rebuilt alongside the store, so appliers never go stale.
+    freshStore.registerSyncEntities(on: freshEngine)
+    _engine = State(initialValue: freshEngine)
   }
 
   /// Account-scoped container (single source of truth:
@@ -202,6 +205,8 @@ public struct DollarDenApp: App {
     let newStore = BudgetStore(monthKey: newMonth, directory: directory, outbox: box)
     store = newStore
     let newEngine = SyncEngine(client: client, outbox: box, accountID: accountID)
+    // Route blind household entities to the new store (see init).
+    newStore.registerSyncEntities(on: newEngine)
     engine = newEngine
     // Replay any deferred cross-month payloads for the month just opened.
     Task { @MainActor in

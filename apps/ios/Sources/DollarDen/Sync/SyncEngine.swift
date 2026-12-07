@@ -607,15 +607,17 @@ public final class SyncEngine: ObservableObject {
   ///   persisted deferred queue (`deferred-<monthKey>.json`, uncapped) for
   ///   later `replayDeferred` — carrying the CONVERTED change, so a foreign
   ///   tombstone replays as a tombstone, never as a live row. `nil`
-  ///   (household) scopes are preserved without applying, never coerced
-  ///   onto the open month. Non-empty scopes must be valid `YYYY-MM`
-  ///   (`isValidMonthKey`) before they can name deferred files. Only
-  ///   current-month payloads hit the appliers (ONE batch per entity,
-  ///   first-seen order — single snapshot write per store). Deferred files
-  ///   persist only after all batches succeed, so a throw leaves no
-  ///   deferred dupes on retry (envelopes retained, cursor/applied do not
-  ///   advance on failure; per-group version flushes make retries skip
-  ///   already-applied groups).
+  ///   (household) scopes dispatch to a REGISTERED household applier when one
+  ///   exists (plan 03+ payees/aliases/accounts — appliers ignore the scope
+  ///   and read household files); unknown household entities are preserved
+  ///   without applying, never coerced onto the open month. Non-empty scopes
+  ///   must be valid `YYYY-MM` (`isValidMonthKey`) before they can name
+  ///   deferred files. Only current-month payloads hit the month appliers
+  ///   (ONE batch per entity, first-seen order — single snapshot write per
+  ///   store). Deferred files persist only after all batches succeed, so a
+  ///   throw leaves no deferred dupes on retry (envelopes retained,
+  ///   cursor/applied do not advance on failure; per-group version flushes
+  ///   make retries skip already-applied groups).
   /// Returns the number of newly applied envelopes.
   @discardableResult
   public func applyRemoteEnvelopes(
@@ -627,8 +629,9 @@ public final class SyncEngine: ObservableObject {
     let directory = store.directoryURL
     let storeApplier = storeBatchApplier(store: store, monthKey: storeMonth)
     // Ordered entity groups (first-seen order), each applied as one batch.
-    // Items always carry a concrete month scope here: household (`nil`)
-    // scopes are preserved without applying (see below), never coerced.
+    // Month items carry a concrete scope; household groups (registered
+    // appliers only) carry "" — household appliers ignore the scope.
+    // Unregistered household scopes are preserved without applying (below).
     var groups: [(entity: String, items: [(id: String, updatedAt: String, monthKey: String, change: OutboxChange)])] = []
     var groupIndex: [String: Int] = [:]
     var deferredByMonth: [String: [V2Payload]] = [:]
@@ -680,9 +683,23 @@ public final class SyncEngine: ObservableObject {
       // deferred files.
       let scope: String? = payload.monthKey.isEmpty ? nil : payload.monthKey
       guard let scope else {
-        // Household scope: no household appliers exist yet, so preserve
-        // (record + count) rather than coercing onto the open month — an
-        // empty scope must never overwrite the current month's budget.
+        // Household scope (plan 03+): route to an explicitly registered
+        // household applier when one exists (payees, aliases, accounts —
+        // appliers ignore the scope and read the household files); unknown
+        // household entities are still preserved (record + count) rather
+        // than coerced onto the open month — an empty scope must never
+        // overwrite the current month's budget.
+        if entityAppliers[entity] != nil {
+          if let i = groupIndex[entity] {
+            groups[i].items.append(
+              (envelope.id, envelope.updatedAt, "", change))
+          } else {
+            groupIndex[entity] = groups.count
+            groups.append(
+              (entity, [(envelope.id, envelope.updatedAt, "", change)]))
+          }
+          continue
+        }
         record(envelope.id, envelope.updatedAt)
         continue
       }

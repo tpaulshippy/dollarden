@@ -265,6 +265,7 @@ struct AddTransactionView: View {
   @ObservedObject var store: BudgetStore
   @Environment(\.dismiss) private var dismiss
   @State private var payee = ""
+  @State private var payeeID: UUID?
   @State private var amount = ""
   @State private var categoryID: UUID?
   @State private var date = Date()
@@ -308,7 +309,7 @@ struct AddTransactionView: View {
     NavigationStack {
       Form {
         Section("What did you spend?") {
-          TextField("Payee", text: $payee)
+          PayeeAutocompleteField(store: store, text: $payee, payeeID: $payeeID, categoryID: $categoryID)
           TextField("Amount", text: $amount)
             .decimalKeyboard()
         }
@@ -370,11 +371,96 @@ struct AddTransactionView: View {
                 categoryID: categoryID,
                 amountCents: cents,
                 note: note.trimmingCharacters(in: .whitespacesAndNewlines),
-                checkNumber: BudgetTransaction.normalizeCheckNumber(checkNumber)
+                checkNumber: BudgetTransaction.normalizeCheckNumber(checkNumber),
+                payeeID: payeeID.flatMap {
+                  store.payee(id: $0)?.name
+                    == payee.trimmingCharacters(in: .whitespacesAndNewlines) ? $0 : nil
+                },
               ))
             dismiss()
           }
           .disabled(!isValid)
+        }
+      }
+    }
+  }
+}
+
+/// Payee entry with autocomplete (plan 03 §2): type to filter the canonical
+/// list (favorites first, then recency), tap a suggestion to link it (filling
+/// the default category when the sheet picked none), or keep typing to create
+/// a new payee on save. Free text clears the link so the store re-resolves.
+struct PayeeAutocompleteField: View {
+  @ObservedObject var store: BudgetStore
+  @Binding var text: String
+  @Binding var payeeID: UUID?
+  @Binding var categoryID: UUID?
+  @FocusState private var focused: Bool
+
+  private var suggestions: [Payee] {
+    guard focused else { return [] }
+    return Array(store.autocompletePayees(text).prefix(6))
+  }
+
+  private func categoryName(for id: UUID?) -> String? {
+    guard let id else { return nil }
+    for group in store.month.groups {
+      if let match = group.categories.first(where: { $0.id == id }) {
+        return match.name
+      }
+    }
+    return nil
+  }
+
+  var body: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      TextField("Payee", text: $text)
+        .focused($focused)
+        .onChange(of: text) { _, new in
+          // The link survives only while the text still names it; anything
+          // else re-resolves on save (exact → contains → create).
+          if let pid = payeeID, store.payee(id: pid)?.name != new {
+            payeeID = nil
+          }
+        }
+      if !suggestions.isEmpty {
+        ForEach(suggestions) { payee in
+          Button {
+            text = payee.name
+            payeeID = payee.id
+            if categoryID == nil {
+              categoryID = payee.defaultCategoryID
+            }
+            focused = false
+          } label: {
+            HStack(spacing: 8) {
+              if payee.favorite {
+                Image(systemName: "star.fill")
+                  .font(.caption)
+                  .foregroundStyle(.yellow)
+                  .accessibilityLabel("Favorite payee")
+              }
+              VStack(alignment: .leading, spacing: 1) {
+                Text(payee.name)
+                  .font(.subheadline)
+                  .foregroundStyle(.primary)
+                if let category = categoryName(for: payee.defaultCategoryID) {
+                  Text("Usually \(category)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                }
+              }
+              Spacer()
+              Image(systemName: "arrow.up.left")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .accessibilityHidden(true)
+            }
+            .padding(.vertical, 6)
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("Use payee \(payee.name)")
+          Divider()
         }
       }
     }
@@ -390,6 +476,7 @@ struct EditTransactionView: View {
   let transactionID: UUID
   @Environment(\.dismiss) private var dismiss
   @State private var payee: String
+  @State private var payeeID: UUID?
   @State private var amount: String
   @State private var categoryID: UUID?
   @State private var date: Date
@@ -401,6 +488,7 @@ struct EditTransactionView: View {
     self.store = store
     self.transactionID = transaction.id
     _payee = State(initialValue: transaction.payee)
+    _payeeID = State(initialValue: transaction.payeeID)
     _amount = State(initialValue: dollarsText(cents: transaction.amountCents))
     _categoryID = State(initialValue: transaction.categoryID)
     _date = State(initialValue: transaction.date)
@@ -442,7 +530,7 @@ struct EditTransactionView: View {
     NavigationStack {
       Form {
         Section("What did you spend?") {
-          TextField("Payee", text: $payee)
+          PayeeAutocompleteField(store: store, text: $payee, payeeID: $payeeID, categoryID: $categoryID)
           TextField("Amount", text: $amount)
             .decimalKeyboard()
         }
@@ -505,7 +593,15 @@ struct EditTransactionView: View {
             else { return }
             var next = original
             next.date = date
-            next.payee = payee.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedPayee = payee.trimmingCharacters(in: .whitespacesAndNewlines)
+            next.payee = trimmedPayee
+            // Keep the canonical link only while the text still names it;
+            // retyped text re-resolves (exact → contains → create) in the store.
+            if let pid = payeeID, store.payee(id: pid)?.name != trimmedPayee {
+              next.payeeID = nil
+            } else {
+              next.payeeID = payeeID
+            }
             next.categoryID = categoryID
             next.amountCents = cents
             next.note = note.trimmingCharacters(in: .whitespacesAndNewlines)
