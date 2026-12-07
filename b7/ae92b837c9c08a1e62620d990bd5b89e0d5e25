@@ -1,0 +1,20 @@
+apps/ios/Sources/DollarDen/Models.swift
+  h_6bbd00fe0a456a 146-153,166,184,191,221-222,244,276-300,674-678,682-684,689-698
+apps/ios/Sources/DollarDen/Store/BudgetStore.swift
+  h_6bbd00fe0a456a 118-123,130-133,150-160,162-173,182,187,204,207,213,220-222,257-260,263-270,276-305,405-465,1826-1834
+apps/ios/Tests/DollarDenTests/LifecycleTests.swift
+  h_6bbd00fe0a456a 1-623
+upcoming-release-notes/dollar-den-transaction-lifecycle.md
+  h_6bbd00fe0a456a 1-6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b7ae92b837c9c08a1e62620d990bd5b89e0d5e25",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
