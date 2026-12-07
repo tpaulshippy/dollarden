@@ -176,4 +176,37 @@ final class TransactionEntryTests: XCTestCase {
     XCTAssertEqual(resolvedCategoryID(picked: nil, payeeDefault: nil, first: first), first)
     XCTAssertNil(resolvedCategoryID(picked: nil, payeeDefault: nil, first: nil))
   }
+
+  func testTransferEditEndpoints() async throws {
+    // Edit-sheet transfer endpoints (P1-2): the leg's own account is the
+    // source, `transferAccountID` the destination; non-legs resolve nil.
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let outbox = OutboxStore(directory: dir)
+    let store = await BudgetStore(monthKey: "2026-12", directory: dir, outbox: outbox)
+    let fromOpt = await store.addAccount(kind: .banking, nickname: "Checking")
+    let fromID = try XCTUnwrap(fromOpt)
+    let toOpt = await store.addAccount(kind: .banking, nickname: "Savings")
+    let toID = try XCTUnwrap(toOpt)
+    let moved = await store.createTransfer(
+      from: fromID, to: toID, cents: 5_000, date: Date(), payee: "Move")
+    XCTAssertTrue(moved)
+
+    let txs = await store.transactions
+    let outLeg = try XCTUnwrap(
+      txs.first(where: { $0.transferID != nil && $0.accountID == fromID }))
+    let ends = await transferEditEndpoints(for: outLeg, in: store)
+    XCTAssertEqual(ends?.from, "Checking")
+    XCTAssertEqual(ends?.to, "Savings")
+
+    let ordinary = BudgetTransaction(payee: "Coffee", amountCents: 100)
+    let noEnds = await transferEditEndpoints(for: ordinary, in: store)
+    XCTAssertNil(noEnds)
+    // A leg pointing at a deleted account resolves nil (sheet keeps pickers).
+    var dangling = outLeg
+    dangling.transferAccountID = UUID()
+    let danglingEnds = await transferEditEndpoints(for: dangling, in: store)
+    XCTAssertNil(danglingEnds)
+  }
 }

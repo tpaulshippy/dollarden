@@ -271,8 +271,22 @@ public struct TransactionsView: View {
           TransactionDetailView(
             store: store, transactionID: tx.id,
             onEdit: { toEdit in
-              editingTransaction = toEdit
+              // Two `.sheet(item:)` on one stack present only the first:
+              // dismiss detail first, then present the editor on the next
+              // runloop so the edit sheet actually appears (P0-1).
+              detailTransaction = nil
+              DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                editingTransaction = toEdit
+              }
             })
+        }
+      }
+      .onChange(of: pendingOnly) { _, _ in
+        // Scope toggles leave select mode (mirror the search reset): the
+        // scope changed under the selection, so holding it is surprising.
+        if selectMode {
+          selectMode = false
+          selection.removeAll()
         }
       }
       .onChange(of: searchText) { _, _ in

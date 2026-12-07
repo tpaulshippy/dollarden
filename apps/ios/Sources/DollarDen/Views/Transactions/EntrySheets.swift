@@ -97,6 +97,23 @@ public func isIncomeCategoryID(_ id: UUID?, in month: BudgetMonth) -> Bool {
   })
 }
 
+/// Fixed transfer endpoints for the edit sheet (plan 12 review P1-2): the
+/// leg's own account is the source, `transferAccountID` the destination.
+/// Nil unless this is a transfer leg with both sides resolvable — the sheet
+/// falls back to the live pickers (add flow) when nil. Covered by
+/// `TransactionEntryTests`.
+@MainActor
+public func transferEditEndpoints(
+  for tx: BudgetTransaction, in store: BudgetStore
+) -> (from: String, to: String)? {
+  guard tx.transferID != nil, let fromID = tx.accountID,
+    let toID = tx.transferAccountID,
+    let from = store.account(id: fromID)?.nickname,
+    let to = store.account(id: toID)?.nickname
+  else { return nil }
+  return (from, to)
+}
+
 /// Add-or-edit sheet. Edit mode takes the stored row (transfer legs lock
 /// type/accounts/category; splits stay editable with the sum guard).
 public struct TransactionEntrySheet: View {
@@ -203,6 +220,12 @@ public struct TransactionEntrySheet: View {
               .font(.footnote)
               .foregroundStyle(.secondary)
           }
+        } else {
+          Section {
+            Text("Type is fixed on edits — trash and re-add to change it.")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          }
         }
         Section(typeLabel) {
           PayeeAutocompleteField(
@@ -289,25 +312,40 @@ public struct TransactionEntrySheet: View {
   // MARK: Sections
 
   private var transferSection: some View {
-    Section("Accounts") {
-      Picker("From", selection: $accountID) {
-        Text("Choose account").tag(nil as UUID?)
-        ForEach(store.openAccounts) { account in
-          Text(account.nickname).tag(account.id as UUID?)
-        }
-      }
-      Picker("To", selection: $toAccountID) {
-        Text("Choose account").tag(nil as UUID?)
-        ForEach(store.openAccounts) { account in
-          Text(account.nickname).tag(account.id as UUID?)
-        }
-      }
-      if store.openAccounts.count < 2 {
-        Text("Transfers need two open accounts.")
-          .font(.footnote)
-          .foregroundStyle(.secondary)
-      }
+    // On transfer edit the pair is fixed (the store mirrors descriptors
+    // only): static text instead of live pickers (P1-2).
+    if isEdit, typeLocked, let existing,
+      let ends = transferEditEndpoints(for: existing, in: store)
+    {
+      return AnyView(
+        Section("Accounts") {
+          Text("From \(ends.from) → To \(ends.to) (fixed)")
+            .foregroundStyle(.secondary)
+          Text("To move different accounts, trash this transfer and add a new one.")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        })
     }
+    return AnyView(
+      Section("Accounts") {
+        Picker("From", selection: $accountID) {
+          Text("Choose account").tag(nil as UUID?)
+          ForEach(store.openAccounts) { account in
+            Text(account.nickname).tag(account.id as UUID?)
+          }
+        }
+        Picker("To", selection: $toAccountID) {
+          Text("Choose account").tag(nil as UUID?)
+          ForEach(store.openAccounts) { account in
+            Text(account.nickname).tag(account.id as UUID?)
+          }
+        }
+        if store.openAccounts.count < 2 {
+          Text("Transfers need two open accounts.")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+      })
   }
 
   private var incomeCategorySection: some View {
@@ -435,11 +473,15 @@ public struct TransactionEntrySheet: View {
 
   private func seed() {
     if let existing {
+      // Type is fixed on every edit (P1-1): switching to `.transfer` here
+      // used to be silently discarded on save — trash and re-add instead.
+      typeLocked = true
       if existing.transferID != nil {
         type = .transfer
-        typeLocked = true
-        // Legs are account-fixed; show the leg's own account as source.
+        // Legs are account-fixed; show the leg's own account as source and
+        // the partner account as destination (static on edit, P1-2).
         accountID = existing.accountID
+        toAccountID = existing.transferAccountID
       } else if isIncomeCategoryID(existing.categoryID, in: store.month) {
         type = .income
       } else {
