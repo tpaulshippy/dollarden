@@ -1,0 +1,16 @@
+.github/scripts/dispatch-xcode-cloud.py
+  h_6bbd00fe0a456a 1-101
+.github/workflows/ios-testflight.yml
+  h_6bbd00fe0a456a 37-41,46-47,50
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c46cc7781e8a4974b02ae6ec1c912f660f5aef6a",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
