@@ -214,9 +214,15 @@ public struct TransactionsView: View {
       .toolbar {
         ToolbarItem(placement: .primaryAction) {
           if selectMode {
-            Button("Done") {
-              selectMode = false
-              selection.removeAll()
+            HStack {
+              Button("Select All") {
+                selection.selectAll(in: searchResult)
+              }
+              .disabled(selection.isFull)
+              Button("Done") {
+                selectMode = false
+                selection.removeAll()
+              }
             }
           } else {
             Button { showingAdd = true } label: {
