@@ -88,6 +88,22 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
   /// refreshes this to the new raw text, so it names the latest entry text,
   /// not necessarily the very first one.
   public var importedName: String?
+  /// Optional account link (plan 04): `nil` = unassigned (legacy, or the
+  /// sheet's explicit "No account"). The entry UI defaults new rows via
+  /// `defaultAccountID()` (last-used open account); the store never
+  /// backfills, so explicit nils survive.
+  public var accountID: UUID?
+  /// Transfer link (plan 04 close flow; generalized in plan 08): mutual
+  /// pointers — each leg's `transferID` is its partner's transaction id.
+  /// `nil` = ordinary transaction.
+  public var transferID: UUID?
+  /// Counterparty account of a transfer leg (plan 04/08). The two legs live
+  /// in distinct accounts with equal-magnitude opposite-sign amounts.
+  public var transferAccountID: UUID?
+  /// Starting-balance marker (plan 04): the creation opening entry. Excluded
+  /// from spend totals and balance deltas (the starting balance itself is the
+  /// baseline); ordinary history/search still see it.
+  public var isOpeningBalance: Bool
   /// Last local mutation time. Set at construction for adds, bumped by
   /// `BudgetStore` on every local edit; remote apply resolves same-id races
   /// last-writer-wins on this clock (ties keep the stored row, so
@@ -99,6 +115,8 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     amountCents: Int, note: String = "", checkNumber: String? = nil,
     cleared: Bool = false, deletedAt: Date? = nil,
     payeeID: UUID? = nil, importedName: String? = nil,
+    accountID: UUID? = nil, transferID: UUID? = nil, transferAccountID: UUID? = nil,
+    isOpeningBalance: Bool = false,
     updatedAt: Date = Date()
   ) {
     self.id = id
@@ -112,12 +130,17 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     self.deletedAt = deletedAt
     self.payeeID = payeeID
     self.importedName = importedName?.trimmingCharacters(in: .whitespacesAndNewlines)
+    self.accountID = accountID
+    self.transferID = transferID
+    self.transferAccountID = transferAccountID
+    self.isOpeningBalance = isOpeningBalance
     self.updatedAt = updatedAt
   }
 
   private enum CodingKeys: String, CodingKey {
     case id, date, payee, categoryID, amountCents, note, checkNumber, cleared,
-      deletedAt, payeeID, importedName, updatedAt
+      deletedAt, payeeID, importedName, accountID, transferID, transferAccountID,
+      isOpeningBalance, updatedAt
   }
 
   public init(from decoder: Decoder) throws {
@@ -140,6 +163,13 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     // display string rendering; the store synthesizes rows on load.
     payeeID = try c.decodeIfPresent(UUID.self, forKey: .payeeID)
     importedName = try c.decodeIfPresent(String.self, forKey: .importedName)
+    // Pre-04 snapshots carry no account link (nil = unassigned), no transfer
+    // legs, and no opening markers — all decode to the ordinary-transaction
+    // defaults.
+    accountID = try c.decodeIfPresent(UUID.self, forKey: .accountID)
+    transferID = try c.decodeIfPresent(UUID.self, forKey: .transferID)
+    transferAccountID = try c.decodeIfPresent(UUID.self, forKey: .transferAccountID)
+    isOpeningBalance = try c.decodeIfPresent(Bool.self, forKey: .isOpeningBalance) ?? false
     // Pre-updatedAt snapshots sort as oldest, so any real edit wins LWW.
     updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
   }
@@ -157,6 +187,10 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     try c.encodeIfPresent(deletedAt, forKey: .deletedAt)
     try c.encodeIfPresent(payeeID, forKey: .payeeID)
     try c.encodeIfPresent(importedName, forKey: .importedName)
+    try c.encodeIfPresent(accountID, forKey: .accountID)
+    try c.encodeIfPresent(transferID, forKey: .transferID)
+    try c.encodeIfPresent(transferAccountID, forKey: .transferAccountID)
+    try c.encode(isOpeningBalance, forKey: .isOpeningBalance)
     try c.encode(updatedAt, forKey: .updatedAt)
   }
 
@@ -295,6 +329,72 @@ public struct PayeeAlias: Codable, Equatable, Identifiable {
   public var isAlive: Bool { !tombstone }
 }
 
+/// Manual accounts (plan 04): validated kind/subtype taxonomy, institution
+/// name distinct from the nickname, starting balance, close/reopen and
+/// delete semantics. Synced (bank-connected) accounts reuse this entity
+/// later; every manual row carries its manual nature by construction.
+public enum AccountKind: String, Codable, CaseIterable {
+  case banking, cash
+}
+
+public enum BankingSubtype: String, Codable, CaseIterable {
+  case checking, savings, moneyMarket, other
+}
+
+public struct Account: Codable, Equatable, Identifiable {
+  public let id: UUID
+  public var kind: AccountKind
+  /// Validated: banking always carries a subtype (`.other` when unspecified);
+  /// cash is always `nil`.
+  public var subtype: BankingSubtype?
+  /// The bank; `""` when not applicable (cash hides the field).
+  public var institutionName: String
+  /// Display name. Renames edit this only; `institutionName` is immutable.
+  public var nickname: String
+  /// Cents at creation. Materializes as an opening entry (an
+  /// `isOpeningBalance` transaction) so history and math see one ledger.
+  public var startingBalance: Int
+  /// Mirrors upstream off-budget semantics (groups/off-budget filtering is
+  /// plan 04 §4.4 follow-up).
+  public var offBudget: Bool
+  /// `nil` = open; set = closed (reopenable by clearing the date).
+  public var closedAt: Date?
+  /// Explicit destructive delete (separate from close). History rows keep
+  /// their `accountID`; balance queries return `nil` for tombstoned rows.
+  public var tombstone: Bool
+  /// LWW clock for the blind `account` envelope.
+  public var updatedAt: Date
+
+  public init(
+    id: UUID = UUID(), kind: AccountKind, subtype: BankingSubtype? = nil,
+    institutionName: String = "", nickname: String, startingBalance: Int = 0,
+    offBudget: Bool = false, closedAt: Date? = nil, tombstone: Bool = false,
+    updatedAt: Date = Date()
+  ) {
+    self.id = id
+    self.kind = kind
+    // Validated taxonomy at the model boundary: banking always has a
+    // subtype, cash never does, cash hides the institution field.
+    switch kind {
+    case .banking:
+      self.subtype = subtype ?? .other
+      self.institutionName = institutionName
+    case .cash:
+      self.subtype = nil
+      self.institutionName = ""
+    }
+    self.nickname = nickname
+    self.startingBalance = startingBalance
+    self.offBudget = offBudget
+    self.closedAt = closedAt
+    self.tombstone = tombstone
+    self.updatedAt = updatedAt
+  }
+
+  public var isOpen: Bool { closedAt == nil && !tombstone }
+  public var isAlive: Bool { !tombstone }
+}
+
 /// Deterministic entity ids for synthesized rows (plan 03 §3).
 ///
 /// Legacy string → row synthesis must converge across devices WITHOUT sync
@@ -345,12 +445,15 @@ public enum EnvelopeMath {
   ///
   /// Categorized transactions are already folded into their category's
   /// `spent` by `BudgetStore.addTransaction`, so only `categoryID == nil`
-  /// entries are added on top (no double-counting).
+  /// entries are added on top (no double-counting). Opening-balance markers
+  /// (`isOpeningBalance`) are excluded — they are ledger baselines, not
+  /// spend. Transfer legs (plan 04+) net to zero and ride along.
   public static func totalSpentIncludingUnassigned(
     _ month: BudgetMonth, transactions: [BudgetTransaction]
   ) -> Int {
     totalSpent(month)
-      + transactions.filter { $0.categoryID == nil }.reduce(0) { $0 + $1.amountCents }
+      + transactions.filter { $0.categoryID == nil && !$0.isOpeningBalance }
+      .reduce(0) { $0 + $1.amountCents }
   }
 
   /// Every-dollar rule: income minus assigned must reach exactly zero.
