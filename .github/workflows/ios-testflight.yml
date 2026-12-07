@@ -19,6 +19,7 @@ name: Trigger Xcode Cloud (iOS only)
 # "any branch" start condition — Xcode requires one). This workflow is the
 # real gate: only iOS app pushes dispatch a build.
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths:
