@@ -1,0 +1,96 @@
+# DollarDen — XcodeGen project spec (minimal, single-target SwiftUI app).
+# Generated project: apps/ios/DollarDen.xcodeproj (`xcodegen generate` from apps/ios).
+#
+# Bundle ID: app.dollarden — reverse-DNS for the dollarden.app domain.
+# Confirmed correct: reverse the registrable domain (dollarden.app -> app.dollarden),
+# same convention Apple recommends (e.g. example.com -> com.example). No
+# extensions/watch, so this single ID is the whole upload set.
+#
+# WARNING: `xcodegen generate` REWRITES Config/Info-App.plist from scratch.
+# Custom keys (DollarDenShimURL, UILaunchScreen, UIRequiresFullScreen) are mirrored in the target's
+# `info.properties` below as the source of truth — re-apply by hand after regen.
+# Toolchain: Xcode 16+, iOS 17+ (iPhone+iPad).
+name: DollarDen
+
+options:
+  bundleIdPrefix: app.dollarden
+  createIntermediateGroups: true
+  deploymentTarget:
+    iOS: '17.0'
+
+configs:
+  Debug: debug
+  Release: release
+
+settings:
+  SWIFT_VERSION: '5.0'
+  # Release plumbing: single source of truth for version/build.
+  # Config/Info-App.plist references these as
+  # $(MARKETING_VERSION)/$(CURRENT_PROJECT_VERSION) so Xcode Cloud
+  # ci_scripts/ci_pre_xcodebuild.sh can stamp a unique build number per upload.
+  # NOTE: `xcodegen generate` rewrites Config/Info-App.plist from scratch —
+  # re-apply the $(...) version keys by hand after any regen. Do NOT run
+  # `xcodegen generate` casually.
+  MARKETING_VERSION: '1.0.0'
+  CURRENT_PROJECT_VERSION: '1'
+  # Automatic signing. Aligned with ExportOptions.plist teamID
+  # (KRF39C6NC9, same as Keep Cooking).
+  # TODO: verify KRF39C6NC9 in the Apple Developer portal before first upload.
+  CODE_SIGN_STYLE: Automatic
+  DEVELOPMENT_TEAM: KRF39C6NC9
+  # Shim URL seam: Info-App.plist exposes this as DollarDenShimURL.
+  # Default is the production shim; override per-config (or via
+  # `xcodebuild DOLLAR_DEN_SHIM_URL=...`) for local dev.
+  DOLLAR_DEN_SHIM_URL: https://dollarden.app/api/shim
+
+targets:
+  DollarDen:
+    type: application
+    platform: iOS
+    deploymentTarget: '17.0'
+    sources:
+      - path: Sources/DollarDen
+        includes: ['**/*.swift']
+      - path: Sources/DollarDenApp
+        includes: ['**/*.swift']
+      # Privacy manifest → bundle root.
+      - path: Config/PrivacyInfo.xcprivacy
+        buildPhase: resources
+      # App icon + asset catalog. NOTE: the 1024px PNG is a solid
+      # deep-green placeholder — the designer replaces it with final art.
+      - path: DollarDen/Assets.xcassets
+    info:
+      path: Config/Info-App.plist
+      # Generation-safety: XcodeGen rewrites Config/Info-App.plist from
+      # scratch, so these keys live here as the source of truth and are
+      # merged back on every `xcodegen generate`.
+      # Strings must match Config/Info-App.plist exactly.
+      properties:
+        CFBundleDisplayName: DollarDen
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        ITSAppUsesNonExemptEncryption: false
+        # Launch screen (App Store visuals durability).
+        UILaunchScreen: {}
+        # Full-screen iPhone (silences the "all orientations must be
+        # supported" Debug warning; app is portrait-only phone UI).
+        UIRequiresFullScreen: true
+        # Shim URL seam — overridden per-config via the
+        # DOLLAR_DEN_SHIM_URL build setting for local dev.
+        DollarDenShimURL: $(DOLLAR_DEN_SHIM_URL)
+    settings:
+      PRODUCT_BUNDLE_IDENTIFIER: app.dollarden
+      TARGETED_DEVICE_FAMILY: '1,2'
+
+# Scheme is explicit and shared (committed under
+# DollarDen.xcodeproj/xcshareddata/xcschemes/) so every clone and Xcode Cloud
+# resolves `-scheme DollarDen` identically.
+schemes:
+  DollarDen:
+    build:
+      targets:
+        DollarDen: all
+    run:
+      config: Debug
+    archive:
+      config: Release
