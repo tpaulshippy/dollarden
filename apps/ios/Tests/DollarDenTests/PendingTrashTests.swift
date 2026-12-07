@@ -250,8 +250,9 @@ final class PendingTrashTests: XCTestCase {
     func totals() async -> (spent: Int, left: Int) {
       let m = await store.month
       let txs = await store.transactions
+      let ledger = await store.expungedUnassignedCents
       return (
-        EnvelopeMath.totalSpentIncludingUnassigned(m, transactions: txs),
+        EnvelopeMath.totalSpentIncludingUnassigned(m, transactions: txs) + ledger,
         EnvelopeMath.leftToAssign(m))
     }
     func checkTotals(_ label: String, spent: Int, left: Int) async {
@@ -275,6 +276,109 @@ final class PendingTrashTests: XCTestCase {
     await checkTotals("restore", spent: baseline.spent, left: baseline.left)
     await store.emptyTrash()
     await checkTotals("emptyTrash", spent: baseline.spent, left: baseline.left)
+  }
+
+  // MARK: - Review regressions (cubic PR #8)
+
+  func testStaleDeleteDoesNotClobberNewerRow() async throws {
+    // An incoming delete older than the stored live row is ignored WITHOUT
+    // recording a tombstone — a delayed delete must never erase a newer
+    // edit or restore.
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try await seedStore(dir: dir)
+    let newer = BudgetTransaction(
+      payee: "New", amountCents: 100,
+      updatedAt: Date(timeIntervalSince1970: 1_700_000_100))
+    await store.applyRemoteChange(monthKey: "2026-12", change: .transaction(newer))
+    await store.applyRemoteChange(
+      monthKey: "2026-12",
+      change: .deleteTransaction(id: newer.id, at: Date(timeIntervalSince1970: 1_700_000_000)))
+    let txs = await store.transactions
+    XCTAssertEqual(txs.count, 1)
+    XCTAssertEqual(txs.first?.payee, "New")
+    let tombs = await store.tombstones
+    XCTAssertTrue(tombs.isEmpty, "stale delete records nothing")
+  }
+
+  func testOrdinarySavePreservesTombstones() async throws {
+    // Regression: ordinary local saves used a partial snapshot encode that
+    // discarded tombstones, letting old transactions resurrect after
+    // restart. Save (set income) after emptying trash, reload, and prove a
+    // stale live version is still suppressed.
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, outbox) = try await seedStore(dir: dir)
+    let tx = BudgetTransaction(
+      payee: "Gone", amountCents: 50,
+      updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+    await store.addTransaction(tx)
+    await store.trashTransaction(id: tx.id)
+    await store.emptyTrash()
+    await store.setPlannedIncome(123)
+
+    let store2 = await BudgetStore(monthKey: "2026-12", directory: dir, outbox: outbox)
+    let tombs = await store2.tombstones
+    XCTAssertEqual(tombs.count, 1)
+    var stale = tx
+    stale.updatedAt = Date(timeIntervalSince1970: 1_700_000_050)
+    await store2.applyRemoteChange(monthKey: "2026-12", change: .transaction(stale))
+    let txs = await store2.transactions
+    XCTAssertTrue(txs.isEmpty, "tombstone survived the save/reload round-trip")
+  }
+
+  func testEmptyTrashPreservesUnassignedSpend() async throws {
+    // Expunging an uncategorized row must not refund the Budget summary:
+    // its only source was the row, so the amount moves to the ledger.
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let foodID = UUID()
+    let month = BudgetMonth(
+      monthKey: "2026-12",
+      groups: [CategoryGroup(
+        name: "G", categories: [BudgetCategory(id: foodID, name: "Food", planned: 10_000)])])
+    let (store, _) = try await seedStore(month: month, dir: dir)
+    await store.addTransaction(BudgetTransaction(payee: "Cash", categoryID: nil, amountCents: 700))
+    await store.addTransaction(
+      BudgetTransaction(payee: "Food", categoryID: foodID, amountCents: 1_000))
+    func summary() async -> Int {
+      let m = await store.month
+      let txs = await store.transactions
+      let ledger = await store.expungedUnassignedCents
+      return EnvelopeMath.totalSpentIncludingUnassigned(m, transactions: txs) + ledger
+    }
+    let before = await summary()
+    XCTAssertEqual(before, 1_700)
+
+    let cashID = await store.transactions.first { $0.payee == "Cash" }!.id
+    await store.trashTransaction(id: cashID)
+    await store.emptyTrash()
+    let ledger = await store.expungedUnassignedCents
+    XCTAssertEqual(ledger, 700)
+    let after = await summary()
+    XCTAssertEqual(after, before, "expunge preserves unassigned historical spend")
+
+    // Reload persists the ledger.
+    let outbox2 = OutboxStore(directory: dir)
+    let store2 = await BudgetStore(monthKey: "2026-12", directory: dir, outbox: outbox2)
+    let ledger2 = await store2.expungedUnassignedCents
+    XCTAssertEqual(ledger2, 700)
+
+    // Remote tombstones credit the ledger identically.
+    let dirB = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dirB) }
+    let (storeB, _) = try await seedStore(month: month, dir: dirB)
+    let stray = BudgetTransaction(
+      payee: "Stray", categoryID: nil, amountCents: 250,
+      updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+    await storeB.applyRemoteChange(monthKey: "2026-12", change: .transaction(stray))
+    await storeB.applyRemoteChange(
+      monthKey: "2026-12",
+      change: .deleteTransaction(id: stray.id, at: Date(timeIntervalSince1970: 1_700_000_100)))
+    let txsB = await storeB.transactions
+    XCTAssertTrue(txsB.isEmpty)
+    let ledgerB = await storeB.expungedUnassignedCents
+    XCTAssertEqual(ledgerB, 250)
   }
 
   // MARK: - Sync convergence (live Keychain)
@@ -343,7 +447,7 @@ final class PendingTrashTests: XCTestCase {
     XCTAssertEqual(aliveB.count, 1)
   }
 
-  func testDeleteRestoreDeleteConverges() async throws {
+  func testDeleteStaleEditRestoreConverges() async throws {
     try requiresKeychain()
     let (savedID, savedSeed) = stashDevice()
     defer { restoreDevice(id: savedID, seed: savedSeed) }
@@ -365,7 +469,7 @@ final class PendingTrashTests: XCTestCase {
 
     let base = BudgetTransaction(
       payee: "Doomed", amountCents: 100,
-      updatedAt: Date(timeIntervalSince1970: 1_790_000_000))
+      updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
     await storeA.addTransaction(base)
     await storeB.applyRemoteChange(monthKey: "2026-12", change: .transaction(base))
 
@@ -376,9 +480,11 @@ final class PendingTrashTests: XCTestCase {
     XCTAssertEqual(tombCountA, 0)
 
     // B (stale, never saw the trash) edits the row, then syncs the edit.
+    // Fixed past stamps (Nov 2023): unambiguously older than the tombstone
+    // `Date()` below regardless of run date.
     var staleEdit = base
     staleEdit.payee = "Doomed edited"
-    staleEdit.updatedAt = Date(timeIntervalSince1970: 1_790_000_050)
+    staleEdit.updatedAt = Date(timeIntervalSince1970: 1_700_000_050)
     await storeB.applyRemoteChange(monthKey: "2026-12", change: .transaction(staleEdit))
 
     // Exchange: A's tombstone must beat B's stale edit on both devices.

@@ -180,8 +180,12 @@ public struct BudgetHomeView: View {
 
   private var summaryCard: some View {
     let planned = EnvelopeMath.totalPlanned(store.month)
+    // Historical spend: assigned spend folded into categories, plus
+    // unassigned rows still in the register, plus unassigned spend whose
+    // rows were expunged from the trash (preserved via the ledger so
+    // emptying the trash never refunds the summary).
     let spent = EnvelopeMath.totalSpentIncludingUnassigned(
-      store.month, transactions: store.transactions)
+      store.month, transactions: store.transactions) + store.expungedUnassignedCents
     let remaining = planned - spent
     let progress = planned > 0 ? Double(spent) / Double(planned) : 0
     return VStack(alignment: .leading, spacing: 8) {

@@ -67,25 +67,48 @@ public struct TransactionsView: View {
             .padding(.horizontal)
           }
           .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else if days.isEmpty {
-          VStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-              .font(.largeTitle)
-              .foregroundStyle(.secondary)
-            Text("No matches")
-              .font(.headline)
-            Text("No transactions match “\(searchText)” — payee, notes, and check numbers are searched.")
-              .font(.footnote)
-              .foregroundStyle(.secondary)
-              .multilineTextAlignment(.center)
-              .padding(.horizontal)
-          }
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
+          // Filter + totals stay visible in every result state (including
+          // empty search / pending-only with no rows), so the user can
+          // always switch back to All.
           VStack(spacing: 0) {
             filterBar
             totalsStrip
-            List {
+            Group {
+              if days.isEmpty {
+                if isSearching {
+                  VStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                      .font(.largeTitle)
+                      .foregroundStyle(.secondary)
+                    Text("No matches")
+                      .font(.headline)
+                    Text("No transactions match “\(searchText)” — payee, notes, and check numbers are searched.")
+                      .font(.footnote)
+                      .foregroundStyle(.secondary)
+                      .multilineTextAlignment(.center)
+                      .padding(.horizontal)
+                  }
+                  .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                  // Pending-only with no pending rows (alive rows exist but
+                  // are all cleared).
+                  VStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle")
+                      .font(.largeTitle)
+                      .foregroundStyle(.green)
+                    Text("Nothing pending")
+                      .font(.headline)
+                    Text("Every transaction is cleared — nice. New transactions arrive pending until you confirm them.")
+                      .font(.footnote)
+                      .foregroundStyle(.secondary)
+                      .multilineTextAlignment(.center)
+                      .padding(.horizontal)
+                  }
+                  .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
+              } else {
+                List {
               ForEach(days, id: \.date) { day in
                 Section(header: dayHeader(for: day)) {
                   ForEach(day.items) { tx in
@@ -143,6 +166,8 @@ public struct TransactionsView: View {
           }
         }
       }
+    }
+  }
       // Search stays attached at the top level (not on the List branch), so
       // the field remains editable on the "No matches" screen too.
       .searchable(text: $searchText, prompt: "Payee, note, or check number")
