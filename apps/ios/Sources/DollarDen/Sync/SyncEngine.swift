@@ -258,25 +258,48 @@ public final class SyncEngine: ObservableObject {
     }
   }
 
-  /// Read deferred payloads from disk. Pure file I/O, nonisolated.
-  nonisolated static func readDeferredFile(
-    monthKey: String, directory: URL
-  ) -> [V2Payload] {
-    let url = deferredFileURL(monthKey: monthKey, directory: directory)
-    guard let data = try? Data(contentsOf: url) else { return [] }
-    return (try? JSONDecoder().decode([V2Payload].self, from: data)) ?? []
+  /// Deferred-queue file errors. A corrupt queue file is moved aside for
+  /// forensics (see `moveAside`) and the sync fails instead of overwriting
+  /// it: the server will resend the payloads on retry because neither the
+  /// version map nor the cursors advance on failure.
+  enum DeferredError: Error, LocalizedError {
+    case corruptFile(monthKey: String)
+
+    var errorDescription: String? {
+      switch self {
+      case .corruptFile(let monthKey):
+        return
+          "Saved offline changes for \(monthKey) were unreadable and were set aside; sync will retry them from the server."
+      }
+    }
   }
 
-  /// Write deferred payloads to disk (uncapped, atomic). The queue must
-  /// never evict: every entry decrypted with the household key, so nothing
-  /// untrusted can flood it, and dropping entries while their ids stay
-  /// marked applied would lose user changes silently. Pure file I/O,
-  /// nonisolated. Best-effort at call sites that must not throw mid-batch.
+  /// Read deferred payloads from disk. Returns nil when a file exists but
+  /// cannot be read or decoded (corrupt) — callers must move it aside and
+  /// fail rather than overwrite it. An absent file reads as empty.
+  /// Pure file I/O, nonisolated.
+  nonisolated static func readDeferredFile(
+    monthKey: String, directory: URL
+  ) -> [V2Payload]? {
+    let url = deferredFileURL(monthKey: monthKey, directory: directory)
+    guard FileManager.default.fileExists(atPath: url.path) else { return [] }
+    guard let data = try? Data(contentsOf: url),
+      let payloads = try? JSONDecoder().decode([V2Payload].self, from: data)
+    else { return nil }
+    return payloads
+  }
+
+  /// Write deferred payloads to disk (uncapped, atomic, throwing). The queue
+  /// must never evict: only a household-key holder (insider) could grow it,
+  /// and dropping entries while their ids stay marked applied would lose
+  /// user changes silently. A write failure throws BEFORE the version map
+  /// flushes (see applyRemoteEnvelopes), so nothing is marked applied.
+  /// Pure file I/O, nonisolated.
   nonisolated static func writeDeferredFile(
     _ payloads: [V2Payload], monthKey: String, directory: URL
-  ) {
+  ) throws {
     let url = deferredFileURL(monthKey: monthKey, directory: directory)
-    try? JSONEncoder().encode(payloads).write(to: url, options: .atomic)
+    try JSONEncoder().encode(payloads).write(to: url, options: .atomic)
   }
 
   func v2LoadSince(hash: String) -> String? {
@@ -318,6 +341,11 @@ public final class SyncEngine: ObservableObject {
     if capped.count > Self.v2AppliedCap {
       // Evict oldest by updatedAt (lexicographic == chronological); ties
       // drop arbitrarily. Keeps the most recent 2000.
+      // Eviction is safe but not free: a fresh device resyncing from 0
+      // re-applies evicted ids as dupes. Those dupes are benign — the
+      // snapshot plus per-change dedupe (transactions by id, income/plan by
+      // last-wins assignment) converge to the same state — at the cost of
+      // one redundant apply.
       let keep = capped.sorted { $0.value < $1.value }.suffix(Self.v2AppliedCap)
       capped = Dictionary(uniqueKeysWithValues: keep.map { ($0.key, $0.value) })
     }
@@ -350,18 +378,33 @@ public final class SyncEngine: ObservableObject {
     return out
   }
 
+  /// Household month scope is exactly `YYYY-MM`. Anything else (including
+  /// path separators) is rejected before it can name deferred files,
+  /// cursors, or version-map keys.
+  static func isValidMonthKey(_ s: String) -> Bool {
+    s.range(of: #"^\d{4}-(0[1-9]|1[0-2])$"#, options: .regularExpression) != nil
+  }
+
   /// Deferred file for out-of-month payloads:
   /// `deferred-<monthKey>.json` in the household dir.
   nonisolated static func deferredFileURL(monthKey: String, directory: URL) -> URL {
     directory.appendingPathComponent("deferred-\(monthKey).json")
   }
 
-  func loadDeferredPayloads(monthKey: String, directory: URL) -> [V2Payload] {
-    Self.readDeferredFile(monthKey: monthKey, directory: directory)
+  /// Load the deferred queue, or throw `DeferredError.corruptFile` (after
+  /// moving it aside for forensics) when a file exists but is unreadable.
+  /// Throwing before any state changes keeps cursors and the version map
+  /// untouched, so the server resends the payloads on retry.
+  func loadDeferredPayloads(monthKey: String, directory: URL) throws -> [V2Payload] {
+    if let queued = Self.readDeferredFile(monthKey: monthKey, directory: directory) {
+      return queued
+    }
+    moveAside(Self.deferredFileURL(monthKey: monthKey, directory: directory))
+    throw DeferredError.corruptFile(monthKey: monthKey)
   }
 
-  func storeDeferredPayloads(_ payloads: [V2Payload], monthKey: String, directory: URL) {
-    Self.writeDeferredFile(payloads, monthKey: monthKey, directory: directory)
+  func storeDeferredPayloads(_ payloads: [V2Payload], monthKey: String, directory: URL) throws {
+    try Self.writeDeferredFile(payloads, monthKey: monthKey, directory: directory)
   }
 
   /// Replay the deferred queue for `monthKey` into `store`: applies all
@@ -375,9 +418,13 @@ public final class SyncEngine: ObservableObject {
   public func replayDeferred(monthKey: String, store: BudgetStore) async throws -> Int {
     let directory = store.directoryURL
     // File read hops off the main thread; decode is pure.
-    let queued = await Task.detached(priority: .userInitiated) {
+    let queuedOpt = await Task.detached(priority: .userInitiated) {
       Self.readDeferredFile(monthKey: monthKey, directory: directory)
     }.value
+    guard let queued = queuedOpt else {
+      moveAside(Self.deferredFileURL(monthKey: monthKey, directory: directory))
+      throw DeferredError.corruptFile(monthKey: monthKey)
+    }
     guard !queued.isEmpty else { return 0 }
     try store.applyRemoteBatch(
       queued.map { ($0.monthKey, $0.change) }, monthKey: monthKey)
@@ -512,8 +559,12 @@ public final class SyncEngine: ObservableObject {
         skipped += 1
         continue
       }
+      guard Self.isValidMonthKey(payload.monthKey) else {
+        skipped += 1
+        continue
+      }
       if payload.monthKey != storeMonth {
-        var queued = deferredByMonth[payload.monthKey]
+        var queued = try deferredByMonth[payload.monthKey]
           ?? loadDeferredPayloads(monthKey: payload.monthKey, directory: directory)
         queued.append(payload)
         // No cap: evicting here while recording the version below would drop
@@ -536,10 +587,11 @@ public final class SyncEngine: ObservableObject {
       for (id, ts) in currentIds { versions[id] = ts }
       newlyApplied += currentBatch.count
     }
-    // Only after the batch succeeds do deferred queues persist (best-effort
-    // file writes) and the version map flush.
+    // Only after the batch succeeds do deferred queues persist (throwing
+    // file writes) and the version map flush: a write failure propagates
+    // before anything is marked applied, so a retry resends from the server.
     for (mKey, queued) in deferredByMonth {
-      storeDeferredPayloads(queued, monthKey: mKey, directory: directory)
+      try storeDeferredPayloads(queued, monthKey: mKey, directory: directory)
     }
     if !deferredByMonth.isEmpty || newlyApplied > 0 {
       v2StoreAppliedVersions(versions, hash: hash)

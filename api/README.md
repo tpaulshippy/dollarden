@@ -250,11 +250,13 @@ Ed25519 device signature (`x-device-id` / `x-device-ts` unix millis /
 strictly increasing per-device ts as a replay guard; the stored ts is never
 capped so a consumed ts can never be replayed). Reads are open and so are
 writes in practice: enrollment is open, so any enrolled device that learns
-a household hash can write that household (hash disclosure = write access).
-There is no one-call bucket
-wipe: `DELETE /v2/sync/:hash` is gone (`410 gone-tombstone-via-put`) because
-it let any enrolled device wipe any known household; delete per envelope
-with `PUT [{...deleted:true}]` instead. All
+a household hash can write that household — hash secrecy is the entire
+access model until household-bound enrollment lands (follow-up). There is
+no one-call bucket
+wipe: `DELETE /v2/sync/:hash` is gone (`410 gone-tombstone-via-put`);
+deleting now takes one tombstone PUT per envelope (`PUT
+[{...deleted:true}]`), which costs N requests instead of one and stays
+auditable per id — but it is rate, not authorization. All
 `/sync/*` + `/account/*` + `/email/*` routes are untouched.
 
 | Route | Auth | What |

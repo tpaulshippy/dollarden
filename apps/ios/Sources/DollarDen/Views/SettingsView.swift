@@ -85,7 +85,11 @@ public struct SettingsView: View {
                   syncMessage = "Sync already in progress — try again in a moment."
                   syncFailed = true
                 } catch {
-                  if Self.isMissingIdentity(error) {
+                  if case SyncClient.SyncError.replayStranded = error {
+                    syncMessage =
+                      "Sync paused: this device's clock is behind the server. Wait a few minutes and tap Sync now again — if it keeps failing, re-enroll the device."
+                    syncFailed = true
+                  } else if Self.isMissingIdentity(error) {
                     await runLegacy(engine: engine)
                   } else {
                     syncMessage = "Sync failed: \(error.localizedDescription)"

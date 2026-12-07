@@ -498,8 +498,8 @@ final class SyncClientTransportTests: XCTestCase {
         return XCTFail("expected replayStranded, got \(error)")
       }
     }
-    // Exactly one retry, then give up (no hammering a stranded clock).
-    XCTAssertEqual(StubURLProtocol.recorded.count, 2)
+    // Exactly bounded retries, then give up (no hammering a stranded clock).
+    XCTAssertEqual(StubURLProtocol.recorded.count, SyncClient.e2ePushMaxAttempts)
   }
 
   func testE2EPushNoRetryOn400() async throws {
@@ -522,7 +522,33 @@ final class SyncClientTransportTests: XCTestCase {
   func testRetryTsStrictlyIncreasing() {
     let ts = SyncClient.deviceTs()
     XCTAssertNotNil(Int64(ts))
-    XCTAssertGreaterThanOrEqual(Int64(SyncClient.retryTs(after: ts))!, Int64(ts)!)
+    XCTAssertGreaterThan(Int64(SyncClient.retryTs(after: ts))!, Int64(ts)!)
+    // A future ts advances by exactly one (never backwards, never jumps).
+    let future = String(Int64(ts)! + 240_000)
+    XCTAssertEqual(Int64(SyncClient.retryTs(after: future))!, Int64(future)! + 1)
+  }
+
+  func testE2EPushRetriesThroughBurst() async throws {
+    let (client, creds) = stubClient()
+    let env = makeEnvelope()
+    var calls = 0
+    StubURLProtocol.handler = { request in
+      calls += 1
+      // First two attempts 401 (consumed ts), third succeeds.
+      if calls <= 2 {
+        return (self.response(for: request, status: 401), Data())
+      }
+      return (
+        self.response(for: request, status: 200),
+        try Self.pushBody(ids: [env.id]))
+    }
+    let stored = try await client.e2ePush(
+      hash: Self.hash, envelopes: [env], device: creds)
+    XCTAssertEqual(stored, [env.id])
+    XCTAssertEqual(StubURLProtocol.recorded.count, 3)
+    let tss = StubURLProtocol.recorded.map { Int64($0.value(forHTTPHeaderField: "x-device-ts") ?? "")! }
+    XCTAssertEqual(tss, tss.sorted(), "retry ts must strictly increase")
+    XCTAssertEqual(Set(tss).count, 3)
   }
 
   // MARK: - Tombstone mapping (pure)
@@ -582,21 +608,115 @@ final class SyncClientTransportTests: XCTestCase {
     }
     let stored = try await client.e2eTombstoneAll(hash: Self.hash, device: creds)
     XCTAssertEqual(Set(stored), Set([liveA.id, liveC.id]))
+    // Two-phase wipe: listing completes before any push, so both pages'
+    // tombstones go out in a single batch.
     let puts = StubURLProtocol.recorded.filter { $0.httpMethod == "PUT" }
-    XCTAssertEqual(puts.count, 2)
-    // Already-deleted envelope is never re-pushed; live ones flip to
-    // deleted:true with updatedAt at least their stored ts.
-    XCTAssertEqual(StubURLProtocol.recordedBodies.count, StubURLProtocol.recorded.count)
+    XCTAssertEqual(puts.count, 1)
     let putBodies = zip(StubURLProtocol.recorded, StubURLProtocol.recordedBodies)
       .filter { $0.0.httpMethod == "PUT" }.map(\.1)
-    let tombA = try decodedPUT(putBodies[0])
-    XCTAssertEqual(tombA.count, 1)
-    XCTAssertEqual(tombA[0].id, liveA.id)
-    XCTAssertTrue(tombA[0].deleted)
+    let tombs = try decodedPUT(putBodies[0])
+    XCTAssertEqual(Set(tombs.map(\.id)), Set([liveA.id, liveC.id]))
+    XCTAssertTrue(tombs.allSatisfy(\.deleted))
+    // Untouched wire fields survive the tombstone flip.
+    let tombA = try XCTUnwrap(tombs.first(where: { $0.id == liveA.id }))
+    XCTAssertEqual(tombA.nonce, liveA.nonce)
+    XCTAssertEqual(tombA.ciphertext, liveA.ciphertext)
+    XCTAssertEqual(tombA.kid, liveA.kid)
+    XCTAssertEqual(tombA.householdHash, liveA.householdHash)
     XCTAssertGreaterThanOrEqual(
-      SyncClient.isoMs(tombA[0].updatedAt)!, SyncClient.isoMs(liveA.updatedAt)!)
-    let tombC = try decodedPUT(putBodies[1])
-    XCTAssertEqual(tombC.map(\.id), [liveC.id])
-    XCTAssertTrue(tombC[0].deleted)
+      SyncClient.isoMs(tombA.updatedAt)!, SyncClient.isoMs(liveA.updatedAt)!)
+    let tombC = try XCTUnwrap(tombs.first(where: { $0.id == liveC.id }))
+    XCTAssertEqual(tombC.ciphertext, liveC.ciphertext)
+  }
+
+  func testE2ETombstoneAllPagesPastEmptyPage() async throws {
+    let (client, creds) = stubClient()
+    let liveA = makeEnvelope(updatedAt: "2026-01-01T00:00:00.000Z")
+    let liveB = makeEnvelope(updatedAt: "2026-03-01T00:00:00.000Z")
+    var fiveVisits = 0
+    StubURLProtocol.handler = { request in
+      if request.httpMethod == "GET" {
+        let comps = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)
+        let afterSeq = comps?.queryItems?.first(where: { $0.name == "afterSeq" })?.value
+        switch afterSeq {
+        case nil:
+          return (
+            self.response(for: request, status: 200),
+            try Self.listBody(envelopes: [liveA], lastSeq: 5, hasMore: true))
+        case "5":
+          fiveVisits += 1
+          if fiveVisits == 1 {
+            // Truncated proxy: empty page that still claims more.
+            return (
+              self.response(for: request, status: 200),
+              try Self.listBody(envelopes: [], lastSeq: 5, hasMore: true))
+          }
+          return (
+            self.response(for: request, status: 200),
+            try Self.listBody(envelopes: [liveB], lastSeq: 9, hasMore: false))
+        default:
+          throw URLError(.cannotParseResponse, userInfo: ["afterSeq": afterSeq ?? "nil"])
+        }
+      }
+      let batch = try self.decodedPUT(StubURLProtocol.bodyData(of: request))
+      return (
+        self.response(for: request, status: 200),
+        try Self.pushBody(ids: batch.map(\.id)))
+    }
+    let stored = try await client.e2eTombstoneAll(hash: Self.hash, device: creds)
+    // Both live envelopes tombstoned despite the empty middle page.
+    XCTAssertEqual(Set(stored), Set([liveA.id, liveB.id]))
+  }
+
+  func testE2ETombstoneAllChunksBigBuckets() async throws {
+    let (client, creds) = stubClient()
+    let envs = (0..<505).map { _ in makeEnvelope() }
+    StubURLProtocol.handler = { request in
+      if request.httpMethod == "GET" {
+        return (
+          self.response(for: request, status: 200),
+          try Self.listBody(envelopes: envs, lastSeq: 505, hasMore: false))
+      }
+      let batch = try self.decodedPUT(StubURLProtocol.bodyData(of: request))
+      XCTAssertLessThanOrEqual(batch.count, 500)
+      XCTAssertTrue(batch.allSatisfy(\.deleted))
+      return (
+        self.response(for: request, status: 200),
+        try Self.pushBody(ids: batch.map(\.id)))
+    }
+    let stored = try await client.e2eTombstoneAll(hash: Self.hash, device: creds)
+    XCTAssertEqual(stored.count, 505)
+    let puts = StubURLProtocol.recorded.filter { $0.httpMethod == "PUT" }
+    XCTAssertEqual(puts.count, 2, "505 tombstones go out as 500 + 1")
+  }
+
+  func testE2ETombstoneAllReportsPartialWipe() async throws {
+    let (client, creds) = stubClient()
+    let envs = (0..<505).map { _ in makeEnvelope() }
+    StubURLProtocol.handler = { request in
+      if request.httpMethod == "GET" {
+        return (
+          self.response(for: request, status: 200),
+          try Self.listBody(envelopes: envs, lastSeq: 505, hasMore: false))
+      }
+      // First batch fails; the wipe must continue and report both lists.
+      let batch = try self.decodedPUT(StubURLProtocol.bodyData(of: request))
+      if batch.count == 500 {
+        return (self.response(for: request, status: 500), Data())
+      }
+      return (
+        self.response(for: request, status: 200),
+        try Self.pushBody(ids: batch.map(\.id)))
+    }
+    do {
+      _ = try await client.e2eTombstoneAll(hash: Self.hash, device: creds)
+      XCTFail("expected partialWipe")
+    } catch let error as SyncClient.SyncError {
+      guard case .partialWipe(let stored, let failed) = error else {
+        return XCTFail("expected partialWipe, got \(error)")
+      }
+      XCTAssertEqual(stored.count, 5)
+      XCTAssertEqual(failed.count, 500)
+    }
   }
 }

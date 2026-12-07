@@ -1031,6 +1031,11 @@ async function handleE2EPut(req, env, hash) {
   // hidden past an `afterSeq` cursor that already paged past it, so a
   // device would keep the stale version forever. (A plain DELETE+INSERT
   // cannot guarantee this: SQLite reuses rowid 1 when the table is empty.)
+  // Atomicity is per statement: a 500-envelope PUT commits as ≤5 separate
+  // batch transactions, so a mid-request failure can leave partial `stored`
+  // (truthfully reported per batch for client reconciliation). Concurrent
+  // different-id PUTs can theoretically collide on the same MAX+1 rowid;
+  // the loser 500s its batch and the client retries with a fresh ts.
   const stmts = batch.map(item => {
     const header = JSON.stringify({
       v: item.v,

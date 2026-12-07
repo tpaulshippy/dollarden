@@ -412,8 +412,8 @@ final class SyncEngineV2Tests: XCTestCase {
     let applied = try await engine.applyRemoteEnvelopes(
       [cur, other], hash: hash, householdId: hid, store: store)
     XCTAssertEqual(applied, 2)
-    let queued = await MainActor.run {
-      engine.loadDeferredPayloads(monthKey: "2026-11", directory: dir)
+    let queued = try await MainActor.run {
+      try engine.loadDeferredPayloads(monthKey: "2026-11", directory: dir)
     }
     XCTAssertEqual(queued.count, 1)
     XCTAssertEqual(queued.first?.change, .income(222))
@@ -421,8 +421,8 @@ final class SyncEngineV2Tests: XCTestCase {
     let again = try await engine.applyRemoteEnvelopes(
       [cur, other], hash: hash, householdId: hid, store: store)
     XCTAssertEqual(again, 0)
-    let queuedAgain = await MainActor.run {
-      engine.loadDeferredPayloads(monthKey: "2026-11", directory: dir)
+    let queuedAgain = try await MainActor.run {
+      try engine.loadDeferredPayloads(monthKey: "2026-11", directory: dir)
     }
     XCTAssertEqual(queuedAgain.count, 1, "retry must not duplicate deferred payloads")
   }
@@ -443,28 +443,120 @@ final class SyncEngineV2Tests: XCTestCase {
     let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
     let engine = await SyncEngine(client: client, outbox: outbox)
 
-    // 505 out-of-month changes: over the old 500 cap, which used to evict
-    // the oldest payloads while still marking their ids applied (silent
-    // loss the server would never resend).
-    let senderOutbox = OutboxStore(directory: dir)
-    for i in 0..<505 { senderOutbox.append(.income(i), monthKey: "2026-11") }
+    // 1005 out-of-month changes: over twice the old 500 cap, which used to
+    // evict the oldest payloads while still marking their ids applied
+    // (silent loss the server would never resend). The sender uses its own
+    // directory so the receiver's outbox stays untouched.
+    let senderDir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: senderDir) }
+    let senderOutbox = OutboxStore(directory: senderDir)
+    for i in 0..<1005 { senderOutbox.append(.income(i), monthKey: "2026-11") }
     let sender = await SyncEngine(
       client: client, outbox: senderOutbox, accountID: "sender-\(UUID().uuidString)")
     let envs = try await sender.sealPendingEnvelopes(hash: hash, householdId: hid, kid: kid)
-    XCTAssertEqual(envs.count, 505)
+    XCTAssertEqual(envs.count, 1005)
 
     let applied = try await engine.applyRemoteEnvelopes(
       envs, hash: hash, householdId: hid, store: store12)
-    XCTAssertEqual(applied, 505)
-    let queued = SyncEngine.readDeferredFile(monthKey: "2026-11", directory: dir)
-    XCTAssertEqual(queued.count, 505, "deferred queue must never evict")
+    XCTAssertEqual(applied, 1005)
+    XCTAssertTrue(outbox.pending.isEmpty, "remote apply must not enqueue")
+    let queued = try XCTUnwrap(
+      SyncEngine.readDeferredFile(monthKey: "2026-11", directory: dir),
+      "deferred queue must never evict")
+    XCTAssertEqual(queued.count, 1005, "deferred queue must never evict")
 
     // All of them replay into the other month (one-shot, file cleared).
     let store11 = await BudgetStore(monthKey: "2026-11", directory: dir, outbox: outbox)
     let replayed = try await engine.replayDeferred(monthKey: "2026-11", store: store11)
-    XCTAssertEqual(replayed, 505)
+    XCTAssertEqual(replayed, 1005)
+    let __inc = await store11.month.plannedIncome
+    XCTAssertEqual(__inc, 1004, "last income wins")
     XCTAssertFalse(FileManager.default.fileExists(
       atPath: SyncEngine.deferredFileURL(monthKey: "2026-11", directory: dir).path))
+  }
+
+  func testCorruptDeferredFileMovesAsideAndThrows() async throws {
+    try requiresKeychain()
+    let (savedID, savedSeed) = stashDevice()
+    defer { restoreDevice(id: savedID, seed: savedSeed) }
+    _ = try DeviceAuth.ensureCredentials()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (hid, _, hash, kid, saved) = try makeHousehold()
+    defer { cleanupHousehold(id: hid, hash: hash, saved: saved, dir: nil) }
+
+    let (store12, outbox) = try await seedStore(monthKey: "2026-12", dir: dir)
+    let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
+    let engine = await SyncEngine(client: client, outbox: outbox)
+
+    // Poison the deferred file for the other month.
+    let deferredURL = SyncEngine.deferredFileURL(monthKey: "2026-11", directory: dir)
+    try Data("not-json".utf8).write(to: deferredURL, options: .atomic)
+
+    var other = try await sealOne(
+      change: .income(222), scope: "2026-11", hash: hash, householdId: hid, kid: kid,
+      client: client)
+    other.updatedAt = "2026-12-06T00:00:00.000Z"
+
+    // The corrupt file must never be overwritten: the sync fails instead,
+    // with the bytes preserved for forensics and nothing marked applied.
+    do {
+      _ = try await engine.applyRemoteEnvelopes(
+        [other], hash: hash, householdId: hid, store: store12)
+      XCTFail("expected DeferredError.corruptFile")
+    } catch let error as SyncEngine.DeferredError {
+      guard case .corruptFile = error else {
+        return XCTFail("expected corruptFile, got \(error)")
+      }
+    }
+    XCTAssertFalse(
+      FileManager.default.fileExists(atPath: deferredURL.path),
+      "corrupt file must be moved aside, not left in place")
+    let versions = await MainActor.run { engine.v2LoadAppliedVersions(hash: hash) }
+    XCTAssertNil(versions[other.id], "nothing must be marked applied on failure")
+
+    // Self-heal: the moved-aside bytes stay for forensics, and a retry
+    // redownloads from the server because cursors never advanced.
+    let retried = try await engine.applyRemoteEnvelopes(
+      [other], hash: hash, householdId: hid, store: store12)
+    XCTAssertEqual(retried, 1)
+    let queued = try XCTUnwrap(
+      SyncEngine.readDeferredFile(monthKey: "2026-11", directory: dir))
+    XCTAssertEqual(queued.count, 1)
+  }
+
+  func testInvalidMonthKeySkipsWithoutEnqueueing() async throws {
+    try requiresKeychain()
+    let (savedID, savedSeed) = stashDevice()
+    defer { restoreDevice(id: savedID, seed: savedSeed) }
+    _ = try DeviceAuth.ensureCredentials()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (hid, _, hash, kid, saved) = try makeHousehold()
+    defer { cleanupHousehold(id: hid, hash: hash, saved: saved, dir: nil) }
+
+    let (store12, outbox) = try await seedStore(monthKey: "2026-12", dir: dir)
+    let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
+    let engine = await SyncEngine(client: client, outbox: outbox)
+
+    // Sealed plaintext scope is attacker-controlled on a compromised
+    // device, so craft a hostile scope via a second sender.
+    let evilOutbox = OutboxStore(directory: dir)
+    evilOutbox.append(.income(1), monthKey: "../evil")
+    let evilSender = await SyncEngine(
+      client: client, outbox: evilOutbox, accountID: "evil-\(UUID().uuidString)")
+    let evilEnvs = try await evilSender.sealPendingEnvelopes(
+      hash: hash, householdId: hid, kid: kid)
+    XCTAssertEqual(evilEnvs.count, 1)
+
+    let applied = try await engine.applyRemoteEnvelopes(
+      evilEnvs, hash: hash, householdId: hid, store: store12)
+    XCTAssertEqual(applied, 0, "invalid month scope applies nothing")
+    let __evilSkipped = await engine.lastSkippedCount
+    XCTAssertEqual(__evilSkipped, 1)
+    XCTAssertFalse(FileManager.default.fileExists(
+      atPath: SyncEngine.deferredFileURL(monthKey: "../evil", directory: dir).path),
+      "invalid scope must never name a deferred file")
   }
 
   // MARK: - Skipped count survives a clean page (review finding #5)
@@ -497,8 +589,12 @@ final class SyncEngineV2Tests: XCTestCase {
     good2.updatedAt = "2026-12-06T00:00:02.000Z"
 
     var calls = 0
-    let stub: (String, String?, Int64?, Int?) async throws -> SyncClient.E2EListResult = { _, _, _, _ in
+    var seen: [(since: String?, afterSeq: Int64?, limit: Int?)] = []
+    let stub: (String, String?, Int64?, Int?) async throws -> SyncClient.E2EListResult = {
+      hashArg, sinceArg, afterSeqArg, limitArg in
       calls += 1
+      seen.append((sinceArg, afterSeqArg, limitArg))
+      _ = hashArg
       if calls == 1 {
         return SyncClient.E2EListResult(envelopes: [bad, good1], lastSeq: 5, hasMore: true)
       }
@@ -509,6 +605,11 @@ final class SyncEngineV2Tests: XCTestCase {
       hash: hash, householdId: hid, kid: kid, store: store)
     XCTAssertEqual(applied, 2)
     // The clean second page must not clear the first page's skip.
+    XCTAssertEqual(calls, 2, "both pages are fetched")
+    XCTAssertEqual(seen.count, 2)
+    XCTAssertNil(seen[0].afterSeq, "first page seeds from the ISO cursor")
+    XCTAssertEqual(seen[0].limit, 500)
+    XCTAssertEqual(seen[1].afterSeq, 5, "second page resumes from lastSeq")
     let __skipped = await engine.lastSkippedCount
     XCTAssertEqual(__skipped, 1)
     let __warn = await engine.lastSyncWarning
