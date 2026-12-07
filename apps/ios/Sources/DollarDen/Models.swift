@@ -51,16 +51,39 @@ public struct BudgetCategory: Codable, Equatable, Identifiable {
   public var name: String
   public var planned: Int
   public var spent: Int
-
-  public init(id: UUID = UUID(), name: String, planned: Int = 0, spent: Int = 0) {
+  /// Rollover marker (plan 06): forced on while the category is a fund
+  /// (leftover carries month-to-month); kept as history when unmade.
+  /// Projects to upstream `carryover` for the web client.
+  public var carryover: Bool
+  public init(
+    id: UUID = UUID(), name: String, planned: Int = 0, spent: Int = 0,
+    carryover: Bool = false
+  ) {
     self.id = id
     self.name = name
     self.planned = planned
     self.spent = spent
+    self.carryover = carryover
   }
 
   public var remaining: Int { planned - spent }
   public var isOverspent: Bool { spent > planned }
+
+  private enum CodingKeys: String, CodingKey {
+    case id, name, planned, spent, carryover
+  }
+
+  /// Tolerant decoder (plan 06): pre-carryover snapshots (missing key)
+  /// decode as ordinary non-rollover categories — legacy default
+  /// `isFund = false` needs no migration.
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    id = try c.decode(UUID.self, forKey: .id)
+    name = try c.decode(String.self, forKey: .name)
+    planned = try c.decodeIfPresent(Int.self, forKey: .planned) ?? 0
+    spent = try c.decodeIfPresent(Int.self, forKey: .spent) ?? 0
+    carryover = try c.decodeIfPresent(Bool.self, forKey: .carryover) ?? false
+  }
 }
 
 public struct BudgetTransaction: Codable, Equatable, Identifiable {
@@ -284,7 +307,6 @@ public struct IncomeExpectation: Codable, Equatable, Identifiable {
   public var tombstone: Bool
   /// LWW clock. Synthesized rows stamp `.distantPast` so any real edit wins.
   public var updatedAt: Date
-
   public init(
     id: UUID = UUID(), incomeCategoryID: UUID, monthKey: String, name: String,
     expectedAmount: Int, expectedDate: Date? = nil, scheduleID: UUID? = nil,
@@ -492,6 +514,73 @@ public struct Account: Codable, Equatable, Identifiable {
       tombstone: try c.decodeIfPresent(Bool.self, forKey: .tombstone) ?? false,
       updatedAt: try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast)
   }
+}
+
+/// Fund attributes on a budget item (plan 06 Part A): savings with a target
+/// and rollover. One row per category (`id` = `BudgetCategory.id`, 1:1);
+/// absence means ordinary envelope (`isFund = false`).
+///
+/// `Current Balance` is derived (category leftover incl. rollover), never
+/// stored — `Target Amount` is the only new money value (soft progress
+/// display; envelope math stays authoritative). Making an item a fund forces
+/// the category's carryover marker on (leftover carries month-to-month);
+/// unmaking keeps history (target/due/favorite preserved) and hides the
+/// row from Assign Funds.
+///
+/// Sync: month-scoped `fund` envelopes, LWW on `updatedAt`, soft delete
+/// rides in-row. Month-local like expectations (categories live in the month
+/// file; cross-month fund carry is plan 10's lane).
+public struct FundState: Codable, Equatable, Identifiable {
+  public let id: UUID
+  public var isFund: Bool
+  /// Cents; `nil` = no target.
+  public var targetAmount: Int?
+  public var dueDate: Date?
+  public var isFavorite: Bool
+  public var tombstone: Bool
+  /// LWW clock. Bumped on every local mutation.
+  public var updatedAt: Date
+
+  public init(
+    id: UUID, isFund: Bool = false, targetAmount: Int? = nil,
+    dueDate: Date? = nil, isFavorite: Bool = false, tombstone: Bool = false,
+    updatedAt: Date = Date()
+  ) {
+    self.id = id
+    self.isFund = isFund
+    self.targetAmount = targetAmount
+    self.dueDate = dueDate
+    self.isFavorite = isFavorite
+    self.tombstone = tombstone
+    self.updatedAt = updatedAt
+  }
+
+  /// Counts for the balancer/worklist: flagged and not deleted.
+  public var isAlive: Bool { isFund && !tombstone }
+}
+
+/// Fund→account location map (plan 06 Part B): where the envelope's money
+/// physically sits. One row per fund (`id` = `FundState.id`, 1:1 — one fund
+/// lives in at most one account; one account holds many funds). Unassign =
+/// tombstoned mapping (the fund returns to the step-1 worklist).
+///
+/// Sync: month-scoped `fund-assignment` envelopes, LWW on `updatedAt`.
+public struct FundAssignment: Codable, Equatable, Identifiable {
+  public let id: UUID
+  public var accountID: UUID
+  public var updatedAt: Date
+  public var tombstone: Bool
+
+  public init(
+    id: UUID, accountID: UUID, updatedAt: Date = Date(), tombstone: Bool = false
+  ) {
+    self.id = id
+    self.accountID = accountID
+    self.updatedAt = updatedAt
+    self.tombstone = tombstone
+  }
+
+  public var isAlive: Bool { !tombstone }
 }
 
 /// Deterministic entity ids for synthesized rows (plan 03 §3).
