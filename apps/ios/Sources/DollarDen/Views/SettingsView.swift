@@ -325,11 +325,10 @@ private struct AddAccountSheet: View {
   @State private var institutionName = ""
   @State private var nickname = ""
   @State private var startingBalance = ""
-  @State private var offBudget = false
 
   private var isValid: Bool {
     !nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      && centsFromDollars(startingBalance) != nil
+      && centsFromDollars(startingBalance, signed: true) != nil
   }
 
   var body: some View {
@@ -357,10 +356,7 @@ private struct AddAccountSheet: View {
           TextField("Nickname", text: $nickname)
           TextField("Starting balance", text: $startingBalance)
             .decimalKeyboard()
-        }
-        Section {
-          Toggle("Off budget", isOn: $offBudget)
-          Text("Off-budget accounts track balances without touching the budget.")
+          Text("Overdrawn? Enter a negative balance (e.g. -250.00).")
             .font(.footnote)
             .foregroundStyle(.secondary)
         }
@@ -372,14 +368,16 @@ private struct AddAccountSheet: View {
         }
         ToolbarItem(placement: .confirmationAction) {
           Button("Save") {
-            guard let cents = centsFromDollars(startingBalance) else { return }
+            guard let cents = centsFromDollars(startingBalance, signed: true) else { return }
+            // `offBudget` stays false: the toggle is hidden until plan 04
+            // §4.4 (groups + off-budget filtering) lands, so no account can
+            // advertise an exclusion the totals do not apply (cubic PR #11).
             let id = store.addAccount(
               kind: kind,
               subtype: kind == .banking ? subtype : nil,
               institutionName: institutionName.trimmingCharacters(in: .whitespacesAndNewlines),
               nickname: nickname,
-              startingBalance: cents,
-              offBudget: offBudget)
+              startingBalance: cents)
             if id != nil { dismiss() }
           }
           .disabled(!isValid)

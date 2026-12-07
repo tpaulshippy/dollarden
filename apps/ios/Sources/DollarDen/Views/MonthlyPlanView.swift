@@ -433,9 +433,23 @@ func dollarsText(cents: Int) -> String {
 /// nearest cent (`.plain`/half-up: `1.999` → 200, `1.994` → 199).
 /// `Decimal`-based with a sane cap (`maxAmountCents`); infinities/NaN and
 /// anything unparseable return nil.
-func centsFromDollars(_ text: String) -> Int? {
+///
+/// `signed` (cubic PR #11) additionally accepts one leading `-` (the account
+/// starting-balance field, where overdrawn accounts are real) or `+`. The
+/// magnitude rules are unchanged; `-0` parses as `0`. Callers that must stay
+/// non-negative keep the default.
+func centsFromDollars(_ text: String, signed: Bool = false) -> Int? {
   var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
   guard !s.isEmpty else { return nil }
+  var negative = false
+  if signed {
+    if s.hasPrefix("-") {
+      negative = true
+      s = String(s.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+    } else if s.hasPrefix("+") {
+      s = String(s.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+  }
   var decimalSep = Locale.current.decimalSeparator ?? "."
   if decimalSep.isEmpty { decimalSep = "." }
   let groupingSep = Locale.current.groupingSeparator ?? ""
@@ -513,7 +527,8 @@ func centsFromDollars(_ text: String) -> Int? {
   guard asDouble.isFinite, asDouble >= 0, asDouble <= Double(maxAmountCents) else { return nil }
   let cents = centsNumber.int64Value
   guard cents >= 0, cents <= Int64(maxAmountCents) else { return nil }
-  return Int(cents)
+  let magnitude = Int(cents)
+  return negative ? -magnitude : magnitude
 }
 
 /// "2026-12" → "December 2026" (falls back to the raw key).
