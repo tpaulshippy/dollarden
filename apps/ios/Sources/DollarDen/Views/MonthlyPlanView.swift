@@ -134,11 +134,11 @@ public struct BudgetHomeView: View {
               Label("Add group", systemImage: "folder.badge.plus")
             }
             Button {
-              addingToGroup = store.month.groups.first
+              addingToGroup = store.month.groups.first(where: { !$0.isIncomeGroup })
             } label: {
               Label("Add category", systemImage: "plus.circle")
             }
-            .disabled(store.month.groups.isEmpty)
+            .disabled(!store.month.groups.contains(where: { !$0.isIncomeGroup }))
             Button { showingAddIncome = true } label: {
               Label("Add income", systemImage: "dollarsign.circle")
             }
@@ -225,7 +225,9 @@ public struct BudgetHomeView: View {
         titleVisibility: .visible
       ) {
         if let group = groupMenuTarget {
-          Button("Add category here") { addingToGroup = group }
+          if !group.isIncomeGroup {
+            Button("Add category here") { addingToGroup = group }
+          }
           Button("Rename group") { renamingGroup = group }
           Button("Delete group", role: .destructive) {
             confirmingDeleteGroup = group
@@ -1008,7 +1010,11 @@ public struct BudgetHomeView: View {
       }
       .contextMenu {
         if !isLocked {
-          Button("Add category here") { addingToGroup = group }
+          // Income categories are created via the Add-income flow (their
+          // activity reads as received) — the generic adder stays away.
+          if !group.isIncomeGroup {
+            Button("Add category here") { addingToGroup = group }
+          }
           Button("Rename group") { renamingGroup = group }
           Button("Delete group", role: .destructive) {
             confirmingDeleteGroup = group
