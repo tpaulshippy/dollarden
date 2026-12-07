@@ -1,0 +1,30 @@
+plans/13-accounts-tab.md
+  h_6bbd00fe0a456a 1-93
+plans/10-month-history.md
+  h_6bbd00fe0a456a 1-115
+plans/README.md
+  h_6bbd00fe0a456a 17-24
+plans/11-budget-tab.md
+  h_6bbd00fe0a456a 1-95
+plans/14-today-insights.md
+  h_6bbd00fe0a456a 1-102
+plans/12-transactions-tab.md
+  h_6bbd00fe0a456a 1-90
+plans/07-generic-entity-sync.md
+  h_6bbd00fe0a456a 1-119
+plans/08-transaction-lifecycle.md
+  h_6bbd00fe0a456a 1-112
+plans/09-query-engine.md
+  h_6bbd00fe0a456a 1-112
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "aaa51284b3685f9cd7ca46bca0c917c509903c3f",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
