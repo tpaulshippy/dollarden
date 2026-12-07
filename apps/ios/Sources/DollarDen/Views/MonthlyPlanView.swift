@@ -1105,7 +1105,7 @@ struct IncomeDetailSheet: View {
     return Form {
       Section {
         VStack(alignment: .leading, spacing: 4) {
-          Text("Remaining")
+          Text("On hand")
             .font(.caption)
             .foregroundStyle(.secondary)
           Text(Money.string(cents: remaining))

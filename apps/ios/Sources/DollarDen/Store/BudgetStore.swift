@@ -1442,7 +1442,7 @@ public final class BudgetStore: ObservableObject {
   @Published public private(set) var fundAssignments: [FundAssignment] = []
 
   /// Live funds with their categories: flagged, not deleted, category still
-  /// in the month. The balancer/worklist/Assign UI working set.
+  /// in the month. The balancer/worklist/Place UI working set.
   public var liveFunds: [(category: BudgetCategory, state: FundState)] {
     fundStates.compactMap { state in
       guard state.isAlive, let category = findCategory(id: state.id) else { return nil }
@@ -1477,7 +1477,7 @@ public final class BudgetStore: ObservableObject {
     liveFunds.filter { assignedAccountID(for: $0.state.id) == nil }
   }
 
-  /// Assigned balance (plan 06 §3.3): Σ fund balances mapped to the account.
+  /// Placed balance (plan 06 §3.3): Σ fund balances mapped to the account.
   public func assignedBalance(accountID: UUID) -> Int {
     liveFunds
       .filter { assignedAccountID(for: $0.state.id) == accountID }
