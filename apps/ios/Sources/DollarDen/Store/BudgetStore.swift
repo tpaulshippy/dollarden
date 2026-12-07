@@ -292,14 +292,60 @@ public final class BudgetStore: ObservableObject {
     }
   }
 
+  /// Shared-file write with LWW merge (cubic PR #10): the ledger file is
+  /// shared across month stores (and transient replay stores) in this
+  /// directory. A stale in-memory copy must never clobber a peer's rows, so
+  /// every write reloads the file first and keeps the newer row per id
+  /// (strictly newer disk rows win; ties keep memory, preserving local
+  /// intent — sync LWW converges the rest on exchange). Tombstones ride
+  /// in-row, so the union is lossless.
   private func savePayeeLedgerThrowing() throws {
+    var mergedPayees = payees
+    var mergedAliases = aliases
+    if let data = try? Data(contentsOf: payeeLedgerURL),
+      let disk = try? JSONDecoder().decode(PayeeLedger.self, from: data)
+    {
+      var payeeIndex = Dictionary(
+        uniqueKeysWithValues: mergedPayees.enumerated().map { ($1.id, $0) })
+      for row in disk.payees {
+        if let i = payeeIndex[row.id] {
+          if row.updatedAt > mergedPayees[i].updatedAt { mergedPayees[i] = row }
+        } else {
+          payeeIndex[row.id] = mergedPayees.count
+          mergedPayees.append(row)
+        }
+      }
+      var aliasIndex = Dictionary(
+        uniqueKeysWithValues: mergedAliases.enumerated().map { ($1.id, $0) })
+      for row in disk.aliases {
+        if let i = aliasIndex[row.id] {
+          if row.updatedAt > mergedAliases[i].updatedAt { mergedAliases[i] = row }
+        } else {
+          aliasIndex[row.id] = mergedAliases.count
+          mergedAliases.append(row)
+        }
+      }
+    }
+    payees = mergedPayees
+    aliases = mergedAliases
     let data = try JSONEncoder().encode(PayeeLedger(payees: payees, aliases: aliases))
     try data.write(to: payeeLedgerURL, options: .atomic)
   }
 
-  /// Live (non-tombstoned) payee by id.
+  /// Live payee by id, following merge forwarding (plan 03 §4.2): a
+  /// tombstoned row with `mergedInto` resolves to its winner, so rows in
+  /// OTHER month files — which merges never rewrite — still land on the live
+  /// payee through the shared ledger. Chains (A→B→C) resolve transitively;
+  /// cycles fall back to the named row.
   public func payee(id: UUID) -> Payee? {
-    payees.first(where: { $0.id == id && !$0.tombstone })
+    var seen: Set<UUID> = []
+    var current: UUID? = id
+    while let pid = current, seen.insert(pid).inserted {
+      guard let row = payees.first(where: { $0.id == pid }) else { return nil }
+      if !row.tombstone { return row }
+      current = row.mergedInto
+    }
+    return payees.first(where: { $0.id == id })
   }
 
   /// Autocomplete query (plan 03 §2): favorites first, then recency (latest
@@ -369,10 +415,11 @@ public final class BudgetStore: ObservableObject {
       // Resurrect a tombstoned row explicitly (merge undo path reuses
       // `restorePayee`; this only fires when silent synthesis meets a
       // tombstone, which keeps the tombstone — history stays deleted).
+      // Monotonic clock (see `setPayeeFavorite`).
       if !silent, payees[idx].tombstone {
         payees[idx].tombstone = false
         payees[idx].name = trimmed
-        payees[idx].updatedAt = clock
+        payees[idx].updatedAt = max(clock, payees[idx].updatedAt.addingTimeInterval(0.001))
         sidecars.append(.payee(payees[idx]))
       }
     } else {
@@ -452,34 +499,40 @@ public final class BudgetStore: ObservableObject {
     return mutated
   }
 
-  /// Favorite flag (plan 03 §2). Unknown or unchanged ids are a no-op.
+  /// Favorite flag (plan 03 §2). Unknown or unchanged ids are a no-op. The
+  /// clock advances monotonically past the stored stamp (cubic PR #10):
+  /// wall-clock ties or skew must never let peers discard the edit.
   public func setPayeeFavorite(id: UUID, favorite: Bool) {
     guard let idx = payees.firstIndex(where: { $0.id == id && !$0.tombstone }) else { return }
     guard payees[idx].favorite != favorite else { return }
     payees[idx].favorite = favorite
-    payees[idx].updatedAt = Date()
+    payees[idx].updatedAt = max(Date(), payees[idx].updatedAt.addingTimeInterval(0.001))
     outbox.append(.payee(payees[idx]), monthKey: "")
     savePayeeLedger()
   }
 
   /// Per-payee default category (plan 03 §2): auto-filled on entry when the
   /// sheet has none selected. Unknown payees are a no-op; `nil` clears; the
-  /// target must exist unless clearing.
+  /// target must exist unless clearing. Monotonic clock (see
+  /// `setPayeeFavorite`).
   public func setPayeeDefaultCategory(id: UUID, categoryID: UUID?) {
     guard let idx = payees.firstIndex(where: { $0.id == id && !$0.tombstone }) else { return }
     if let categoryID, findCategory(id: categoryID) == nil { return }
     guard payees[idx].defaultCategoryID != categoryID else { return }
     payees[idx].defaultCategoryID = categoryID
-    payees[idx].updatedAt = Date()
+    payees[idx].updatedAt = max(Date(), payees[idx].updatedAt.addingTimeInterval(0.001))
     outbox.append(.payee(payees[idx]), monthKey: "")
     savePayeeLedger()
   }
 
-  /// Merge duplicates (plan 03 §4.2): reassign every transaction link to the
-  /// winner (display spelling follows), tombstone the loser, repoint the
-  /// loser's live aliases at the winner. Alias repoints are idempotent;
-  /// transaction reassignments converge per-transaction LWW. One household
-  /// batch + one month batch + one snapshot write + one ledger write.
+  /// Merge duplicates (plan 03 §4.2): reassign every transaction link in THIS
+  /// month to the winner (display spelling follows), tombstone the loser with
+  /// a `mergedInto` forward, repoint the loser's live aliases at the winner.
+  /// Rows in other month files keep the loser's id but resolve to the winner
+  /// through `payee(id:)` forwarding — no cross-file surgery, history intact
+  /// byte-wise. Alias repoints are idempotent; transaction reassignments
+  /// converge per-transaction LWW. One household batch + one month batch +
+  /// one snapshot write + one ledger write.
   public func mergePayees(winnerID: UUID, loserID: UUID) {
     guard winnerID != loserID,
       let winner = payee(id: winnerID),
@@ -502,6 +555,7 @@ public final class BudgetStore: ObservableObject {
     }
     if let li = payees.firstIndex(where: { $0.id == loserID }) {
       payees[li].tombstone = true
+      payees[li].mergedInto = winnerID
       payees[li].updatedAt = max(at, payees[li].updatedAt.addingTimeInterval(0.001))
       household.append(.payee(payees[li]))
     }
@@ -515,36 +569,63 @@ public final class BudgetStore: ObservableObject {
     persistSnapshot()
   }
 
-  /// Undo a merge/delete (plan 03 §4.2): un-tombstone the row. Transaction
-  /// history stays reassigned (nothing is lost either way).
+  /// Undo a merge/delete (plan 03 §4.2): un-tombstone the row and clear any
+  /// merge forwarding, so the id resolves to itself again. Transaction
+  /// history stays reassigned (nothing is lost either way). Monotonic clock
+  /// (see `setPayeeFavorite`).
   public func restorePayee(id: UUID) {
     guard let idx = payees.firstIndex(where: { $0.id == id && $0.tombstone }) else { return }
     payees[idx].tombstone = false
-    payees[idx].updatedAt = Date()
+    payees[idx].mergedInto = nil
+    payees[idx].updatedAt = max(Date(), payees[idx].updatedAt.addingTimeInterval(0.001))
     outbox.append(.payee(payees[idx]), monthKey: "")
     savePayeeLedger()
   }
 
-  /// LWW upsert for one payee row (synced tombstone rides in-row). Ties keep
-  /// the stored row so re-delivery is a no-op. Unknown ids append.
+  /// LWW upsert for one payee row (synced tombstone + `mergedInto` ride
+  /// in-row). Newer wins; ties keep the stored row so re-delivery is a
+  /// no-op — EXCEPT synthesized-tie rows (both `.distantPast`, same
+  /// deterministic id, different first-seen spelling): those break
+  /// deterministically toward the lexicographically smaller name, so two
+  /// devices that synthesized different casings converge without traffic
+  /// (cubic PR #10). Unknown ids append.
   @discardableResult
   private func applyPayeeInMemory(_ row: Payee) -> Bool {
     if let idx = payees.firstIndex(where: { $0.id == row.id }) {
-      guard row.updatedAt > payees[idx].updatedAt else { return false }
-      payees[idx] = row
-      return true
+      let stored = payees[idx]
+      if row.updatedAt > stored.updatedAt {
+        payees[idx] = row
+        return true
+      }
+      if row.updatedAt == stored.updatedAt, row != stored,
+        row.updatedAt == .distantPast, row.name < stored.name
+      {
+        payees[idx] = row
+        return true
+      }
+      return false
     }
     payees.append(row)
     return true
   }
 
-  /// LWW upsert for one alias row. Same tie rule as payees.
+  /// LWW upsert for one alias row. Same rules as payees (synthesis ties
+  /// break toward the smaller pattern).
   @discardableResult
   private func applyPayeeAliasInMemory(_ row: PayeeAlias) -> Bool {
     if let idx = aliases.firstIndex(where: { $0.id == row.id }) {
-      guard row.updatedAt > aliases[idx].updatedAt else { return false }
-      aliases[idx] = row
-      return true
+      let stored = aliases[idx]
+      if row.updatedAt > stored.updatedAt {
+        aliases[idx] = row
+        return true
+      }
+      if row.updatedAt == stored.updatedAt, row != stored,
+        row.updatedAt == .distantPast, row.pattern < stored.pattern
+      {
+        aliases[idx] = row
+        return true
+      }
+      return false
     }
     aliases.append(row)
     return true
@@ -665,6 +746,16 @@ public final class BudgetStore: ObservableObject {
       return true
     case .transaction(var tx):
       guard tx.amountCents >= 0 else { return false }
+      // Acceptance first (cubic PR #10): a tombstoned or LWW-stale payload
+      // is rejected BEFORE synthesis, so a stale legacy row can never leave
+      // a phantom payee in autocomplete.
+      // A tombstone at-or-newer than the live version wins (delete holds);
+      // a strictly newer live version resurrects (restore wins) and clears it.
+      if let buried = tombstones[tx.id], buried >= tx.updatedAt { return false }
+      if let idx = transactions.firstIndex(where: { $0.id == tx.id }) {
+        // LWW: stored ties-or-newer win (re-delivery is a no-op).
+        guard tx.updatedAt > transactions[idx].updatedAt else { return false }
+      }
       // Plan 03 §4.3 old-string synthesis: a payload carrying only a display
       // name attaches its deterministic row silently (no enqueue — remote
       // changes are already acknowledged; ids converge without traffic).
@@ -682,13 +773,8 @@ public final class BudgetStore: ObservableObject {
       if payees.count != payeesBefore || aliases.count != aliasesBefore {
         savePayeeLedger()
       }
-      // A tombstone at-or-newer than the live version wins (delete holds);
-      // a strictly newer live version resurrects (restore wins) and clears it.
-      if let buried = tombstones[tx.id], buried >= tx.updatedAt { return false }
       if let idx = transactions.firstIndex(where: { $0.id == tx.id }) {
-        // LWW: stored ties-or-newer win (re-delivery is a no-op); a strictly
-        // newer remote row replaces with a spent-delta adjustment.
-        guard tx.updatedAt > transactions[idx].updatedAt else { return false }
+        // A strictly newer remote row replaces with a spent-delta adjustment.
         let old = transactions[idx]
         if let oldCategory = old.categoryID, findCategory(id: oldCategory) != nil {
           mutateCategory(id: oldCategory) { $0.spent -= old.amountCents }

@@ -72,14 +72,20 @@ final class PayeesTests: XCTestCase {
     (UserDefaults.standard.string(forKey: DeviceAuth.deviceIDKey), DeviceAuth.loadPrivateSeed())
   }
 
-  private func restoreDevice(id: String?, seed: Data?) {
+  private func restoreDevice(id: String?, seed: Data?, file: StaticString = #filePath, line: UInt = #line) {
     if let id {
       UserDefaults.standard.set(id, forKey: DeviceAuth.deviceIDKey)
     } else {
       UserDefaults.standard.removeObject(forKey: DeviceAuth.deviceIDKey)
     }
     if let seed {
-      try? DeviceAuth.storePrivateSeed(seed)
+      // Surface a failed seed restore instead of silently replacing the
+      // device's identity (cubic PR #10).
+      do {
+        try DeviceAuth.storePrivateSeed(seed)
+      } catch {
+        XCTFail("Could not restore device seed: \(error)", file: file, line: line)
+      }
     } else {
       DeviceAuth.deletePrivateSeed()
     }
@@ -323,8 +329,9 @@ final class PayeesTests: XCTestCase {
     let mergedTxs = await store.transactions
     XCTAssertTrue(mergedTxs.allSatisfy { $0.payeeID == winner.id })
     XCTAssertTrue(mergedTxs.allSatisfy { $0.payee == winner.name })
-    let loserLookup = await store.payee(id: loser.id)
-    XCTAssertNil(loserLookup, "loser tombstoned out of live lookup")
+    let forwarded = await store.payee(id: loser.id)
+    XCTAssertEqual(forwarded?.id, winner.id,
+      "tombstoned loser forwards to the winner through mergedInto")
     let loserRows = await store.payees.filter { $0.id == loser.id }
     XCTAssertEqual(loserRows.first?.tombstone, true)
     let repoints = await store.aliases.filter { $0.payeeID == winner.id }
@@ -353,7 +360,7 @@ final class PayeesTests: XCTestCase {
       BudgetTransaction(payee: "Alpha", amountCents: 10),
       BudgetTransaction(payee: "ALPHA INC", amountCents: 20),
     ]
-    let (storeA, _) = try await seedStore(dir: dirA, transactions: seedTxs)
+    let (storeA, outboxA) = try await seedStore(dir: dirA, transactions: seedTxs)
     let (storeB, _) = try await seedStore(dir: dirB, transactions: seedTxs)
     // Deterministic synthesis converges with zero traffic.
     let idsA = await storeA.payees.map(\.id).sorted()
@@ -365,11 +372,20 @@ final class PayeesTests: XCTestCase {
     let loserAOpt = await storeA.matchPayee(raw: "alpha inc")
     let loserA = try XCTUnwrap(loserAOpt)
     await storeA.mergePayees(winnerID: winnerA.id, loserID: loserA.id)
-    // Same merge twice: second pass is a no-op (loser already tombstoned).
-    let countAfterFirst = await storeA.transactions.count
+    // Same merge twice: the second pass changes NOTHING — no new outbox
+    // traffic, no payee/alias/tombstone churn (cubic PR #10).
+    let pendingBefore = await storeA.transactions.count
+    let outboxBefore = outboxA.entries
+    let payeesBefore = await storeA.payees
+    let aliasesBefore = await storeA.aliases
     await storeA.mergePayees(winnerID: winnerA.id, loserID: loserA.id)
-    let countAfterSecond = await storeA.transactions.count
-    XCTAssertEqual(countAfterSecond, countAfterFirst)
+    let pendingAfter = await storeA.transactions.count
+    XCTAssertEqual(pendingAfter, pendingBefore)
+    XCTAssertEqual(outboxA.entries, outboxBefore)
+    let payeesAfter = await storeA.payees
+    let aliasesAfter = await storeA.aliases
+    XCTAssertEqual(payeesAfter, payeesBefore)
+    XCTAssertEqual(aliasesAfter, aliasesBefore)
 
     let winnerBOpt = await storeB.matchPayee(raw: "alpha")
     let winnerB = try XCTUnwrap(winnerBOpt)
@@ -525,7 +541,7 @@ final class PayeesTests: XCTestCase {
 
   // MARK: - Merge races
 
-  func testOverlappingMergesConvergeDeterministically() async throws {
+  func testOverlappingMergesConvergeFullState() async throws {
     let dirA = try makeTempDir()
     let dirB = try makeTempDir()
     defer {
@@ -546,8 +562,9 @@ final class PayeesTests: XCTestCase {
       monthKey: "2026-12", directory: dirB, outbox: OutboxStore(directory: dirB))
 
     // Overlapping offline merges: A folds Beta→Alpha, B folds Beta→Gamma.
-    // Transaction reassignments converge per-row LWW; alias repoints are
-    // idempotent — both sides must agree on every transaction link.
+    // Full-state exchange (payees + aliases + transaction reassignments):
+    // alias repoints are idempotent, transaction links converge per-row LWW,
+    // and the newer tombstone wins — both sides must agree on everything.
     let betaAOpt = await storeA2.matchPayee(raw: "beta")
     let betaA = try XCTUnwrap(betaAOpt)
     let alphaAOpt = await storeA2.matchPayee(raw: "alpha")
@@ -559,17 +576,179 @@ final class PayeesTests: XCTestCase {
     let gammaB = try XCTUnwrap(gammaBOpt)
     await storeB2.mergePayees(winnerID: gammaB.id, loserID: betaB.id)
 
-    // Exchange the transaction reassignments both directions.
-    let txChangesA = await storeA2.transactions.map { OutboxChange.transaction($0) }
-    let txChangesB = await storeB2.transactions.map { OutboxChange.transaction($0) }
-    for change in txChangesB {
+    let txsA = await storeA2.transactions
+    let payeesListA = await storeA2.payees
+    let aliasesListA = await storeA2.aliases
+    let txsB = await storeB2.transactions
+    let payeesListB = await storeB2.payees
+    let aliasesListB = await storeB2.aliases
+    let changesA = txsA.map { OutboxChange.transaction($0) }
+      + payeesListA.map { OutboxChange.payee($0) }
+      + aliasesListA.map { OutboxChange.payeeAlias($0) }
+    let changesB = txsB.map { OutboxChange.transaction($0) }
+      + payeesListB.map { OutboxChange.payee($0) }
+      + aliasesListB.map { OutboxChange.payeeAlias($0) }
+    for change in changesB {
       await storeA2.applyRemoteChange(monthKey: "2026-12", change: change)
     }
-    for change in txChangesA {
+    for change in changesA {
       await storeB2.applyRemoteChange(monthKey: "2026-12", change: change)
     }
     let linksA = await storeA2.transactions.map(\.payeeID)
     let linksB = await storeB2.transactions.map(\.payeeID)
     XCTAssertEqual(linksA, linksB)
+    let payeesA = await storeA2.payees
+    let payeesB = await storeB2.payees
+    XCTAssertEqual(payeesA, payeesB)
+    let aliasesA = await storeA2.aliases
+    let aliasesB = await storeB2.aliases
+    XCTAssertEqual(aliasesA, aliasesB)
+  }
+
+  // MARK: - Review regressions (cubic PR #10)
+
+  func testSynthesizedTieBreakConvergesSpelling() async throws {
+    // Two devices synthesize different first-seen casings for the same
+    // name: same deterministic id, both `.distantPast`. Exchange must pick
+    // ONE spelling deterministically (lexicographically smaller wins).
+    let dirA = try makeTempDir()
+    let dirB = try makeTempDir()
+    defer {
+      try? FileManager.default.removeItem(at: dirA)
+      try? FileManager.default.removeItem(at: dirB)
+    }
+    let (storeA, _) = try await seedStore(dir: dirA, transactions: [
+      BudgetTransaction(payee: "TARGET", amountCents: 10),
+    ])
+    let (storeB, _) = try await seedStore(dir: dirB, transactions: [
+      BudgetTransaction(payee: "Target", amountCents: 10),
+    ])
+    let payeesA = await storeA.payees
+    let payeesB = await storeB.payees
+    XCTAssertEqual(payeesA.map(\.id), payeesB.map(\.id), "same deterministic id")
+    XCTAssertNotEqual(payeesA.first?.name, payeesB.first?.name)
+
+    let rowAOpt = await storeA.matchPayee(raw: "target")
+    let rowA = try XCTUnwrap(rowAOpt)
+    let rowBOpt = await storeB.matchPayee(raw: "target")
+    let rowB = try XCTUnwrap(rowBOpt)
+    await storeA.applyRemoteChange(monthKey: "2026-12", change: .payee(rowB))
+    await storeB.applyRemoteChange(monthKey: "2026-12", change: .payee(rowA))
+    let nameA = await storeA.payees.first?.name
+    let nameB = await storeB.payees.first?.name
+    XCTAssertEqual(nameA, nameB)
+    XCTAssertEqual(nameA, min(rowA.name, rowB.name))
+  }
+
+  func testMergeForwardsOtherMonthRows() async throws {
+    // Merge rewrites only the open month's rows; other-month files keep the
+    // loser's id. `payee(id:)` forwarding resolves them to the winner
+    // through the shared ledger (cubic PR #10).
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store12, _) = try await seedStore(
+      dir: dir,
+      transactions: [BudgetTransaction(payee: "Beta", amountCents: 20)])
+    let (store11seed, _) = try await seedStore(
+      monthKey: "2026-11", dir: dir,
+      transactions: [BudgetTransaction(payee: "Beta", amountCents: 5)])
+    _ = store11seed
+    await store12.addTransaction(BudgetTransaction(payee: "Alpha", amountCents: 10))
+    let alphaOpt = await store12.matchPayee(raw: "alpha")
+    let alpha = try XCTUnwrap(alphaOpt)
+    let betaOpt = await store12.matchPayee(raw: "beta")
+    let beta = try XCTUnwrap(betaOpt)
+    await store12.mergePayees(winnerID: alpha.id, loserID: beta.id)
+
+    // A fresh store for the other month reads the merged ledger.
+    let store11 = await BudgetStore(
+      monthKey: "2026-11", directory: dir, outbox: OutboxStore(directory: dir))
+    let forwarded = await store11.payee(id: beta.id)
+    XCTAssertEqual(forwarded?.id, alpha.id)
+    let otherTx = await store11.transactions.first
+    XCTAssertEqual(otherTx?.payeeID, beta.id, "history rows keep the loser id byte-wise")
+    XCTAssertEqual(otherTx?.payee, "Beta", "display cache still renders")
+    // Undo clears forwarding: the id resolves to itself again.
+    await store12.restorePayee(id: beta.id)
+    let store11b = await BudgetStore(
+      monthKey: "2026-11", directory: dir, outbox: OutboxStore(directory: dir))
+    let unforwarded = await store11b.payee(id: beta.id)
+    XCTAssertEqual(unforwarded?.id, beta.id)
+  }
+
+  func testLedgerWritesMergeAcrossInstances() async throws {
+    // Two live month stores share one ledger file: a write from a stale
+    // in-memory copy must union (LWW per id), never clobber (cubic PR #10).
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (storeA, _) = try await seedStore(dir: dir)
+    let (storeB, _) = try await seedStore(dir: dir)
+    await storeA.addTransaction(BudgetTransaction(payee: "Xray", amountCents: 1))
+    await storeB.addTransaction(BudgetTransaction(payee: "Yankee", amountCents: 2))
+    await storeA.addTransaction(BudgetTransaction(payee: "Zulu", amountCents: 3))
+    let storeC = await BudgetStore(
+      monthKey: "2026-12", directory: dir, outbox: OutboxStore(directory: dir))
+    let names = await storeC.payees.map(\.name).sorted()
+    XCTAssertEqual(names, ["Xray", "Yankee", "Zulu"])
+  }
+
+  func testPayeeMutationsAdvanceClockMonotonically() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, outbox) = try await seedStore(dir: dir)
+    await store.addTransaction(BudgetTransaction(payee: "Target", amountCents: 5))
+    let rowOpt = await store.matchPayee(raw: "target")
+    let row = try XCTUnwrap(rowOpt)
+    // Rapid successive edits: every mutation stamps strictly past the last,
+    // so peers never discard one on a tied or stepped-back clock.
+    await store.setPayeeFavorite(id: row.id, favorite: true)
+    await store.setPayeeFavorite(id: row.id, favorite: false)
+    await store.setPayeeFavorite(id: row.id, favorite: true)
+    let clocks = outbox.entries.compactMap { entry -> Date? in
+      if case .payee(let r) = entry.change { return r.updatedAt }
+      return nil
+    }
+    XCTAssertGreaterThanOrEqual(clocks.count, 3)
+    XCTAssertTrue(zip(clocks, clocks.dropFirst()).allSatisfy { $0 < $1 },
+      "payee clocks advance strictly monotonically")
+  }
+
+  func testStaleLegacyPayloadLeavesNoPhantomPayee() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try await seedStore(dir: dir)
+    let base = BudgetTransaction(
+      payee: "Real", amountCents: 10,
+      updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+    await store.addTransaction(base)
+    await store.trashTransaction(id: base.id)
+    await store.emptyTrash()
+    let tombstoned = await store.transactions
+    XCTAssertTrue(tombstoned.isEmpty)
+
+    // A stale legacy version (older than the tombstone) is rejected BEFORE
+    // synthesis — no phantom payee row escapes into autocomplete.
+    let stale = BudgetTransaction(
+      id: base.id, payee: "Phantom Shop", amountCents: 99,
+      updatedAt: Date(timeIntervalSince1970: 1_600_000_000))
+    XCTAssertNil(stale.payeeID)
+    await store.applyRemoteChange(monthKey: "2026-12", change: .transaction(stale))
+    let afterTxs = await store.transactions
+    XCTAssertTrue(afterTxs.isEmpty)
+    let afterPayees = await store.payees
+    XCTAssertFalse(afterPayees.contains(where: { $0.name == "Phantom Shop" }))
+  }
+
+  func testResolvedCategoryIDPrefersExplicitThenPayeeThenFirst() {
+    let picked = UUID()
+    let payeeDefault = UUID()
+    let first = UUID()
+    XCTAssertEqual(
+      resolvedCategoryID(picked: picked, payeeDefault: payeeDefault, first: first), picked)
+    XCTAssertEqual(
+      resolvedCategoryID(picked: nil, payeeDefault: payeeDefault, first: first), payeeDefault)
+    XCTAssertEqual(
+      resolvedCategoryID(picked: nil, payeeDefault: nil, first: first), first)
+    XCTAssertNil(resolvedCategoryID(picked: nil, payeeDefault: nil, first: nil))
   }
 }
