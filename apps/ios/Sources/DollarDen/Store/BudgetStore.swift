@@ -2079,11 +2079,29 @@ public final class BudgetStore: ObservableObject {
           from: recv, to: id, cents: -balance, date: Date(), payee: "Account close")
       guard ok else { return false }
     }
+    // Fund assignments follow the money (plan 13 review P2-1): snapshot the
+    // closing account's funds BEFORE the flag flips (afterwards the closed
+    // account no longer resolves as an assignee).
+    let moving: Set<UUID> =
+      (balance != 0 && receivingAccountID != nil)
+      ? Set(
+        liveFunds.filter { assignedAccountID(for: $0.state.id) == id }.map(\.state.id))
+      : []
     accounts[idx].closedAt = Date()
     accounts[idx].updatedAt = Date()
     outbox.append(.account(accounts[idx]), monthKey: "")
     saveAccountLedger()
     persistSnapshot()
+    // On a close-with-transfer, the closing account's funds move to the
+    // receiver (unioned with its current set) so nothing strands and the
+    // receiver's balancer difference nets to zero. If the receiver is
+    // somehow ineligible, the call no-ops and the funds fall back to the
+    // worklist for manual reassignment.
+    if let recv = receivingAccountID, !moving.isEmpty {
+      let receiverHas = Set(
+        liveFunds.filter { assignedAccountID(for: $0.state.id) == recv }.map(\.state.id))
+      _ = setAssignedFunds(accountID: recv, fundIDs: Array(receiverHas.union(moving)))
+    }
     return true
   }
 

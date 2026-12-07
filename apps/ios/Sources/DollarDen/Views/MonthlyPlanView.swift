@@ -1982,9 +1982,10 @@ struct AssignFundsSheet: View {
         }
         ToolbarItem(placement: .confirmationAction) {
           Button("Save") {
-            if store.setAssignedFunds(accountID: accountID, fundIDs: Array(selection)) {
-              dismiss()
-            }
+            // Unconditional dismiss (plan 13 review P2-2): saving an
+            // unchanged selection is a successful no-op, not a dead button.
+            store.setAssignedFunds(accountID: accountID, fundIDs: Array(selection))
+            dismiss()
           }
           .disabled(selection.isEmpty)
         }
