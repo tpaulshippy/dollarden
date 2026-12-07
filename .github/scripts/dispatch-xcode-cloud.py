@@ -66,10 +66,17 @@ def main():
     repo_id = api(token, "GET", f"/v1/ciWorkflows/{workflow_id}/repository")["data"][
         "id"
     ]
-    refs = api(token, "GET", f"/v1/scmRepositories/{repo_id}/gitReferences")["data"]
     want = f"refs/heads/{branch}"
-    matches = [r["id"] for r in refs if r["attributes"].get("canonicalName") == want]
-    if not matches:
+    ref_id = None
+    url = f"/v1/scmRepositories/{repo_id}/gitReferences?limit=200"
+    while url and ref_id is None:
+        page = api(token, "GET", url)
+        for r in page.get("data", []):
+            if r["attributes"].get("canonicalName") == want:
+                ref_id = r["id"]
+                break
+        url = page.get("links", {}).get("next", "").replace(BASE, "")
+    if ref_id is None:
         sys.exit(f"No live git reference {want} on the connected repository.")
     run = api(
         token,
@@ -83,7 +90,7 @@ def main():
                         "data": {"type": "ciWorkflows", "id": workflow_id}
                     },
                     "sourceBranchOrTag": {
-                        "data": {"type": "scmGitReferences", "id": matches[0]}
+                        "data": {"type": "scmGitReferences", "id": ref_id}
                     },
                 },
             }
