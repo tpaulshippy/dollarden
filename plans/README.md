@@ -14,6 +14,14 @@ contracts in `plans/00-cloudflare-backend.md` (thin shim, never fork
 | [04 — Manual accounts](04-manual-accounts.md) | Validated kind/subtype, institution, close/reopen, txn link | Proposed |
 | [05 — Planned income](05-planned-income.md) | Expected paychecks: expected vs received per month | Proposed |
 | [06 — Funds + balancer](06-assignment-ledger.md) | Fund flag/target + fund→account map + per-account balancer | Proposed |
+| [07 — Entity sync](07-generic-entity-sync.md) | Generic blind envelopes: registry, LWW, tombstones, back-compat | Proposed |
+| [08 — Txn lifecycle](08-transaction-lifecycle.md) | Edit, splits, transfers, bulk restore | Proposed |
+| [09 — Query engine](09-query-engine.md) | Local search, filter, sort, bulk select | Proposed |
+| [10 — Month history](10-month-history.md) | Multi-month cache, rollover drafts, close/reopen | Proposed |
+| [11 — Budget tab](11-budget-tab.md) | Month switcher, lens, CRUD, income/fund rows, cover | Proposed |
+| [12 — Transactions tab](12-transactions-tab.md) | List, search, add/edit, splits, bulk | Proposed |
+| [13 — Accounts tab](13-accounts-tab.md) | Manual accounts + balancer + assign flow | Proposed |
+| [14 — Today + insights](14-today-insights.md) | Digest + breakdowns + trends, all on-device | Proposed |
 
 Conventions for new plans:
 
