@@ -143,6 +143,14 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
   /// from spend totals and balance deltas (the starting balance itself is the
   /// baseline); ordinary history/search still see it.
   public var isOpeningBalance: Bool
+  /// Split children (plan 08): `nil`/empty = unsplit. Children carry their
+  /// own category + amount (+ optional note); the parent amount always
+  /// equals Σ children (store-enforced), the parent category is forced nil
+  /// when split, and at most 20 children ride one parent. Children are
+  /// embedded (not separate transactions), so one transaction envelope
+  /// carries the whole split atomically — a partial page apply can never
+  /// leave a half-split visible. Spent fans out per child category.
+  public var splits: [TransactionSplit]?
   /// Last local mutation time. Set at construction for adds, bumped by
   /// `BudgetStore` on every local edit; remote apply resolves same-id races
   /// last-writer-wins on this clock (ties keep the stored row, so
@@ -155,7 +163,7 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     cleared: Bool = false, deletedAt: Date? = nil,
     payeeID: UUID? = nil, importedName: String? = nil,
     accountID: UUID? = nil, transferID: UUID? = nil, transferAccountID: UUID? = nil,
-    isOpeningBalance: Bool = false,
+    isOpeningBalance: Bool = false, splits: [TransactionSplit]? = nil,
     updatedAt: Date = Date()
   ) {
     self.id = id
@@ -173,13 +181,14 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     self.transferID = transferID
     self.transferAccountID = transferAccountID
     self.isOpeningBalance = isOpeningBalance
+    self.splits = splits
     self.updatedAt = updatedAt
   }
 
   private enum CodingKeys: String, CodingKey {
     case id, date, payee, categoryID, amountCents, note, checkNumber, cleared,
       deletedAt, payeeID, importedName, accountID, transferID, transferAccountID,
-      isOpeningBalance, updatedAt
+      isOpeningBalance, splits, updatedAt
   }
 
   public init(from decoder: Decoder) throws {
@@ -209,6 +218,8 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     transferID = try c.decodeIfPresent(UUID.self, forKey: .transferID)
     transferAccountID = try c.decodeIfPresent(UUID.self, forKey: .transferAccountID)
     isOpeningBalance = try c.decodeIfPresent(Bool.self, forKey: .isOpeningBalance) ?? false
+    // Pre-08 snapshots carry no splits — nil/empty decodes as unsplit.
+    splits = try c.decodeIfPresent([TransactionSplit].self, forKey: .splits)
     // Pre-updatedAt snapshots sort as oldest, so any real edit wins LWW.
     updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
   }
@@ -230,6 +241,7 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     try c.encodeIfPresent(transferID, forKey: .transferID)
     try c.encodeIfPresent(transferAccountID, forKey: .transferAccountID)
     try c.encode(isOpeningBalance, forKey: .isOpeningBalance)
+    try c.encodeIfPresent(splits, forKey: .splits)
     try c.encode(updatedAt, forKey: .updatedAt)
   }
 
@@ -260,6 +272,31 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     if !note.isEmpty, note.localizedCaseInsensitiveContains(q) { return true }
     if let check = checkNumber, check == q { return true }
     return false
+  }
+
+  /// Split parent: carries children whose amounts sum to this row's amount.
+  public var isSplit: Bool { !(splits ?? []).isEmpty }
+}
+
+/// Split child (plan 08): one budget line inside a split parent. Children
+/// are embedded in the parent row (not separate transactions): they carry
+/// their own category + amount + note, and Σ children == parent amount
+/// (store-enforced, cap 20). Spent fans out per child category; children
+/// with `nil` category count as unassigned spend.
+public struct TransactionSplit: Codable, Equatable, Identifiable {
+  public let id: UUID
+  public var categoryID: UUID?
+  /// Cents, non-negative (store-enforced). Signedness lives on the parent.
+  public var amountCents: Int
+  public var note: String
+
+  public init(
+    id: UUID = UUID(), categoryID: UUID? = nil, amountCents: Int, note: String = ""
+  ) {
+    self.id = id
+    self.categoryID = categoryID
+    self.amountCents = amountCents
+    self.note = note
   }
 }
 
@@ -634,21 +671,32 @@ public enum EnvelopeMath {
 
   /// Total spent including unassigned (uncategorized) transactions.
   ///
-  /// Categorized transactions are already folded into their category's
-  /// `spent` by `BudgetStore.addTransaction`, so only `categoryID == nil`
-  /// entries are added on top (no double-counting). Opening-balance markers
+  /// Categorized amounts are already folded into their categories' `spent`
+  /// by `BudgetStore` (single-category rows bump their category; split
+  /// parents fan out per child), so only unassigned money is added on top
+  /// (no double-counting): ordinary rows with `categoryID == nil`, plus
+  /// unassigned CHILDREN of split parents. Opening-balance markers
   /// (`isOpeningBalance`) are excluded — they are ledger baselines, not
   /// spend. Transfer legs (`transferID != nil`, plan 04+) are excluded too:
   /// they net to zero when both legs are present, but a partially applied
-  /// or malformed single leg must never move the spending total.
+  /// or malformed single leg must never move the spending total. Split
+  /// parents never top up themselves (their children fan out individually);
+  /// a malformed split on a system row still cannot double-count.
   public static func totalSpentIncludingUnassigned(
     _ month: BudgetMonth, transactions: [BudgetTransaction]
   ) -> Int {
     totalSpent(month)
-      + transactions.filter {
-        $0.categoryID == nil && !$0.isOpeningBalance && $0.transferID == nil
+      + transactions.reduce(0) { acc, tx in
+        if tx.isSplit {
+          guard tx.transferID == nil, !tx.isOpeningBalance else { return acc }
+          return acc
+            + (tx.splits ?? []).filter { $0.categoryID == nil }
+            .reduce(0) { $0 + $1.amountCents }
+        }
+        guard tx.categoryID == nil, !tx.isOpeningBalance, tx.transferID == nil
+        else { return acc }
+        return acc + tx.amountCents
       }
-      .reduce(0) { $0 + $1.amountCents }
   }
 
   /// Every-dollar rule: income minus assigned must reach exactly zero.

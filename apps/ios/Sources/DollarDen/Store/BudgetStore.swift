@@ -115,12 +115,22 @@ public final class BudgetStore: ObservableObject {
   public func addTransaction(_ tx: BudgetTransaction) {
     // amountCents is positive-outflow; ignore invalid negatives (UI validates separately).
     guard tx.amountCents >= 0 else { return }
+    // Split invariant (plan 08): children sum to the parent, cap 20,
+    // non-negative children; system rows (opening/transfer) never split.
+    guard validatedSplits(tx.splits, amountCents: tx.amountCents) else { return }
+    guard (tx.splits ?? []).isEmpty || (!tx.isOpeningBalance && tx.transferID == nil) else {
+      return
+    }
     var next = tx
     // Canonicalize the payee (plan 03): resolve-or-create the row, link the
     // id, fill the default category when the sheet picked none. New rows
     // enqueue as household-scoped sidecars ("" scope) alongside the
     // month-scoped transaction write — one snapshot + one household write.
     let sidecars = preparePayeeLink(for: &next, fillCategory: true, clock: Date())
+    // Parent category forced nil when split (plan 08): AFTER payee fill, so
+    // a payee default can never reattach a category to a split parent.
+    if next.isSplit { next.categoryID = nil }
+    if next.splits?.isEmpty == true { next.splits = nil }
     // No store-level account backfill (plan 04): `nil` is a deliberate
     // "unassigned" (remote legacy rows keep it, and the sheet's explicit
     // "No account" choice must survive). New-entry defaulting (last-used
@@ -137,11 +147,30 @@ public final class BudgetStore: ObservableObject {
     }
   }
 
+  /// Split gate (plan 08 §3): `nil`/empty = unsplit (valid); otherwise at
+  /// most 20 children (`SplitTransactionError`-style cap), non-negative
+  /// amounts, Σ children == parent amount exactly. Never silent corruption:
+  /// violations refuse the whole mutation (no-op, nothing enqueued).
+  private func validatedSplits(_ splits: [TransactionSplit]?, amountCents: Int) -> Bool {
+    guard let splits, !splits.isEmpty else { return true }
+    guard splits.count <= 20 else { return false }
+    guard splits.allSatisfy({ $0.amountCents >= 0 }) else { return false }
+    return splits.reduce(0, { $0 + $1.amountCents }) == amountCents
+  }
+
   /// Replace the transaction with `tx.id`, adjusting category `spent` by the
-  /// old→new delta (both legs guard missing categories, like `addTransaction`).
-  /// Unknown ids and negative amounts are a no-op. Bumps `updatedAt` so the
-  /// edit wins LWW against concurrent remote versions, and enqueues the full
-  /// row (plan 01: check-number edits ride the existing transaction envelope).
+  /// old→new delta (split parents fan out per child; both legs guard missing
+  /// categories, like `addTransaction`).
+  /// Unknown ids, negative amounts, and split-invariant violations are a
+  /// no-op. Bumps `updatedAt` so the edit wins LWW against concurrent remote
+  /// versions, and enqueues the full row (plan 01: check-number edits ride
+  /// the existing transaction envelope).
+  ///
+  /// Rows never move month files here (plan 08 §3): a date edit changing
+  /// months keeps the row in its file and adjusts spent in-month only — the
+  /// entry UI clamps dates to the open month, and cross-month moves are
+  /// plan 10's lane. Whole-row LWW keeps concurrent edit/split races
+  /// atomic: one winner, never a half-split.
   ///
   /// Opening-balance rows (cubic PR #11) are ledger baselines, never spend:
   /// `isOpeningBalance`, `amountCents`, and `categoryID` (forced nil) are
@@ -150,11 +179,12 @@ public final class BudgetStore: ObservableObject {
   /// PR #11) move atomically: linkage pointers and the leg's own account
   /// come from the stored row (a caller cannot detach or re-point a leg), and
   /// the partner leg mirrors date/payee/note/check/amount-magnitude in the
-  /// same write with both rows enqueued.
+  /// same write with both rows enqueued. System rows never carry splits.
   public func updateTransaction(_ tx: BudgetTransaction) {
     guard let idx = transactions.firstIndex(where: { $0.id == tx.id }) else { return }
     let old = transactions[idx]
     guard tx.amountCents >= 0 || tx.transferID != nil || old.transferID != nil else { return }
+    guard validatedSplits(tx.splits, amountCents: tx.amountCents) else { return }
     bumpSpent(for: old, sign: -1)
     var next = tx
     // Monotonic local clock: wall-clock time can tie (or, on clock
@@ -171,19 +201,25 @@ public final class BudgetStore: ObservableObject {
       next.transferID = nil
       next.transferAccountID = nil
       next.categoryID = nil
+      next.splits = nil
     } else if old.transferID != nil {
       // Transfer legs carry no category (plan 04/08): movement, not spend.
+      // Legs never split (the pair is the atomic unit).
       next.transferID = old.transferID
       next.transferAccountID = old.transferAccountID
       next.accountID = old.accountID
       next.isOpeningBalance = false
       next.categoryID = nil
+      next.splits = nil
     } else {
       // Ordinary rows: an edit can never fabricate transfer linkage (cubic
       // PR #11) — pairs are born whole in `createTransfer`, so a foreign
       // `transferID` on an edit is stale/malicious input, not a new leg.
       next.transferID = nil
       next.transferAccountID = nil
+      // Split parents never carry a category (plan 08 fan-out owns spend).
+      if next.isSplit { next.categoryID = nil }
+      if next.splits?.isEmpty == true { next.splits = nil }
     }
     transactions[idx] = next
     bumpSpent(for: next, sign: +1)
@@ -218,13 +254,53 @@ public final class BudgetStore: ObservableObject {
 
   /// Fold one row into its category (spent rule, plan 04/08): transfers never
   /// bump (movement, not spend) and opening-balance markers never bump (the
-  /// starting balance is the baseline, not spend). Unknown categories no-op,
-  /// like the original `addTransaction` inline logic this replaces.
+  /// starting balance is the baseline, not spend). Split parents fan out
+  /// per child category (plan 08 §3.2) instead of bumping the parent row.
+  /// Unknown categories no-op, like the original `addTransaction` inline
+  /// logic this replaces.
   private func bumpSpent(for tx: BudgetTransaction, sign: Int) {
     guard tx.transferID == nil, !tx.isOpeningBalance else { return }
+    if let splits = tx.splits, !splits.isEmpty {
+      for child in splits {
+        if let categoryID = child.categoryID {
+          mutateCategory(id: categoryID) { $0.spent += sign * child.amountCents }
+        }
+      }
+      return
+    }
     if let categoryID = tx.categoryID {
       mutateCategory(id: categoryID) { $0.spent += sign * tx.amountCents }
     }
+  }
+
+  /// Set (or clear) a transaction's split children (plan 08 phase 2):
+  /// `nil`/empty unsplits (the row keeps `categoryID == nil` — recategorize
+  /// via edit). Unknown ids, trashed rows, opening rows, and transfer legs
+  /// are a no-op; sum/cap/sign violations are a no-op (nothing enqueued).
+  /// Spent re-fans-out by old→new delta; the whole row enqueues as one
+  /// `transaction` envelope (atomic by construction). Returns whether the
+  /// row changed.
+  @discardableResult
+  public func setTransactionSplits(id: UUID, splits: [TransactionSplit]?) -> Bool {
+    guard let idx = transactions.firstIndex(where: { $0.id == id }) else { return false }
+    let old = transactions[idx]
+    guard old.deletedAt == nil, !old.isOpeningBalance, old.transferID == nil else {
+      return false
+    }
+    let norm = splits?.isEmpty == true ? nil : splits
+    guard validatedSplits(norm, amountCents: old.amountCents) else { return false }
+    guard old.splits != norm else { return false }
+    bumpSpent(for: old, sign: -1)
+    var next = old
+    next.splits = norm
+    // Split parents never carry a category; unsplit rows keep whatever the
+    // split left behind (nil — recategorize via edit).
+    if next.isSplit { next.categoryID = nil }
+    next.updatedAt = max(Date(), old.updatedAt.addingTimeInterval(0.001))
+    transactions[idx] = next
+    bumpSpent(for: next, sign: +1)
+    save(enqueue: .transaction(next))
+    return true
   }
 
   // MARK: - Cleared lifecycle + trash (plan 02)
@@ -324,6 +400,67 @@ public final class BudgetStore: ObservableObject {
     guard !writes.isEmpty else { return }
     outbox.append(contentsOf: writes)
     persistSnapshot()
+  }
+
+  /// Trash many (plan 08 phase 4 — the multi-select contract): skips unknown
+  /// and already-trashed ids; transfer legs drag their partners (same
+  /// atomicity as the singular path). One outbox batch + one snapshot write
+  /// no matter the count. Returns how many rows moved.
+  @discardableResult
+  public func trashTransactions(ids: [UUID]) -> Int {
+    var targets = Set<Int>()
+    for id in ids {
+      guard let idx = transactions.firstIndex(where: { $0.id == id }) else { continue }
+      targets.insert(idx)
+      if let partnerID = transactions[idx].transferID,
+        let pIdx = transactions.firstIndex(where: { $0.id == partnerID }), pIdx != idx
+      {
+        targets.insert(pIdx)
+      }
+    }
+    var writes: [(change: OutboxChange, monthKey: String)] = []
+    for i in targets.sorted() {
+      guard transactions[i].deletedAt == nil else { continue }
+      var next = transactions[i]
+      next.deletedAt = max(Date(), next.updatedAt.addingTimeInterval(0.001))
+      next.updatedAt = next.deletedAt!
+      transactions[i] = next
+      writes.append((.transaction(next), month.monthKey))
+    }
+    guard !writes.isEmpty else { return 0 }
+    outbox.append(contentsOf: writes)
+    persistSnapshot()
+    return writes.count
+  }
+
+  /// Restore many (plan 08 phase 4): skips unknown, alive, and expunged ids;
+  /// transfer legs restore their trashed partners. One outbox batch + one
+  /// snapshot write. Returns how many rows moved.
+  @discardableResult
+  public func restoreTransactions(ids: [UUID]) -> Int {
+    var targets = Set<Int>()
+    for id in ids {
+      guard let idx = transactions.firstIndex(where: { $0.id == id }) else { continue }
+      targets.insert(idx)
+      if let partnerID = transactions[idx].transferID,
+        let pIdx = transactions.firstIndex(where: { $0.id == partnerID }), pIdx != idx
+      {
+        targets.insert(pIdx)
+      }
+    }
+    var writes: [(change: OutboxChange, monthKey: String)] = []
+    for i in targets.sorted() {
+      guard transactions[i].deletedAt != nil else { continue }
+      var next = transactions[i]
+      next.deletedAt = nil
+      next.updatedAt = max(Date(), next.updatedAt.addingTimeInterval(0.001))
+      transactions[i] = next
+      writes.append((.transaction(next), month.monthKey))
+    }
+    guard !writes.isEmpty else { return 0 }
+    outbox.append(contentsOf: writes)
+    persistSnapshot()
+    return writes.count
   }
 
   /// Permanently remove every trashed transaction. Each removal enqueues a
@@ -1686,6 +1823,15 @@ public final class BudgetStore: ObservableObject {
       // Transfer in-legs carry negative amounts (signed pair, plan 04/08);
       // ordinary rows stay non-negative.
       guard tx.amountCents >= 0 || tx.transferID != nil else { return false }
+      // Split gate, same as the local boundary (plan 08): malformed remote
+      // rows (sum/cap/sign, or splits on system rows) never materialize.
+      guard validatedSplits(tx.splits, amountCents: tx.amountCents) else { return false }
+      if !(tx.splits ?? []).isEmpty {
+        guard !tx.isOpeningBalance, tx.transferID == nil else { return false }
+        tx.categoryID = nil
+      } else if tx.splits?.isEmpty == true {
+        tx.splits = nil
+      }
       // Acceptance first (cubic PR #10): a tombstoned or LWW-stale payload
       // is rejected BEFORE synthesis, so a stale legacy row can never leave
       // a phantom payee in autocomplete.
