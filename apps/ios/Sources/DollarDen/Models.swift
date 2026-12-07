@@ -60,10 +60,24 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
   /// ignores negative amounts (UI validates separately).
   public var amountCents: Int
   public var note: String
+  /// Optional check number (plan 01). Free text, trimmed, max 32 chars —
+  /// never coerced to a number so leading zeros survive. `nil` = not a check.
+  /// Normalization runs in `didSet`, so every mutation path (store edits,
+  /// sync merges, tests) funnels through `normalizeCheckNumber`; `init` and
+  /// `init(from:)` normalize explicitly (observers don't fire in inits).
+  public var checkNumber: String? {
+    didSet { checkNumber = Self.normalizeCheckNumber(checkNumber) }
+  }
+  /// Last local mutation time. Set at construction for adds, bumped by
+  /// `BudgetStore` on every local edit; remote apply resolves same-id races
+  /// last-writer-wins on this clock (ties keep the stored row, so
+  /// re-delivery is a no-op).
+  public var updatedAt: Date
 
   public init(
     id: UUID = UUID(), date: Date = Date(), payee: String, categoryID: UUID? = nil,
-    amountCents: Int, note: String = ""
+    amountCents: Int, note: String = "", checkNumber: String? = nil,
+    updatedAt: Date = Date()
   ) {
     self.id = id
     self.date = date
@@ -71,6 +85,63 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     self.categoryID = categoryID
     self.amountCents = amountCents
     self.note = note
+    self.checkNumber = Self.normalizeCheckNumber(checkNumber)
+    self.updatedAt = updatedAt
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case id, date, payee, categoryID, amountCents, note, checkNumber, updatedAt
+  }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    id = try c.decode(UUID.self, forKey: .id)
+    date = try c.decode(Date.self, forKey: .date)
+    payee = try c.decode(String.self, forKey: .payee)
+    categoryID = try c.decodeIfPresent(UUID.self, forKey: .categoryID)
+    amountCents = try c.decode(Int.self, forKey: .amountCents)
+    note = try c.decodeIfPresent(String.self, forKey: .note) ?? ""
+    // Missing key (pre-01 snapshots) decodes as nil — no migration, no
+    // envelope version bump. Unknown keys are ignored by construction.
+    checkNumber = Self.normalizeCheckNumber(
+      try c.decodeIfPresent(String.self, forKey: .checkNumber))
+    // Pre-updatedAt snapshots sort as oldest, so any real edit wins LWW.
+    updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(id, forKey: .id)
+    try c.encode(date, forKey: .date)
+    try c.encode(payee, forKey: .payee)
+    try c.encodeIfPresent(categoryID, forKey: .categoryID)
+    try c.encode(amountCents, forKey: .amountCents)
+    try c.encode(note, forKey: .note)
+    try c.encodeIfPresent(checkNumber, forKey: .checkNumber)
+    try c.encode(updatedAt, forKey: .updatedAt)
+  }
+
+  /// Normalize a raw check-number string: trim, empty → nil, cap 32 chars,
+  /// then trim again (a cap landing mid-whitespace must not keep trailing
+  /// spaces). Leading zeros are preserved (never numeric).
+  public static func normalizeCheckNumber(_ raw: String?) -> String? {
+    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+      !trimmed.isEmpty
+    else { return nil }
+    let capped = String(trimmed.prefix(32)).trimmingCharacters(in: .whitespacesAndNewlines)
+    return capped.isEmpty ? nil : capped
+  }
+
+  /// List search (plan 01 §2): payee and notes match case-insensitive
+  /// substring; check numbers match EXACT (after trim), so a query for
+  /// "123" never hits check "000123". Empty query matches everything.
+  public func matchesSearch(_ query: String) -> Bool {
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !q.isEmpty else { return true }
+    if payee.localizedCaseInsensitiveContains(q) { return true }
+    if !note.isEmpty, note.localizedCaseInsensitiveContains(q) { return true }
+    if let check = checkNumber, check == q { return true }
+    return false
   }
 }
 

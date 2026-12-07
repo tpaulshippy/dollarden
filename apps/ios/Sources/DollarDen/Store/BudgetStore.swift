@@ -68,6 +68,30 @@ public final class BudgetStore: ObservableObject {
     save(enqueue: .transaction(tx))
   }
 
+  /// Replace the transaction with `tx.id`, adjusting category `spent` by the
+  /// old→new delta (both legs guard missing categories, like `addTransaction`).
+  /// Unknown ids and negative amounts are a no-op. Bumps `updatedAt` so the
+  /// edit wins LWW against concurrent remote versions, and enqueues the full
+  /// row (plan 01: check-number edits ride the existing transaction envelope).
+  public func updateTransaction(_ tx: BudgetTransaction) {
+    guard let idx = transactions.firstIndex(where: { $0.id == tx.id }) else { return }
+    guard tx.amountCents >= 0 else { return }
+    let old = transactions[idx]
+    if let oldCategory = old.categoryID, findCategory(id: oldCategory) != nil {
+      mutateCategory(id: oldCategory) { $0.spent -= old.amountCents }
+    }
+    var next = tx
+    // Monotonic local clock: wall-clock time can tie (or, on clock
+    // adjustments, precede) the stored stamp, which would lose the strict
+    // LWW comparison downstream and discard a valid edit. Always advance.
+    next.updatedAt = max(Date(), old.updatedAt.addingTimeInterval(0.001))
+    transactions[idx] = next
+    if let newCategory = next.categoryID, findCategory(id: newCategory) != nil {
+      mutateCategory(id: newCategory) { $0.spent += next.amountCents }
+    }
+    save(enqueue: .transaction(next))
+  }
+
   // MARK: - Remote apply (v2 blind sync: no outbox append)
 
   /// Apply a change received from the blind relay WITHOUT re-enqueueing it
@@ -78,8 +102,11 @@ public final class BudgetStore: ObservableObject {
   ///   clamp to a no-op naturally. Cover idempotency across re-delivery is
   ///   guaranteed by the engine's applied version-map — each envelope id
   ///   applies once, so a re-delivered cover never double-moves.
-  /// - `.transaction` dedupes by id (already-present ids are skipped, so a
-  ///   re-delivered envelope never double-counts `spent`).
+  /// - `.transaction` upserts by id, last-writer-wins on `updatedAt` (ties
+  ///   keep the stored row, so a re-delivered envelope never double-counts
+  ///   `spent`). A newer remote version replaces the row with a spent-delta
+  ///   adjustment; an older-or-equal one is skipped. Two devices editing the
+  ///   same transaction offline converge on the single newest version.
   /// A `monthKey` that does not match this store's month is ignored (each
   /// `BudgetStore` owns one month file; cross-month payloads go to the
   /// engine's deferred queue).
@@ -131,7 +158,20 @@ public final class BudgetStore: ObservableObject {
       return true
     case .transaction(let tx):
       guard tx.amountCents >= 0 else { return false }
-      guard !transactions.contains(where: { $0.id == tx.id }) else { return false }
+      if let idx = transactions.firstIndex(where: { $0.id == tx.id }) {
+        // LWW: stored ties-or-newer win (re-delivery is a no-op); a strictly
+        // newer remote row replaces with a spent-delta adjustment.
+        guard tx.updatedAt > transactions[idx].updatedAt else { return false }
+        let old = transactions[idx]
+        if let oldCategory = old.categoryID, findCategory(id: oldCategory) != nil {
+          mutateCategory(id: oldCategory) { $0.spent -= old.amountCents }
+        }
+        transactions[idx] = tx
+        if let newCategory = tx.categoryID, findCategory(id: newCategory) != nil {
+          mutateCategory(id: newCategory) { $0.spent += tx.amountCents }
+        }
+        return true
+      }
       transactions.append(tx)
       if let categoryID = tx.categoryID, findCategory(id: categoryID) != nil {
         mutateCategory(id: categoryID) { $0.spent += tx.amountCents }
