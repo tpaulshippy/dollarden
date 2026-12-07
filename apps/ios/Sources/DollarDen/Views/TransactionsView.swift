@@ -350,9 +350,6 @@ struct AddTransactionView: View {
       }
       .navigationTitle("Add transaction")
       .onAppear {
-        if categoryID == nil {
-          categoryID = allCategories.first?.category.id
-        }
         if let range = monthRange {
           date = min(max(date, range.lowerBound), range.upperBound)
         }
@@ -364,18 +361,33 @@ struct AddTransactionView: View {
         ToolbarItem(placement: .confirmationAction) {
           Button("Save") {
             guard let cents = amountCents else { return }
+            let trimmedPayee = payee.trimmingCharacters(in: .whitespacesAndNewlines)
+            // Keep the link only while the text still names it; retyped text
+            // re-resolves in the store (exact → contains → create).
+            let linkedID: UUID? = payeeID.flatMap {
+              store.payee(id: $0)?.name == trimmedPayee ? $0 : nil
+            }
+            // Save-time category default (cubic PR #10): the sheet no longer
+            // pre-selects the first category on appear (which blocked payee
+            // default fill). Explicit pick wins, then the linked payee's
+            // default (picked suggestion or free-text resolution), then the
+            // historical first-category fallback.
+            let payeeDefault: UUID? = {
+              if let pid = linkedID { return store.payee(id: pid)?.defaultCategoryID }
+              return store.matchPayee(raw: trimmedPayee)?.defaultCategoryID
+            }()
             store.addTransaction(
               BudgetTransaction(
                 date: date,
-                payee: payee.trimmingCharacters(in: .whitespacesAndNewlines),
-                categoryID: categoryID,
+                payee: trimmedPayee,
+                categoryID: resolvedCategoryID(
+                  picked: categoryID,
+                  payeeDefault: payeeDefault,
+                  first: allCategories.first?.category.id),
                 amountCents: cents,
                 note: note.trimmingCharacters(in: .whitespacesAndNewlines),
                 checkNumber: BudgetTransaction.normalizeCheckNumber(checkNumber),
-                payeeID: payeeID.flatMap {
-                  store.payee(id: $0)?.name
-                    == payee.trimmingCharacters(in: .whitespacesAndNewlines) ? $0 : nil
-                },
+                payeeID: linkedID,
               ))
             dismiss()
           }
@@ -459,12 +471,21 @@ struct PayeeAutocompleteField: View {
             .padding(.vertical, 6)
           }
           .buttonStyle(.plain)
-          .accessibilityLabel("Use payee \(payee.name)")
+          .accessibilityLabel(
+            payee.favorite ? "Use payee \(payee.name), favorite" : "Use payee \(payee.name)")
           Divider()
         }
       }
     }
   }
+}
+
+/// Save-time category default (plan 03, cubic PR #10): explicit pick wins,
+/// then the linked payee's default, then the historical first-category
+/// fallback. Pure for unit testing — the Add sheet calls it on Save so the
+/// old on-appear pre-select no longer blocks payee default fill.
+func resolvedCategoryID(picked: UUID?, payeeDefault: UUID?, first: UUID?) -> UUID? {
+  picked ?? payeeDefault ?? first
 }
 
 /// Edit sheet for an existing transaction (plan 01: payee/amount/category/

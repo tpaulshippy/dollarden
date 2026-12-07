@@ -82,9 +82,11 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
   /// to a `Payee.id`; the id rides the transaction envelope nil-safe so old
   /// clients keep showing `payee`.
   public var payeeID: UUID?
-  /// Raw import/entry text before canonicalization (plan 03). Kept for
-  /// audit; resolution reads this (falling back to `payee`) so a later
-  /// rename of the canonical payee never loses the original text.
+  /// Raw entered/imported text before canonicalization (plan 03). Tracks the
+  /// latest entered/imported text for audit. Resolution reads the CURRENT
+  /// display text (`payee`, falling back to this when blank); re-resolution
+  /// refreshes this to the new raw text, so it names the latest entry text,
+  /// not necessarily the very first one.
   public var importedName: String?
   /// Last local mutation time. Set at construction for adds, bumped by
   /// `BudgetStore` on every local edit; remote apply resolves same-id races
@@ -208,23 +210,58 @@ public struct Payee: Codable, Equatable, Identifiable {
   /// Merged/deleted. History stays intact (transactions keep their
   /// reassigned ids); restoring un-tombstones for undo.
   public var tombstone: Bool
+  /// Merge forwarding (plan 03 §3, same idea as upstream `payee_mapping` but
+  /// as data): when this row was merged away, the winner's id. Lets rows in
+  /// OTHER month files — which this store never rewrites — resolve through
+  /// the shared ledger to the live winner. `nil` for live and plain-deleted
+  /// rows; cleared on restore.
+  public var mergedInto: UUID?
   /// LWW clock. Synthesized rows stamp `.distantPast` so any real edit wins.
   public var updatedAt: Date
 
   public init(
     id: UUID = UUID(), name: String, favorite: Bool = false,
     defaultCategoryID: UUID? = nil, tombstone: Bool = false,
-    updatedAt: Date = Date()
+    mergedInto: UUID? = nil, updatedAt: Date = Date()
   ) {
     self.id = id
     self.name = name
     self.favorite = favorite
     self.defaultCategoryID = defaultCategoryID
     self.tombstone = tombstone
+    self.mergedInto = mergedInto
     self.updatedAt = updatedAt
   }
 
   public var isAlive: Bool { !tombstone }
+
+  // Explicit Codable so pre-`mergedInto` ledgers (missing key) still decode
+  // instead of failing the whole file load.
+  private enum CodingKeys: String, CodingKey {
+    case id, name, favorite, defaultCategoryID, tombstone, mergedInto, updatedAt
+  }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    id = try c.decode(UUID.self, forKey: .id)
+    name = try c.decode(String.self, forKey: .name)
+    favorite = try c.decodeIfPresent(Bool.self, forKey: .favorite) ?? false
+    defaultCategoryID = try c.decodeIfPresent(UUID.self, forKey: .defaultCategoryID)
+    tombstone = try c.decodeIfPresent(Bool.self, forKey: .tombstone) ?? false
+    mergedInto = try c.decodeIfPresent(UUID.self, forKey: .mergedInto)
+    updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
+  }
+
+  public func encode(to encoder: Encoder) throws {
+    var c = encoder.container(keyedBy: CodingKeys.self)
+    try c.encode(id, forKey: .id)
+    try c.encode(name, forKey: .name)
+    try c.encode(favorite, forKey: .favorite)
+    try c.encodeIfPresent(defaultCategoryID, forKey: .defaultCategoryID)
+    try c.encode(tombstone, forKey: .tombstone)
+    try c.encodeIfPresent(mergedInto, forKey: .mergedInto)
+    try c.encode(updatedAt, forKey: .updatedAt)
+  }
 }
 
 public struct PayeeAlias: Codable, Equatable, Identifiable {
@@ -262,10 +299,11 @@ public struct PayeeAlias: Codable, Equatable, Identifiable {
 ///
 /// Legacy string → row synthesis must converge across devices WITHOUT sync
 /// traffic: two offline devices seeing the same raw name must mint the SAME
-/// payee id, or their transaction `payeeID`s would diverge. FNV-1a 128-bit
-/// (two 64-bit lanes, distinct seeds) over `"domain:key"` bytes, with the
-/// UUID version/variant bits set — stable across processes and devices,
-/// no crypto dependency in the model layer.
+/// payee id, or their transaction `payeeID`s would diverge. Two independent
+/// 64-bit FNV-1a lanes (distinct seeds) over `"domain:key"` bytes, with the
+/// UUID version/variant bits set — stable across processes and devices, no
+/// crypto dependency in the model layer. (Not the standard FNV-1a 128-bit
+/// construction — do not validate against its test vectors.)
 public enum DeterministicID {
   public static func uuid(domain: String, key: String) -> UUID {
     let bytes = Array("\(domain):\(key)".utf8)

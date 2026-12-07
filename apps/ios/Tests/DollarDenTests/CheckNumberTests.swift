@@ -363,15 +363,27 @@ final class CheckNumberTests: XCTestCase {
     let txs = await store.transactions
     let stored = try XCTUnwrap(txs.first)
     var sawTransaction = false
+    var sawPayee = false
+    var sawAlias = false
     for envelope in envelopes {
       let payload = try await engine.openEnvelope(envelope, householdId: hid)
-      if case .transaction(let opened) = payload.change {
+      switch payload.change {
+      case .transaction(let opened):
         XCTAssertEqual(opened, stored)
         XCTAssertEqual(opened.checkNumber, "000123")
         sawTransaction = true
+      case .payee(let row):
+        XCTAssertEqual(row.name, "Landlord")
+        sawPayee = true
+      case .payeeAlias(let alias):
+        XCTAssertEqual(alias.pattern, "Landlord")
+        sawAlias = true
+      default:
+        XCTFail("unexpected sidecar \(payload.change)")
       }
     }
-    XCTAssertTrue(sawTransaction, "expected a transaction payload in the sealed batch")
+    XCTAssertTrue(sawTransaction && sawPayee && sawAlias,
+      "transaction + payee + alias sidecars, nothing else")
   }
 
   // MARK: - Totals invariant (web-client compat)
