@@ -1,0 +1,32 @@
+apps/ios/Sources/DollarDen/Models.swift
+  h_6bbd00fe0a456a 58-61,64,71,78,84,92,730-761
+apps/ios/Sources/DollarDen/Store/BudgetStore.swift
+  h_6bbd00fe0a456a 31-37,76-286,322-324,341,2274,2281,2531-2533,2637,2642,2652,2654-2655,2822-2824,2867-2870,2889-2893,2900-2901,2911-2913,2918-2919,2936-2941,2965-2967,3034,3185-3191
+apps/ios/Sources/DollarDen/Views/Budget/BudgetComponents.swift
+  h_6bbd00fe0a456a 1-241
+apps/ios/Sources/DollarDen/Views/Budget/StructureSheets.swift
+  h_6bbd00fe0a456a 1-455
+apps/ios/Sources/DollarDen/Views/MonthSwitcherView.swift
+  h_6bbd00fe0a456a 3-10,14,16-19,22,29-41,52-88,90-91,108-126
+apps/ios/Sources/DollarDen/Views/MonthlyPlanView.swift
+  h_6bbd00fe0a456a 36-45,49-50,55-59,78-79,89-106,109-117,127-165,168,172-207,224-407,411-483,627-628,726,738,851-862,915-917,920-930,932-960,962-973,980-992,996-1009,1018-1046,1051-1057,1059-1061,1064-1078,1080,1082,1085-1086,1091-1220,1223,1226-1229,1231-1247,1250-1263,1289,1295,1299-1306,1318-1352,2188
+apps/ios/Sources/DollarDenApp/DollarDenApp.swift
+  h_6bbd00fe0a456a 51,154-159,218-222,229-241,280-286
+apps/ios/Tests/DollarDenTests/BudgetStructureTests.swift
+  h_6bbd00fe0a456a 1-394
+apps/ios/Tests/DollarDenTests/IncomeTests.swift
+  h_6bbd00fe0a456a 782-785
+upcoming-release-notes/dollar-den-budget-tab.md
+  h_6bbd00fe0a456a 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1b90e811342e858ab3cae9966102619b2485c0b7",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
