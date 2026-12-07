@@ -1,0 +1,22 @@
+api/README.md
+  h_6bbd00fe0a456a 19,247,250-254,263
+api/src/deviceAuth.js
+  h_6bbd00fe0a456a 112-120,124,127
+api/src/worker.js
+  h_6bbd00fe0a456a 1072-1082
+api/test/e2e-v2.test.js
+  h_6bbd00fe0a456a 7-8,279,292-293,297-317,587,590,592,602-604,609,611-616,618,628,636
+upcoming-release-notes/fix-v2-replay-and-wipe.md
+  h_6bbd00fe0a456a 1-6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "067a2d09fa704f5725907e690964eaea33557d17",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
