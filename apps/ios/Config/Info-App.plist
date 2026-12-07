@@ -26,5 +26,7 @@
 	<string>$(DOLLAR_DEN_SHIM_URL)</string>
 	<key>UILaunchScreen</key>
 	<dict/>
+	<key>UIRequiresFullScreen</key>
+	<true/>
 </dict>
 </plist>

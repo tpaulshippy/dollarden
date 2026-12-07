@@ -7,7 +7,7 @@
 # extensions/watch, so this single ID is the whole upload set.
 #
 # WARNING: `xcodegen generate` REWRITES Config/Info-App.plist from scratch.
-# Custom keys (DollarDenShimURL, UILaunchScreen) are mirrored in the target's
+# Custom keys (DollarDenShimURL, UILaunchScreen, UIRequiresFullScreen) are mirrored in the target's
 # `info.properties` below as the source of truth — re-apply by hand after regen.
 # Toolchain: Xcode 16+, iOS 17+ (iPhone+iPad).
 name: DollarDen
@@ -69,6 +69,9 @@ targets:
         ITSAppUsesNonExemptEncryption: false
         # Launch screen (App Store visuals durability).
         UILaunchScreen: {}
+        # Full-screen iPhone (silences the "all orientations must be
+        # supported" Debug warning; app is portrait-only phone UI).
+        UIRequiresFullScreen: true
         # Shim URL seam — overridden per-config via the
         # DOLLAR_DEN_SHIM_URL build setting for local dev.
         DollarDenShimURL: $(DOLLAR_DEN_SHIM_URL)
