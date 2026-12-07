@@ -1,0 +1,22 @@
+apps/ios/Sources/DollarDen/Models.swift
+  h_6bbd00fe0a456a 65-74,124-126,131-132
+apps/ios/Sources/DollarDen/Store/BudgetStore.swift
+  h_6bbd00fe0a456a 84-87
+apps/ios/Sources/DollarDen/Views/TransactionsView.swift
+  h_6bbd00fe0a456a 114-116
+apps/ios/Tests/DollarDenTests/CheckNumberTests.swift
+  h_6bbd00fe0a456a 118-129,257-275
+upcoming-release-notes/dollar-den-check-number.md
+  h_6bbd00fe0a456a 6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "b14e3d740873f8fbf0e8cf9d417760191623b5d4",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
