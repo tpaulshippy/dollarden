@@ -378,11 +378,13 @@ public struct BudgetItemDetailSheet: View {
           }
           Button("Fund details") { showFundDetails = true }
             .foregroundStyle(.green)
+            .buttonStyle(.plain)
         }
       } else {
         Section("Fund") {
           Button("Make this a fund") { showFundDetails = true }
             .foregroundStyle(.green)
+            .buttonStyle(.plain)
           Text("Funds track Current vs Target for saving goals.")
             .font(.footnote)
             .foregroundStyle(.secondary)
@@ -433,9 +435,11 @@ public struct BudgetItemDetailSheet: View {
             .foregroundStyle(.secondary)
         } else {
           Button("Rename") { renaming = true }
+            .buttonStyle(.plain)
           Button(category.isHidden ? "Unhide" : "Hide") {
             store.setCategoryHidden(id: category.id, hidden: !category.isHidden)
           }
+          .buttonStyle(.plain)
           if category.isHidden {
             Text("Hidden categories stay in totals and appear in a Hidden section.")
               .font(.footnote)
@@ -448,6 +452,7 @@ public struct BudgetItemDetailSheet: View {
             .foregroundStyle(.secondary)
           }
           Button("Delete", role: .destructive) { confirmingDelete = true }
+            .buttonStyle(.plain)
         }
       }
     }

@@ -52,12 +52,14 @@ public struct LeftToAssignHero: View {
   public enum HeroState: Equatable {
     case empty
     case assigned
+    case unassigned
     case over
   }
 
   public var state: HeroState {
     if !hasPlan { return .empty }
     if left == 0 { return .assigned }
+    if left > 0 { return .unassigned }
     return .over
   }
 
@@ -76,7 +78,7 @@ public struct LeftToAssignHero: View {
         .font(.footnote)
         .foregroundStyle(.secondary)
         .multilineTextAlignment(.center)
-      if state != .assigned {
+      if state == .empty || state == .over {
         Button(state == .empty ? "Add planned income" : "Fix overspending") {
           if state == .empty { onAddIncome() } else { onFixOverspend() }
         }
@@ -105,7 +107,8 @@ public struct LeftToAssignHero: View {
     switch state {
     case .empty: return .orange
     case .assigned: return .green
-    case .over: return left > 0 ? .orange : .red
+    case .unassigned: return .orange
+    case .over: return .red
     }
   }
 
@@ -115,8 +118,9 @@ public struct LeftToAssignHero: View {
       return "Set your planned income, then give every dollar a job."
     case .assigned:
       return "Every dollar has a job 🎉"
+    case .unassigned:
+      return "\(Money.string(cents: left)) still needs a job"
     case .over:
-      if left > 0 { return "\(Money.string(cents: left)) still needs a job" }
       return "Over-assigned by \(Money.string(cents: -left)) — move money to cover it"
     }
   }
@@ -134,12 +138,33 @@ public struct LensToggle: View {
   }
 
   public var body: some View {
-    Picker("Budget lens", selection: $lens) {
-      ForEach(BudgetLens.allCases, id: \.self) { lens in
-        Text(lensTitle(lens)).tag(lens)
+    HStack(spacing: 0) {
+      ForEach(BudgetLens.allCases, id: \.self) { option in
+        Button {
+          lens = option
+        } label: {
+          Text(lensTitle(option))
+            .font(.subheadline.bold())
+            .foregroundStyle(lens == option ? .white : .primary)
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 8)
+            .background(
+              RoundedRectangle(cornerRadius: 8)
+                .fill(lens == option ? Color.accentColor : Color.clear)
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityAddTraits(lens == option ? .isSelected : [])
+        .accessibilityLabel("Budget lens, \(lensTitle(option))")
       }
     }
-    .pickerStyle(.segmented)
+    .padding(2)
+    .background(
+      RoundedRectangle(cornerRadius: 10)
+        .fill(Color.secondary.opacity(0.15))
+    )
+    .accessibilityElement(children: .contain)
     .accessibilityLabel("Budget lens")
     .accessibilityHint(
       "Planned edits your goals, Spent shows actuals, Remaining shows what is left"
@@ -157,9 +182,10 @@ public struct LensToggle: View {
 
 // MARK: Progress bar
 
-/// Thin rounded progress bar with semantic tint. Respects Reduce Motion by
-/// rendering the final value without animation (callers animate with
-/// `withAnimation` only when motion is allowed).
+/// Thin rounded progress bar with semantic tint. Custom shapes (not
+/// `ProgressView`) so completed/remaining render identically on-device and
+/// in the CPU screenshot renderer, with no animation to gate for Reduce
+/// Motion (the value just renders).
 public struct BudgetProgressBar: View {
   public var progress: Double
   public var tint: Color
@@ -170,8 +196,20 @@ public struct BudgetProgressBar: View {
   }
 
   public var body: some View {
-    ProgressView(value: min(max(progress, 0), 1))
-      .tint(tint)
+    GeometryReader { proxy in
+      let clamped = min(max(progress, 0), 1)
+      ZStack(alignment: .leading) {
+        RoundedRectangle(cornerRadius: 3)
+          .fill(Color.secondary.opacity(0.2))
+          .frame(height: 6)
+        RoundedRectangle(cornerRadius: 3)
+          .fill(tint)
+          .frame(width: proxy.size.width * clamped, height: 6)
+      }
+      .frame(height: 6)
+    }
+    .frame(height: 6)
+    .accessibilityHidden(true)
   }
 }
 
