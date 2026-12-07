@@ -69,6 +69,8 @@ public struct BudgetHomeView: View {
   @State private var errorBannerDismissed = false
   @State private var showingAddIncome = false
   @State private var selectedExpectation: IncomeExpectation?
+  @State private var fundDetailCategory: BudgetCategory?
+  @State private var assignFundsAccount: Account?
 
   public init(store: BudgetStore, outbox: OutboxStore) {
     self.store = store
@@ -98,6 +100,7 @@ public struct BudgetHomeView: View {
               groupCard(group)
             }
           }
+          balancerSection
         }
         .padding()
       }
@@ -112,7 +115,155 @@ public struct BudgetHomeView: View {
       .sheet(item: $coveringCategory) { category in
         MoveMoneySheet(store: store, target: category)
       }
+      .sheet(item: $fundDetailCategory) { category in
+        FundDetailsSheet(store: store, categoryID: category.id)
+      }
+      .sheet(item: $assignFundsAccount) { account in
+        AssignFundsSheet(store: store, accountID: account.id)
+      }
     }
+  }
+
+  // MARK: Account balancer (plan 06 Part C).
+
+  /// Derived balancer (no new server state): step banner while funds lack
+  /// homes, per-account Difference cards, balanced success state. Hidden
+  /// entirely while no funds exist (ordinary months stay quiet).
+  @ViewBuilder
+  private var balancerSection: some View {
+    if !store.liveFunds.isEmpty {
+      let unassigned = store.unassignedFunds
+      let accounts = store.balancerAccounts
+      let allBalanced = unassigned.isEmpty
+        && accounts.allSatisfy { store.difference(accountID: $0.id) == 0 }
+      VStack(alignment: .leading, spacing: 12) {
+        if unassigned.isEmpty {
+          Label(
+            allBalanced
+              ? "Balanced — every fund has a home and every account reconciles."
+              : "Every fund has a home — now match the account balances below.",
+            systemImage: allBalanced ? "checkmark.circle" : "info.circle"
+          )
+          .font(.footnote)
+          .foregroundStyle(allBalanced ? .green : .secondary)
+        } else {
+          VStack(alignment: .leading, spacing: 4) {
+            Label(
+              "\(unassigned.count) fund\(unassigned.count == 1 ? "" : "s") left to assign",
+              systemImage: "tray.and.arrow.down"
+            )
+            .font(.subheadline.bold())
+            .foregroundStyle(.orange)
+            Text(
+              "Each fund should represent real money saved in bank accounts — assign each fund to the account where it's located! (\(unassigned.map(\.category.name).joined(separator: ", ")))"
+            )
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+          }
+          .accessibilityLabel(
+            "\(unassigned.count) funds left to assign: \(unassigned.map(\.category.name).joined(separator: ", "))"
+          )
+        }
+        ForEach(accounts) { account in
+          balancerCard(account)
+        }
+      }
+      .padding()
+      .background(
+        RoundedRectangle(cornerRadius: 12)
+          .fill(Color.secondary.opacity(0.12))
+      )
+    }
+  }
+
+  private func balancerCard(_ account: Account) -> some View {
+    let assigned = store.liveFunds.filter {
+      store.assignedAccountID(for: $0.state.id) == account.id
+    }
+    let assignedTotal = assigned.reduce(0) { $0 + $1.category.remaining }
+    let balance = store.currentBalance(accountID: account.id) ?? 0
+    let difference = balance - assignedTotal
+    return VStack(alignment: .leading, spacing: 8) {
+      HStack {
+        Text(account.nickname)
+          .font(.subheadline.bold())
+        if account.closedAt != nil {
+          Text("Closed")
+            .font(.caption2.bold())
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+              RoundedRectangle(cornerRadius: 6)
+                .fill(Color.secondary.opacity(0.2)))
+            .foregroundStyle(.secondary)
+        }
+        Spacer()
+        Text(Money.string(cents: balance))
+          .font(.subheadline)
+          .monospacedDigit()
+          .foregroundStyle(.secondary)
+      }
+      HStack {
+        Text("Difference")
+          .font(.footnote.bold())
+        Spacer()
+        Text(Money.string(cents: difference))
+          .font(.footnote.bold())
+          .monospacedDigit()
+          .foregroundStyle(difference == 0 ? .green : .orange)
+      }
+      .accessibilityLabel(
+        "\(account.nickname) difference, \(Money.string(cents: difference))")
+      Text(
+        difference == 0
+          ? "This account holds exactly its assigned funds."
+          : difference > 0
+            ? "\(Money.string(cents: difference)) in this account isn't assigned to a fund yet."
+            : "\(Money.string(cents: -difference)) over-assigned — the funds expect more than this account holds."
+      )
+      .font(.caption)
+      .foregroundStyle(.secondary)
+      VStack(alignment: .leading, spacing: 4) {
+        Text("Total Funds Balance: \(Money.string(cents: assignedTotal))")
+          .font(.caption.bold())
+          .foregroundStyle(.secondary)
+        ForEach(assigned, id: \.state.id) { entry in
+          HStack {
+            Button { fundDetailCategory = entry.category } label: {
+              Text(entry.category.name)
+                .font(.caption)
+                .foregroundStyle(.primary)
+            }
+            .buttonStyle(.plain)
+            Spacer()
+            Text(Money.string(cents: entry.category.remaining))
+              .font(.caption)
+              .monospacedDigit()
+              .foregroundStyle(.secondary)
+            Button {
+              store.unassignFund(entry.state.id)
+            } label: {
+              Image(systemName: "xmark.circle")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Unassign \(entry.category.name) from \(account.nickname)")
+          }
+        }
+      }
+      Button { assignFundsAccount = account } label: {
+        Label("Assign Funds", systemImage: "tray.and.arrow.down")
+          .font(.footnote.bold())
+      }
+      .buttonStyle(.plain)
+      .foregroundStyle(.green)
+    }
+    .padding()
+    .background(
+      RoundedRectangle(cornerRadius: 10)
+        .fill(Color.secondary.opacity(0.08))
+    )
   }
 
   // MARK: Hero banner — the zero-based answer: plannedIncome - totalPlanned.
@@ -475,14 +626,25 @@ public struct BudgetHomeView: View {
 
   /// Income rows (plan 05) show received wording and no assign affordance
   /// (income planned lives on expectations); expense rows keep the
-  /// spent/remaining lens with inline assign/cover.
+  /// spent/remaining lens with inline assign/cover, plus a Fund pill
+  /// (plan 06) opening Fund Details.
   private func categoryRow(_ category: BudgetCategory, income: Bool = false) -> some View {
     let progress = category.planned > 0 ? Double(category.spent) / Double(category.planned) : 0
     return VStack(alignment: .leading, spacing: 6) {
       HStack {
         VStack(alignment: .leading, spacing: 2) {
-          Text(category.name)
-            .font(.subheadline)
+          HStack(spacing: 6) {
+            Text(category.name)
+              .font(.subheadline)
+            if !income, let fund = store.fundState(for: category.id), fund.isAlive {
+              if fund.isFavorite {
+                Image(systemName: "star.fill")
+                  .font(.caption2)
+                  .foregroundStyle(.yellow)
+                  .accessibilityLabel("Favorite fund")
+              }
+            }
+          }
           if income {
             Text("received \(Money.string(cents: category.spent))")
               .font(.caption)
@@ -496,6 +658,9 @@ public struct BudgetHomeView: View {
           }
         }
         Spacer()
+        if !income {
+          fundPill(for: category)
+        }
         if income {
           Text(Money.string(cents: category.spent))
             .font(.subheadline.bold())
@@ -528,6 +693,26 @@ public struct BudgetHomeView: View {
     }
     .padding(.horizontal)
     .padding(.vertical, 8)
+  }
+
+  /// Fund pill (plan 06): green while flagged (opens Fund Details), quiet
+  /// outline otherwise (opens the same sheet to make it a fund).
+  private func fundPill(for category: BudgetCategory) -> some View {
+    let isLive = store.fundState(for: category.id)?.isAlive == true
+    return Button { fundDetailCategory = category } label: {
+      Text("Fund")
+        .font(.caption.bold())
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
+        .background(
+          RoundedRectangle(cornerRadius: 8)
+            .fill(isLive ? Color.green.opacity(0.2) : Color.secondary.opacity(0.12))
+        )
+        .foregroundStyle(isLive ? .green : .secondary)
+    }
+    .buttonStyle(.plain)
+    .accessibilityLabel(
+      isLive ? "Fund details for \(category.name)" : "Make \(category.name) a fund")
   }
 
   // MARK: Empty state.
@@ -1006,6 +1191,249 @@ struct IncomeDetailSheet: View {
         .accessibilityLabel("Left to receive, \(Money.string(cents: remaining))")
       }
     }
+  }
+}
+
+/// Fund Details sheet (plan 06 §2.3): Current Balance (derived), Target
+/// Amount, Due Date, Favorite toggle, fund explainer with the make-a-fund
+/// CTA. Save writes one `fund` row; unmaking keeps history.
+struct FundDetailsSheet: View {
+  @ObservedObject var store: BudgetStore
+  let categoryID: UUID
+  @Environment(\.dismiss) private var dismiss
+  @State private var isFund = false
+  @State private var target = ""
+  @State private var hasDueDate = false
+  @State private var dueDate = Date()
+  @State private var isFavorite = false
+  @State private var didLoad = false
+
+  private var category: BudgetCategory? {
+    store.month.groups.flatMap(\.categories).first(where: { $0.id == categoryID })
+  }
+
+  private var targetCents: Int?? {
+    let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)
+    if trimmed.isEmpty { return .some(nil) }
+    guard let cents = centsFromDollars(trimmed), cents >= 0 else { return nil }
+    return .some(cents)
+  }
+
+  var body: some View {
+    NavigationStack {
+      Group {
+        if let category {
+          fundForm(category)
+        } else {
+          Text("This budget item no longer exists.")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+      }
+      .navigationTitle(category?.name ?? "Fund")
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Cancel") { dismiss() }
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Save") {
+            guard let parsed = targetCents else { return }
+            store.setFundState(
+              categoryID: categoryID, isFund: isFund, targetAmount: parsed,
+              dueDate: hasDueDate ? dueDate : nil, isFavorite: isFavorite)
+            dismiss()
+          }
+          .disabled(targetCents == nil)
+        }
+      }
+      .onAppear {
+        guard !didLoad else { return }
+        didLoad = true
+        if let existing = store.fundState(for: categoryID) {
+          isFund = existing.isFund
+          target = existing.targetAmount.map { dollarsText(cents: $0) } ?? ""
+          hasDueDate = existing.dueDate != nil
+          dueDate = existing.dueDate ?? Date()
+          isFavorite = existing.isFavorite
+        }
+      }
+    }
+  }
+
+  private func fundForm(_ category: BudgetCategory) -> some View {
+    let balance = category.remaining
+    return Form {
+      Section {
+        Toggle("Fund", isOn: $isFund)
+        if !isFund {
+          Text(
+            "Funds are for saving toward expenses — a bill due in three months, plan a little each month, have the full amount by then. Leftover carries month-to-month. Turn this on to track Current vs Target here and assign its money to an account in the balancer."
+          )
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+        }
+      }
+      Section("Current Balance") {
+        HStack {
+          Text("In this fund now")
+          Spacer()
+          Text(Money.string(cents: balance))
+            .font(.headline)
+            .monospacedDigit()
+            .foregroundStyle(balance < 0 ? .red : .primary)
+        }
+        .accessibilityLabel(
+          "Current balance, \(Money.string(cents: balance))")
+      }
+      Section("Target Amount") {
+        TextField("No target", text: $target)
+          .decimalKeyboard()
+        Text("The total to save (soft progress display — envelope math stays authoritative).")
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      }
+      Section("Due Date") {
+        Toggle("Has due date", isOn: $hasDueDate)
+        if hasDueDate {
+          DatePicker("Due", selection: $dueDate, displayedComponents: .date)
+        }
+      }
+      Section {
+        Toggle("Favorite", isOn: $isFavorite)
+      }
+    }
+  }
+}
+
+/// Assign Funds sheet (plan 06 §2.4): account header with balance,
+/// multi-select checkboxes over the fund list + Select All (checks every
+/// unassigned fund). Save disabled until ≥1 selected; one atomic write.
+struct AssignFundsSheet: View {
+  @ObservedObject var store: BudgetStore
+  let accountID: UUID
+  @Environment(\.dismiss) private var dismiss
+  @State private var selection = Set<UUID>()
+  @State private var didLoad = false
+
+  private var account: Account? { store.account(id: accountID) }
+
+  private var unassignedIDs: Set<UUID> {
+    Set(store.unassignedFunds.map(\.state.id))
+  }
+
+  var body: some View {
+    NavigationStack {
+      Group {
+        if let account {
+          assignForm(account)
+        } else {
+          Text("This account no longer exists.")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+      }
+      .navigationTitle("Assign Funds")
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Cancel") { dismiss() }
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Save") {
+            if store.setAssignedFunds(accountID: accountID, fundIDs: Array(selection)) {
+              dismiss()
+            }
+          }
+          .disabled(selection.isEmpty)
+        }
+      }
+      .onAppear {
+        guard !didLoad else { return }
+        didLoad = true
+        selection = Set(store.liveFunds.filter {
+          store.assignedAccountID(for: $0.state.id) == accountID
+        }.map(\.state.id))
+      }
+    }
+  }
+
+  private func assignForm(_ account: Account) -> some View {
+    let balance = store.currentBalance(accountID: account.id) ?? 0
+    return Form {
+      Section {
+        HStack {
+          VStack(alignment: .leading, spacing: 2) {
+            Text(account.nickname)
+              .font(.headline)
+            Text("Assign Funds to")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+          }
+          Spacer()
+          Text(Money.string(cents: balance))
+            .font(.headline)
+            .monospacedDigit()
+        }
+        .accessibilityLabel(
+          "Assign funds to \(account.nickname), balance \(Money.string(cents: balance))")
+      }
+      Section {
+        HStack {
+          Spacer()
+          Button("Select All") { selection.formUnion(unassignedIDs) }
+            .font(.footnote.bold())
+            .disabled(unassignedIDs.isEmpty)
+        }
+        if store.liveFunds.isEmpty {
+          Text("No funds yet — flag a budget item as a fund first.")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+        ForEach(store.liveFunds, id: \.state.id) { entry in
+          let location = store.assignedAccountID(for: entry.state.id)
+          Button {
+            if selection.contains(entry.state.id) {
+              selection.remove(entry.state.id)
+            } else {
+              selection.insert(entry.state.id)
+            }
+          } label: {
+            HStack {
+              Image(
+                systemName: selection.contains(entry.state.id)
+                  ? "checkmark.square.fill" : "square")
+                .foregroundStyle(
+                  selection.contains(entry.state.id) ? .green : .secondary)
+              VStack(alignment: .leading, spacing: 1) {
+                Text(entry.category.name)
+                  .font(.subheadline)
+                  .foregroundStyle(.primary)
+                Text(locationCaption(location))
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+              }
+              Spacer()
+              Text(Money.string(cents: entry.category.remaining))
+                .font(.subheadline)
+                .monospacedDigit()
+                .foregroundStyle(.primary)
+            }
+            .padding(.vertical, 4)
+            .contentShape(Rectangle())
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel(
+            "\(entry.category.name), \(locationCaption(location)), \(selection.contains(entry.state.id) ? "selected" : "not selected")"
+          )
+        }
+      }
+    }
+  }
+
+  private func locationCaption(_ location: UUID?) -> String {
+    guard let location,
+      let name = store.account(id: location)?.nickname
+    else { return "Unassigned" }
+    return location == accountID ? "Here" : "In \(name)"
   }
 }
 
