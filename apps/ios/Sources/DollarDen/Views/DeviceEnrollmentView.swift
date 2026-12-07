@@ -1,4 +1,6 @@
 import CoreImage
+import CryptoKit
+import Foundation
 import SwiftUI
 #if canImport(UIKit)
   import UIKit
@@ -8,54 +10,58 @@ import SwiftUI
   private typealias PlatformImage = NSImage
 #endif
 
-/// Invite-code device enrollment: host shows a QR carrying the wrapped
-/// file key (ciphertext only — the shim relays it but cannot read it),
-/// and a joining device scans/enters the code to import the wrapped key.
+/// Invite-code device enrollment: the host shows a kc3 compact invite
+/// (`kc3.` + base64url payload carrying the household id + secret, no
+/// expiry) as a QR + copyable text, and a joining device pastes the code to
+/// adopt the household.
+///
+/// keep-cooking style: the QR is the only "login". The host code is
+/// tap-to-show ONLY (never auto-generated on appear); the joiner pastes a
+/// code, and joining a *different* household requires an explicit second-tap
+/// gate because the switch erases this device's local budget data.
 public struct DeviceEnrollmentView: View {
-  var fileID: String
+  /// Posted when a join succeeds; `userInfo["householdID"]` carries the new
+  /// household ID so the app root rebuilds stores for it. (SettingsView
+  /// has no ownership of stores, so a notification — not a binding — drives
+  /// the swap. `onJoin` closures are also supported for previews/tests.)
+  public static let didJoinNotification = Notification.Name("den.dollar.deviceDidJoin")
 
-  @State private var invite: E2EKeyManager.InviteCode?
+  /// Legacy file identifier (pre-kc3 hosts wrapped a per-file key). Kept so
+  /// existing call sites are unchanged; the kc3 host flow derives
+  /// everything from `HouseholdIdentity` and ignores it.
+  var fileID: String
+  var onJoin: ((String) -> Void)?
+
+  @State private var inviteText: String?
   @State private var qrImage: PlatformImage?
-  @State private var inviteCodeString: String?
   @State private var error: String?
   @State private var joinCode = ""
   @State private var joinMessage: String?
-  @State private var joinBlockedCode: String?
+  @State private var joinSucceeded = false
+  /// First-tap kc3 text for a *different* household: the Join button flips
+  /// to the explicit erase-and-switch gate until the code is edited (which
+  /// clears it) or tapped a second time (which proceeds).
+  @State private var pendingSwitchCode: String?
 
-  public init(fileID: String) { self.fileID = fileID }
+  public init(fileID: String) { self.fileID = fileID; self.onJoin = nil }
+  public init(fileID: String, onJoin: ((String) -> Void)?) {
+    self.fileID = fileID
+    self.onJoin = onJoin
+  }
 
   public var body: some View {
     Form {
       Section {
-        Text("Share Dollar Den with another device without ever showing it your money. The code carries only an encrypted key.")
+        Text("Link another one of your devices. The code holds the key to your budget — anyone who scans it can read everything. Only share it with a device you own.")
           .font(.footnote)
           .foregroundStyle(.secondary)
       }
       Section("Host a new device") {
-        Button("Generate invite code") {
-          do {
-            let fresh = try E2EKeyManager.makeInvite(fileID: fileID)
-            let payload = try JSONEncoder().encode(fresh)
-            invite = fresh
-            qrImage = renderQRImage(data: payload)
-            inviteCodeString = payload.base64EncodedString()
-            error = nil
-          } catch {
-            self.error = "Could not generate an invite on this device."
-          }
+        Button("Show invite code") {
+          generateInvite()
         }
-        if invite != nil {
-          // Re-rendered on a 15s tick so the 10-min TTL is enforced in UI:
-          // once expired the QR is replaced by an "expired" notice.
-          TimelineView(.periodic(from: Date(), by: 15)) { _ in
-            if let invite, !invite.isExpired {
-              qrSection(for: invite)
-            } else {
-              Text("Invite expired — generate a new code.")
-                .font(.footnote)
-                .foregroundStyle(.red)
-            }
-          }
+        if let text = inviteText {
+          qrSection(text: text)
         }
       }
       Section("Join with a code") {
@@ -63,21 +69,24 @@ public struct DeviceEnrollmentView: View {
           .neverAutocapitalize()
           .autocorrectionDisabled()
           .onChange(of: joinCode) { _, _ in
-            // Clear on ANY edit so stale invalid/expired/skeleton messages
-            // disappear while typing (and a blocked code unblocks for retry).
-            joinBlockedCode = nil
+            // Clear on ANY edit so stale messages disappear while typing
+            // and an armed household-switch gate disarms for retry.
+            pendingSwitchCode = nil
+            joinSucceeded = false
             joinMessage = nil
           }
-        Button("Join") {
+        Button {
           join()
+        } label: {
+          Text(
+            pendingSwitchCode != nil
+              ? "Join anyway — erase this device's data" : "Join")
         }
-        .disabled(
-          joinCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            || (joinBlockedCode != nil && joinCode == joinBlockedCode))
+        .disabled(joinCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         if let joinMessage {
           Text(joinMessage)
             .font(.footnote)
-            .foregroundStyle(.secondary)
+            .foregroundStyle(joinSucceeded ? .green : .secondary)
         }
       }
       if let error {
@@ -91,7 +100,7 @@ public struct DeviceEnrollmentView: View {
   }
 
   @ViewBuilder
-  private func qrSection(for invite: E2EKeyManager.InviteCode) -> some View {
+  private func qrSection(text bundle: String) -> some View {
     #if canImport(UIKit)
       if let qrImage {
         Image(uiImage: qrImage)
@@ -113,55 +122,176 @@ public struct DeviceEnrollmentView: View {
           .accessibilityLabel("Device invite QR code")
       }
     #endif
-    Text("Invite expires \(invite.expiresAt, style: .relative) — scan it soon.")
+    Text("Scan with your other device to join this household. The code never expires — hide it when done.")
       .font(.footnote)
       .foregroundStyle(.secondary)
-    if let inviteCodeString {
-      Text(inviteCodeString)
-        .font(.caption.monospaced())
-        .foregroundStyle(.secondary)
-        #if os(iOS)
-          .textSelection(.enabled)
-        #endif
-        .accessibilityLabel("Invite code text")
+    Text(bundle)
+      .font(.caption.monospaced())
+      .foregroundStyle(.secondary)
+      #if os(iOS)
+        .textSelection(.enabled)
+      #endif
+      .accessibilityLabel("Invite code text")
+  }
+
+  /// Short fingerprints for the out-of-band compare: `kid` + first 8 hex of
+  /// the household hash, for both the parsed invite and this device.
+  private func fingerprints(
+    inviteHouseholdId: String, inviteCode: Data
+  ) -> (invite: String, local: String) {
+    let inviteKid = HouseholdIdentity.kid(for: inviteCode)
+    let inviteHash8 = String(
+      HouseholdIdentity.householdHash(syncCode: inviteCode, householdId: inviteHouseholdId)
+        .prefix(8))
+    let invite = "\(inviteKid) · \(inviteHash8)"
+    var local = "none"
+    if let current = HouseholdIdentity.storedHouseholdId, !current.isEmpty,
+      let code = try? HouseholdIdentity.loadSyncCode(householdId: current)
+    {
+      let kid = HouseholdIdentity.kid(for: code)
+      let hash8 = String(
+        HouseholdIdentity.householdHash(syncCode: code, householdId: current).prefix(8))
+      local = "\(kid) · \(hash8)"
     }
+    return (invite, local)
   }
 
   private func join() {
-    let trimmed = joinCode.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty else { return }
-    guard let code = decodeInvite(trimmed) else {
-      joinBlockedCode = nil
-      joinMessage = "That code doesn't look like a Dollar Den invite. Paste the full code and try again."
+    guard !joinCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+    let candidate = joinCode
+    let parsed: (householdId: String, syncCode: Data, hint: String?)
+    do {
+      parsed = try E2EKeyManager.parseCompact(candidate)
+    } catch {
+      // Parse failure: the text is not an invite at all, or it looks like
+      // one but fails verification (mistyped/tampered).
+      pendingSwitchCode = nil
+      joinSucceeded = false
+      let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+      if trimmed.hasPrefix(E2EKeyManager.compactPrefix) {
+        joinMessage = "Code does not match — it was mistyped or tampered with."
+      } else {
+        joinMessage = "That text is not a Dollar Den invite."
+      }
       return
     }
-    if code.isExpired {
-      joinBlockedCode = nil
-      joinMessage = "That code expired — ask the host for a new one."
-      return
+    do {
+      let current = HouseholdIdentity.storedHouseholdId ?? ""
+      if !current.isEmpty, parsed.householdId != current, pendingSwitchCode != candidate {
+        // First tap for a different household: arm the explicit gate and
+        // stop before touching anything destructive. Show fingerprints so
+        // the user can compare out-of-band before the erase-and-switch tap.
+        let (invite, local) = fingerprints(
+          inviteHouseholdId: parsed.householdId, inviteCode: parsed.syncCode)
+        pendingSwitchCode = candidate
+        joinSucceeded = false
+        joinMessage =
+          "This code is for a different household. Compare out-of-band — invite \(invite) vs this device \(local) — then tap Join again to erase this device's local budget data and switch."
+        return
+      }
+      let oldID = HouseholdIdentity.storedHouseholdId
+      let newID = try HouseholdIdentity.acceptInvite(candidate)
+      if let old = oldID, old != newID {
+        wipeLocalData(forHousehold: old)
+      }
+      UserDefaults.standard.set(newID, forKey: "den.dollar.householdID")
+      NotificationCenter.default.post(
+        name: Self.didJoinNotification,
+        object: nil,
+        userInfo: ["householdID": newID])
+      onJoin?(newID)
+      pendingSwitchCode = nil
+      joinSucceeded = true
+      // A successful switch invalidates any displayed host invite.
+      inviteText = nil
+      qrImage = nil
+      error = nil
+      joinMessage =
+        "Device joined! This device now shares the household budget. If the budget looks empty, pull to refresh or tap Sync now — then restart the app."
+    } catch let keyError as E2EKeyManager.KeyError where keyError == .invalidInvite {
+      pendingSwitchCode = nil
+      joinSucceeded = false
+      joinMessage = "Code does not match — it was mistyped or tampered with."
+    } catch {
+      // Keychain/storage failure (locked Keychain, I/O): distinct from a
+      // parse failure — the code may be fine, the save failed.
+      pendingSwitchCode = nil
+      joinSucceeded = false
+      joinMessage = "Could not save the new household on this device. Try again."
     }
-    // Decoded and unexpired, but importing still needs the ephemeral X25519
-    // exchange bound to this device's public key — so stop here, honestly.
-    joinBlockedCode = joinCode
-    joinMessage =
-      "Code checks out, but device joining lands with the X25519 exchange (skeleton) — no key was imported."
   }
 
-  private func decodeInvite(_ text: String) -> E2EKeyManager.InviteCode? {
-    if let raw = text.data(using: .utf8),
-      let code = try? JSONDecoder().decode(E2EKeyManager.InviteCode.self, from: raw)
-    {
-      return code
+  /// Erase the OLD household's local data after a household switch: delete
+  /// its budget/outbox/deferred files (including `outbox.json.corrupt-*`
+  /// move-aside backups, matched by `outbox.json` prefix), its Keychain
+  /// secret + file key, and its v1 + v2 cursor/applied UserDefaults keys so
+  /// the next sync for that household starts clean. The new household's
+  /// stores are rebuilt
+  /// by the app root on `didJoinNotification`.
+  private func wipeLocalData(forHousehold oldID: String) {
+    // Derive the old v2 hash BEFORE deleting Keychain material.
+    var oldHash: String?
+    if let secret = try? HouseholdIdentity.loadSyncCode(householdId: oldID) {
+      oldHash = HouseholdIdentity.householdHash(syncCode: secret, householdId: oldID)
     }
-    if let data = Data(base64Encoded: text),
-      let code = try? JSONDecoder().decode(E2EKeyManager.InviteCode.self, from: data)
+    let directory = HouseholdPaths.directory(for: oldID)
+    if let files = try? FileManager.default.contentsOfDirectory(
+      at: directory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
     {
-      return code
+      for url in files
+      where url.lastPathComponent.hasPrefix("budget-")
+        || url.lastPathComponent.hasPrefix("outbox.json")
+        || url.lastPathComponent.hasPrefix("deferred-")
+      {
+        try? FileManager.default.removeItem(at: url)
+      }
     }
-    return nil
+    // Keychain: old household secret + file key.
+    E2EKeyManager.deleteFileKey(fileID: HouseholdIdentity.accountName(for: oldID))
+    E2EKeyManager.deleteFileKey(fileID: oldID)
+    // V1 cursors.
+    UserDefaults.standard.removeObject(forKey: SyncEngine.sinceKey(for: oldID))
+    UserDefaults.standard.removeObject(forKey: SyncEngine.merkleKey(for: oldID))
+    // V2 cursors/applied: per-hash keys — removable only when the hash was
+    // derivable before the Keychain delete. Otherwise they remain on disk
+    // (per-hash namespaced, never read again for this household).
+    if let oldHash {
+      UserDefaults.standard.removeObject(forKey: SyncEngine.v2SinceKey(for: oldHash))
+      UserDefaults.standard.removeObject(forKey: SyncEngine.v2SeqKey(for: oldHash))
+      UserDefaults.standard.removeObject(forKey: SyncEngine.v2AppliedKey(for: oldHash))
+    }
   }
 
-  /// Rendered ONCE per Generate tap; the body only reads the stored image.
+  /// Build the kc3 compact export for the host (householdId + 32-byte
+  /// syncCode, `nil` hint for the built-in server) and render both the text
+  /// and the `CIQRCodeGenerator` image from the kc3 string bytes. kc3 codes
+  /// never expire, so there is no TTL tick and no fallback envelope.
+  private func generateInvite() {
+    do {
+      let householdId = try HouseholdIdentity.ensureIdentity()
+      UserDefaults.standard.set(householdId, forKey: "den.dollar.householdID")
+      let syncCode = try HouseholdIdentity.loadSyncCode(householdId: householdId)
+      // Align the file key FROM the syncCode (overwrite): the host seals
+      // with the file key, so it must equal the secret the invite carries.
+      // A Keychain failure propagates — no unusable invite is shown.
+      try E2EKeyManager.storeRawKey(syncCode, fileID: householdId)
+      let code = E2EKeyManager.exportCompact(
+        householdId: householdId, syncCode: syncCode, hint: nil)
+      guard !code.isEmpty, let payload = code.data(using: .utf8) else {
+        throw E2EKeyManager.KeyError.generationFailed
+      }
+      inviteText = code
+      qrImage = renderQRImage(data: payload)
+      self.error = nil
+    } catch {
+      // Never leave a stale invite visible after a failure.
+      inviteText = nil
+      qrImage = nil
+      self.error = "Could not generate an invite on this device."
+    }
+  }
+
+  /// Rendered ONCE per Show tap; the body only reads the stored image.
   private func renderQRImage(data payload: Data) -> PlatformImage? {
     guard let filter = CIFilter(name: "CIQRCodeGenerator") else { return nil }
     filter.setValue(payload, forKey: "inputMessage")

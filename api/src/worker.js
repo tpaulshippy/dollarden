@@ -24,6 +24,9 @@ import {
   tooManyRequests,
   verifyPassword,
 } from './auth.js';
+import { authenticateDevice } from './deviceAuth.js';
+import { enrollDevice, revokeDevice } from './devices.js';
+import { E2E_HASH_RE, validateE2EPushBatch } from './e2e.js';
 import { decodeSyncRequest, encodeSyncResponse } from './proto.js';
 import { emailGroupFor, getEmailStatus, handleEmailCron } from './email.js';
 import { resetGroup, syncMessages } from './sync.js';
@@ -40,6 +43,14 @@ export const VERSION = '0.1.0';
 // 20MB body caps (upstream defaults for file/blob uploads).
 const MAX_BODY_BYTES = 20 * 1024 * 1024;
 const MAX_JSON_BYTES = 1024 * 1024;
+
+// v2 envelope body cap (1 MiB, byte-based): PUT/DELETE reject a larger
+// declared Content-Length BEFORE authenticateDevice reads the body, then
+// re-check the actual byte length after reading (a lying header must not
+// slip a huge body through).
+const E2E_MAX_BODY_BYTES = 1_048_576;
+// D1 batch chunk size for v2 envelope upserts (matches sync.js).
+const E2E_UPSERT_CHUNK = 100;
 
 const metrics = {
   startTime: Date.now(),
@@ -907,6 +918,170 @@ async function handleEmailOptIn(req, env) {
   return ok(await getEmailStatus(env.DB, fileId));
 }
 
+// --- /v2/* (blind E2E sync + Ed25519 device enrollment, additive) ---
+//
+// The server is blind: envelopes are opaque (header JSON + nonce +
+// ciphertext). Reads are open (the 64-hex household hash is the capability);
+// writes require a device signature. Existing /sync/* + /account/* + /email/*
+// routes are untouched for web-client compat.
+
+// Declared-length pre-check for v2 write handlers: reject an oversized
+// Content-Length with 413 BEFORE authenticateDevice reads the body. An
+// unparseable header is ignored here -- the post-read byte check below
+// measures the truth (a lying header must not slip a huge body through).
+function e2eDeclaredTooLarge(req) {
+  const declared = req.headers.get('content-length');
+  if (declared == null) return false;
+  const n = Number(declared);
+  return Number.isFinite(n) && n > E2E_MAX_BODY_BYTES;
+}
+
+async function handleE2EGet(req, env, hash) {
+  const url = new URL(req.url);
+  const afterSeqRaw = url.searchParams.get('afterSeq');
+  const limitRaw = url.searchParams.get('limit');
+  let limit = 500;
+  if (limitRaw !== null) {
+    if (!/^[0-9]+$/.test(limitRaw)) return err('invalid-limit', 400);
+    limit = Number(limitRaw);
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      return err('invalid-limit', 400);
+    }
+    if (limit > 1000) limit = 1000;
+  }
+  let rows;
+  // Seq cursor requested (null when the legacy `since` path runs): echoed
+  // back as lastSeq on an empty page so the client keeps its cursor instead
+  // of rewinding to 0 and re-downloading the bucket.
+  let afterSeq = null;
+  if (afterSeqRaw !== null) {
+    // Seq cursor path: paginate by SQLite rowid (no schema change). When
+    // both are present afterSeq wins and `since` is ignored.
+    if (!/^[0-9]+$/.test(afterSeqRaw)) return err('invalid-afterSeq', 400);
+    afterSeq = Number(afterSeqRaw);
+    if (!Number.isSafeInteger(afterSeq)) return err('invalid-afterSeq', 400);
+    rows =
+      (
+        await env.DB.prepare(
+          `SELECT rowid, header, nonce, ciphertext FROM e2e_envelopes
+           WHERE household_hash = ? AND rowid > ? ORDER BY rowid ASC LIMIT ?`,
+        )
+          .bind(hash, afterSeq, limit)
+          .all()
+      ).results ?? [];
+  } else {
+    // Legacy cursor path: envelopes with updatedAt > since, ordered.
+    const since = url.searchParams.get('since');
+    if (since !== null && Number.isNaN(Date.parse(since))) {
+      return err('invalid-since', 400);
+    }
+    rows =
+      (
+        await env.DB.prepare(
+          since === null
+            ? `SELECT rowid, header, nonce, ciphertext FROM e2e_envelopes
+               WHERE household_hash = ? ORDER BY rowid ASC LIMIT ?`
+            : `SELECT rowid, header, nonce, ciphertext FROM e2e_envelopes
+               WHERE household_hash = ? AND updated_at > ?
+               ORDER BY rowid ASC LIMIT ?`,
+        )
+          .bind(...(since === null ? [hash, limit] : [hash, since, limit]))
+          .all()
+      ).results ?? [];
+  }
+  // Blind read: the 64-hex household hash is the capability (no logging of
+  // hashes, envelope bodies, or keys anywhere on this path). Rows arrive
+  // ORDER BY rowid ASC, so the last row carries the max rowid.
+  const envelopes = rows.map(r => ({
+    ...JSON.parse(r.header),
+    nonce: r.nonce,
+    ciphertext: r.ciphertext,
+  }));
+  return ok({
+    envelopes,
+    lastSeq: rows.length > 0 ? Number(rows[rows.length - 1].rowid) : (afterSeq ?? 0),
+    hasMore: rows.length === limit,
+  });
+}
+
+async function handleE2EPut(req, env, hash) {
+  if (e2eDeclaredTooLarge(req)) return err('batch-too-large', 413);
+  const auth = await authenticateDevice(req, env);
+  if (!auth) return err('unauthorized', 401);
+  const buf = new Uint8Array(await req.arrayBuffer());
+  if (buf.length > E2E_MAX_BODY_BYTES) return err('batch-too-large', 413);
+  let raw;
+  try {
+    raw = JSON.parse(new TextDecoder().decode(buf) || '[]');
+  } catch {
+    return err('invalid-payload');
+  }
+  let batch;
+  try {
+    batch = validateE2EPushBatch(hash, raw);
+  } catch (e) {
+    return err(e.message || 'invalid-envelope', e.status || 400);
+  }
+  // Atomic LWW upsert: one statement per envelope -- the WHERE guard keeps a
+  // strictly older write from clobbering a newer stored row even when two
+  // PUTs interleave (no read-then-write race). Guard-blocked statements
+  // report meta.changes === 0 and their ids are NOT stored (stale, lost).
+  const stmts = batch.map(item => {
+    const header = JSON.stringify({
+      v: item.v,
+      alg: item.alg,
+      kid: item.kid,
+      householdHash: item.householdHash,
+      id: item.id,
+      entity: item.entity,
+      updatedAt: item.updatedAt,
+      deviceId: item.deviceId,
+      deleted: item.deleted,
+    });
+    return env.DB.prepare(
+      `INSERT INTO e2e_envelopes
+         (household_hash, id, updated_at, device_id, deleted, header, nonce, ciphertext)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (household_hash, id) DO UPDATE SET
+         updated_at = excluded.updated_at, device_id = excluded.device_id,
+         deleted = excluded.deleted, header = excluded.header,
+         nonce = excluded.nonce, ciphertext = excluded.ciphertext
+       WHERE excluded.updated_at >= e2e_envelopes.updated_at`,
+    ).bind(
+      hash,
+      item.id,
+      item.updatedAt,
+      item.deviceId,
+      item.deleted ? 1 : 0,
+      header,
+      item.nonce,
+      item.ciphertext,
+    );
+  });
+  const stored = [];
+  for (let i = 0; i < stmts.length; i += E2E_UPSERT_CHUNK) {
+    const results = await env.DB.batch(stmts.slice(i, i + E2E_UPSERT_CHUNK));
+    results.forEach((r, j) => {
+      if ((r.meta?.changes ?? 0) === 1) stored.push(batch[i + j].id);
+    });
+  }
+  return ok({ stored });
+}
+
+async function handleE2EDelete(req, env, hash) {
+  if (e2eDeclaredTooLarge(req)) return err('body-too-large', 413);
+  const auth = await authenticateDevice(req, env);
+  if (!auth) return err('unauthorized', 401);
+  const buf = new Uint8Array(await req.arrayBuffer());
+  if (buf.length > E2E_MAX_BODY_BYTES) return err('body-too-large', 413);
+  const result = await env.DB.prepare(
+    'DELETE FROM e2e_envelopes WHERE household_hash = ?',
+  )
+    .bind(hash)
+    .run();
+  return ok({ wiped: Number(result.meta?.changes ?? 0) });
+}
+
 // --- health / metrics ---
 
 async function handleHealth() {
@@ -953,6 +1128,9 @@ const CORS_ALLOW_HEADERS = [
   'X-ACTUAL-GROUP-ID',
   'X-ACTUAL-ENCRYPT-META',
   'X-ACTUAL-FORMAT',
+  'X-DEVICE-ID',
+  'X-DEVICE-TS',
+  'X-DEVICE-SIG',
 ].join(', ');
 
 function withCors(res) {
@@ -967,7 +1145,7 @@ function corsPreflight() {
     status: 204,
     headers: {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': CORS_ALLOW_HEADERS,
       'Access-Control-Max-Age': '86400',
     },
@@ -1015,6 +1193,48 @@ export async function handleRequest(req, env) {
 
   const handler = routes.get(`${method} ${path}`);
   if (!handler) {
+    // Additive v2 routes (blind E2E sync + device enrollment). Param
+    // segments need prefix matching the exact Map above cannot express.
+    if (method === 'POST' && path === '/v2/devices') {
+      try {
+        return withCors(await enrollDevice(req, env));
+      } catch (e) {
+        console.log('Unhandled worker error', e);
+        return withCors(json({ status: 'error', reason: 'internal-error' }, 500));
+      }
+    }
+    const revokeMatch = /^\/v2\/devices\/([^/]+)\/revoke$/.exec(path);
+    if (revokeMatch) {
+      if (method !== 'POST') {
+        return err('method-not-allowed', 405);
+      }
+      try {
+        return withCors(await revokeDevice(req, env, revokeMatch[1]));
+      } catch (e) {
+        console.log('Unhandled worker error', e);
+        return withCors(json({ status: 'error', reason: 'internal-error' }, 500));
+      }
+    }
+    const syncMatch = /^\/v2\/sync\/([^/]+)$/.exec(path);
+    if (syncMatch) {
+      const hash = syncMatch[1];
+      const allowed =
+        (method === 'GET' || method === 'PUT' || method === 'DELETE');
+      if (!allowed) {
+        return err('method-not-allowed', 405);
+      }
+      if (!E2E_HASH_RE.test(hash)) {
+        return err('invalid-household-hash', 400);
+      }
+      try {
+        if (method === 'GET') return withCors(await handleE2EGet(req, env, hash));
+        if (method === 'PUT') return withCors(await handleE2EPut(req, env, hash));
+        return withCors(await handleE2EDelete(req, env, hash));
+      } catch (e) {
+        console.log('Unhandled worker error', e);
+        return withCors(json({ status: 'error', reason: 'internal-error' }, 500));
+      }
+    }
     const pathExists = [...routes.keys()].some(k => k.split(' ')[1] === path);
     return err(
       pathExists ? 'method-not-allowed' : 'not-found',

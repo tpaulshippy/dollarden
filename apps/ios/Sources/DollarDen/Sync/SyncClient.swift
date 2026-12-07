@@ -54,6 +54,7 @@ public struct SyncClient {
 
   public enum SyncError: Error {
     case missingToken
+    case missingIdentity
     case http(Int)
     case clockDrift
     /// A `messages` entry was not valid base64. The offending string is kept
@@ -134,5 +135,214 @@ public struct SyncClient {
       throw SyncError.http(http.statusCode)
     }
     return try Self.decodeResponse(from: data)
+  }
+
+  // MARK: - Blind v2 transport (E2E envelopes)
+
+  /// One blind envelope: `{v:1, alg:"ChaChaPoly-256", kid, householdHash,
+  /// id:uuid-string, entity:"outbox", updatedAt:ISO8601-with-fractional,
+  /// deviceId:uuid-string, deleted:false, nonce:b64-12B, ciphertext:b64-ct+tag}`.
+  public struct E2EEnvelope: Codable, Equatable {
+    public var v: Int
+    public var alg: String
+    public var kid: String
+    public var householdHash: String
+    public var id: String
+    public var entity: String
+    public var updatedAt: String
+    public var deviceId: String
+    public var deleted: Bool
+    public var nonce: String
+    public var ciphertext: String
+
+    public init(
+      v: Int = 1, alg: String = "ChaChaPoly-256", kid: String, householdHash: String,
+      id: String, entity: String = "outbox", updatedAt: String, deviceId: String,
+      deleted: Bool = false, nonce: String, ciphertext: String
+    ) {
+      self.v = v
+      self.alg = alg
+      self.kid = kid
+      self.householdHash = householdHash
+      self.id = id
+      self.entity = entity
+      self.updatedAt = updatedAt
+      self.deviceId = deviceId
+      self.deleted = deleted
+      self.nonce = nonce
+      self.ciphertext = ciphertext
+    }
+  }
+
+  /// Worker `ok()` wrapper for PUT: `{status, data:{stored:[ids]}}`.
+  public struct E2EPushWrapper: Decodable {
+    public var status: String
+    public var data: E2EPushData
+  }
+
+  public struct E2EPushData: Decodable {
+    public var stored: [String]
+  }
+
+  /// Decode a PUT response body into the stored ids.
+  public static func decodePushResponse(from data: Data) throws -> [String] {
+    do {
+      return try JSONDecoder().decode(E2EPushWrapper.self, from: data).data.stored
+    } catch {
+      throw SyncError.decode(error)
+    }
+  }
+
+  /// Decode a GET response body (worker `ok()` wrapper
+  /// `{status,data:{envelopes,lastSeq,hasMore}}`) into its parts.
+  /// Shape mismatches surface as `SyncError.decode` (underlying kept).
+  public struct E2EListData: Decodable {
+    public var envelopes: [E2EEnvelope]
+    public var lastSeq: Int64
+    public var hasMore: Bool
+  }
+
+  public struct E2EListWrapper: Decodable {
+    public var status: String
+    public var data: E2EListData
+  }
+
+  public struct E2EListResult: Equatable {
+    public var envelopes: [E2EEnvelope]
+    public var lastSeq: Int64
+    public var hasMore: Bool
+
+    public init(envelopes: [E2EEnvelope], lastSeq: Int64, hasMore: Bool) {
+      self.envelopes = envelopes
+      self.lastSeq = lastSeq
+      self.hasMore = hasMore
+    }
+  }
+
+  public static func decodeListResponse(from data: Data) throws -> E2EListResult {
+    do {
+      let wrapper = try JSONDecoder().decode(E2EListWrapper.self, from: data)
+      return E2EListResult(
+        envelopes: wrapper.data.envelopes, lastSeq: wrapper.data.lastSeq,
+        hasMore: wrapper.data.hasMore)
+    } catch {
+      throw SyncError.decode(error)
+    }
+  }
+
+  /// Signed path for device auth: the worker verifies the routed path, so
+  /// strip ONE leading `/api` segment (production base `.../api`) before
+  /// signing. Paths without the prefix — and any second `/api` — are kept.
+  public static func signedPath(for url: URL) -> String {
+    var path = url.path
+    if path == "/api" {
+      path = "/"
+    } else if path.hasPrefix("/api/") {
+      path = String(path.dropFirst("/api".count))
+    }
+    var pathAndQuery = path
+    if let query = url.query, !query.isEmpty { pathAndQuery += "?\(query)" }
+    return pathAndQuery
+  }
+
+  private func deviceHeaders(
+    method: String, url: URL, ts: String, body: Data, device: DeviceAuth.Credentials
+  ) throws -> (pathAndQuery: String, signature: String) {
+    let pathAndQuery = Self.signedPath(for: url)
+    let canonical = DeviceAuth.canonicalString(
+      method: method, pathAndQuery: pathAndQuery, ts: ts, body: body)
+    let sig = try device.privateKey.signature(for: Data(canonical.utf8))
+    return (pathAndQuery, Data(sig).base64EncodedString())
+  }
+
+  private func resolveDevice(_ device: DeviceAuth.Credentials?) throws -> DeviceAuth.Credentials {
+    if let device { return device }
+    do {
+      return try DeviceAuth.loadCredentials()
+    } catch {
+      throw SyncError.missingIdentity
+    }
+  }
+
+  /// GET `{baseURL}/v2/sync/:hash?since=ISO&afterSeq=N&limit=K` →
+  /// `(envelopes,lastSeq,hasMore)` from the worker `ok()` wrapper.
+  /// `afterSeq` present → rowid filter, else `since` (updatedAt) filter;
+  /// rows return in rowid ASC. `ts` stays UNIX millis on signed writes.
+  public func e2eList(
+    hash: String, since: String? = nil, afterSeq: Int64? = nil, limit: Int? = nil
+  ) async throws -> E2EListResult {
+    var url = baseURL.appendingPathComponent("v2/sync/\(hash)")
+    var items: [URLQueryItem] = []
+    if let since, !since.isEmpty {
+      items.append(URLQueryItem(name: "since", value: since))
+    }
+    if let afterSeq {
+      items.append(URLQueryItem(name: "afterSeq", value: String(afterSeq)))
+    }
+    if let limit {
+      items.append(URLQueryItem(name: "limit", value: String(limit)))
+    }
+    if !items.isEmpty {
+      var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
+      comps?.queryItems = items
+      if let withQuery = comps?.url { url = withQuery }
+    }
+    var request = URLRequest(url: url)
+    request.httpMethod = "GET"
+    let (data, response) = try await URLSession.shared.data(for: request)
+    guard let http = response as? HTTPURLResponse else {
+      throw SyncError.decode(URLError(.badServerResponse))
+    }
+    guard 200..<300 ~= http.statusCode else { throw SyncError.http(http.statusCode) }
+    return try Self.decodeListResponse(from: data)
+  }
+
+  /// PUT `{baseURL}/v2/sync/:hash` with JSON-array body (<=500 envelopes).
+  /// Returns the server-acknowledged `stored` ids from the `ok()` wrapper.
+  @discardableResult
+  public func e2ePush(
+    hash: String, envelopes: [E2EEnvelope], device: DeviceAuth.Credentials? = nil
+  ) async throws -> [String] {
+    let creds = try resolveDevice(device)
+    let url = baseURL.appendingPathComponent("v2/sync/\(hash)")
+    let body = try JSONEncoder().encode(envelopes)
+    let ts = String(Int(Date().timeIntervalSince1970 * 1000))
+    let (_, signature) = try deviceHeaders(
+      method: "PUT", url: url, ts: ts, body: body, device: creds)
+    var request = URLRequest(url: url)
+    request.httpMethod = "PUT"
+    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    request.setValue(creds.deviceId.uuidString, forHTTPHeaderField: "x-device-id")
+    request.setValue(ts, forHTTPHeaderField: "x-device-ts")
+    request.setValue(signature, forHTTPHeaderField: "x-device-sig")
+    request.httpBody = body
+    let (data, response) = try await URLSession.shared.data(for: request)
+    guard let http = response as? HTTPURLResponse else {
+      throw SyncError.decode(URLError(.badServerResponse))
+    }
+    guard 200..<300 ~= http.statusCode else { throw SyncError.http(http.statusCode) }
+    return try Self.decodePushResponse(from: data)
+  }
+
+  /// DELETE `{baseURL}/v2/sync/:hash` with device headers. The signed body
+  /// hash is over the empty body.
+  public func e2eWipe(
+    hash: String, device: DeviceAuth.Credentials? = nil
+  ) async throws {
+    let creds = try resolveDevice(device)
+    let url = baseURL.appendingPathComponent("v2/sync/\(hash)")
+    let body = Data()
+    let ts = String(Int(Date().timeIntervalSince1970 * 1000))
+    let (_, sig) = try deviceHeaders(method: "DELETE", url: url, ts: ts, body: body, device: creds)
+    var request = URLRequest(url: url)
+    request.httpMethod = "DELETE"
+    request.setValue(creds.deviceId.uuidString, forHTTPHeaderField: "x-device-id")
+    request.setValue(ts, forHTTPHeaderField: "x-device-ts")
+    request.setValue(sig, forHTTPHeaderField: "x-device-sig")
+    let (_, response) = try await URLSession.shared.data(for: request)
+    guard let http = response as? HTTPURLResponse else {
+      throw SyncError.decode(URLError(.badServerResponse))
+    }
+    guard 200..<300 ~= http.statusCode else { throw SyncError.http(http.statusCode) }
   }
 }

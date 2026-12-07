@@ -11,8 +11,9 @@ import Security
 ///   Secure Enclave: the Enclave cannot hold extractable symmetric keys,
 ///   so the raw key material lives in the Keychain.
 /// - The server only ever sees ciphertext + wrapped keys.
-/// - New devices join via a short-lived invite code / QR carrying the wrapped
-///   key; the shim relays the ciphertext without being able to read it.
+/// - New devices join via a kc3 compact invite (`kc3.` + base64url payload
+///   carrying the household secret + household id, no expiry) rendered as a
+///   QR; the shim relays only ciphertext and cannot read it.
 /// - Rotation keeps depth-1 versioning: `rotateFileKey(fileID:)` retains the
 ///   superseded key under a *distinct Keychain service*
 ///   (`"den.dollar.e2e.prev"`, `account == fileID`) and `open` tries the
@@ -27,6 +28,14 @@ public enum E2EKeyManager {
     case notFound
     case duplicate
     case keychain(OSStatus)
+    /// Compact invite payload is malformed or fails verification (bad prefix,
+    /// bad base64url alphabet, wrong version, bad framing, non-UTF8
+    /// hid/hint, or a hid that is not a UUID). Fail closed: the caller must
+    /// not store anything. kc3 invites carry no expiry and no integrity
+    /// tags — framing strictness is the check. (`kid`/`householdHash` are
+    /// derived separately by the caller via `HouseholdIdentity`, never
+    /// carried in the payload.)
+    case invalidInvite
   }
 
   private static let service = "den.dollar.e2e"
@@ -108,33 +117,160 @@ public enum E2EKeyManager {
     }
   }
 
-  // MARK: - Invite-code enrollment
+  // MARK: - Invite-code enrollment (kc3 compact, keep-cooking style)
 
-  /// Short-lived invite payload: the file key wrapped for one-time transfer.
-  /// Rendered as a QR code by `DeviceEnrollmentView`; expires after `ttl`.
-  public struct InviteCode: Codable, Equatable {
-    public var wrappedKey: Data  // base64 in JSON
-    public var fileID: String
-    public var expiresAt: Date
+  /// keep-cooking-style kc3 compact invite: no JSON, no legacy path.
+  ///
+  /// Payload bytes: `[0x03 version, hidLen u8 1–255, hid UTF-8, 32 raw sync
+  /// bytes, hintLen u8, hint UTF-8]`. `hintLen` 0 means absent — the host
+  /// exports with a `nil` hint for the built-in server. Text form is
+  /// `kc3.` + base64url-no-pad(payload): case-sensitive prefix, version
+  /// `0x03`, alphabet base64url with no `+/=`.
+  public static let compactPrefix = "kc3."
+  static let compactVersion: UInt8 = 0x03
 
-    public init(wrappedKey: Data, fileID: String, expiresAt: Date) {
-      self.wrappedKey = wrappedKey
-      self.fileID = fileID
-      self.expiresAt = expiresAt
+  /// Build a kc3 compact invite string. Pure: no Keychain I/O — the caller
+  /// passes the already-held `syncCode` (32 bytes) and `householdId`.
+  /// Returns `""` when the inputs cannot frame (empty/oversize hid, wrong
+  /// sync length, oversize hint); the caller surfaces a generate error.
+  public static func exportCompact(
+    householdId: String, syncCode: Data, hint: String? = nil
+  ) -> String {
+    let hid = Array(householdId.utf8)
+    guard !hid.isEmpty, hid.count <= 255, syncCode.count == 32 else { return "" }
+    let hintBytes: [UInt8]
+    if let hint, !hint.isEmpty {
+      hintBytes = Array(hint.utf8)
+      guard hintBytes.count <= 255 else { return "" }
+    } else {
+      hintBytes = []
     }
-
-    public var isExpired: Bool { Date() > expiresAt }
+    var payload = Data()
+    payload.append(compactVersion)
+    payload.append(UInt8(hid.count))
+    payload.append(contentsOf: hid)
+    payload.append(syncCode)
+    payload.append(UInt8(hintBytes.count))
+    payload.append(contentsOf: hintBytes)
+    return compactPrefix + base64URLUnpadded(payload)
   }
 
-  public static func makeInvite(fileID: String, ttl: TimeInterval = 10 * 60) throws -> InviteCode {
-    let key = try loadFileKey(fileID: fileID)
-    // Skeleton: wrap = seal of raw key bytes with itself-derived nonce context.
-    // A production build must use an ephemeral X25519 exchange so the invite
-    // is bound to the joining device's public key.
+  /// Parse + strictly verify a kc3 compact invite. Pure: no Keychain I/O.
+  ///
+  /// Strictness: strip ONLY outer ASCII whitespace (`space \t \n \r \f \v`);
+  /// interior whitespace/grouping fails (not in the base64url alphabet).
+  /// Exact framing: no trailing bytes, empty hid rejects, non-UUID hid
+  /// rejects, `hintLen` must match the remaining bytes. `kid` and
+  /// `householdHash` are NOT parsed or recomputed here — the caller derives
+  /// them from the returned parts via `HouseholdIdentity`.
+  public static func parseCompact(_ code: String) throws -> (
+    householdId: String, syncCode: Data, hint: String?
+  ) {
+    let trimmed = code.trimmingCharacters(in: Self.asciiWhitespace)
+    guard !trimmed.isEmpty else { throw KeyError.invalidInvite }
+    guard trimmed.hasPrefix(compactPrefix) else { throw KeyError.invalidInvite }
+    let b64 = String(trimmed.dropFirst(compactPrefix.count))
+    guard !b64.isEmpty, isBase64URLAlphabet(b64) else { throw KeyError.invalidInvite }
+    guard let payload = decodeBase64URLUnpadded(b64) else {
+      throw KeyError.invalidInvite
+    }
+    let bytes = [UInt8](payload)
+    guard bytes.count >= 1 + 1 + 1 + 32 + 1, bytes[0] == compactVersion else {
+      throw KeyError.invalidInvite
+    }
+    let hidLen = Int(bytes[1])
+    guard hidLen >= 1, bytes.count >= 2 + hidLen + 32 + 1 else {
+      throw KeyError.invalidInvite
+    }
+    let hidData = Data(bytes[2..<(2 + hidLen)])
+    guard let householdId = String(data: hidData, encoding: .utf8),
+      !householdId.isEmpty, UUID(uuidString: householdId) != nil
+    else {
+      throw KeyError.invalidInvite
+    }
+    let syncStart = 2 + hidLen
+    let syncCode = Data(bytes[syncStart..<(syncStart + 32)])
+    let hintLenOffset = syncStart + 32
+    let hintLen = Int(bytes[hintLenOffset])
+    guard bytes.count == hintLenOffset + 1 + hintLen else {
+      throw KeyError.invalidInvite
+    }
+    let hint: String?
+    if hintLen == 0 {
+      hint = nil
+    } else {
+      let hintData = Data(bytes[(hintLenOffset + 1)...])
+      guard let decoded = String(data: hintData, encoding: .utf8) else {
+        throw KeyError.invalidInvite
+      }
+      hint = decoded
+    }
+    return (householdId, syncCode, hint)
+  }
+
+  /// ASCII whitespace ONLY for outer invite trimming (`space \t \n \r \f
+  /// \v`). Anything else (e.g. non-breaking spaces) is interior content and
+  /// must fail, so `.whitespacesAndNewlines` is deliberately not used.
+  private static let asciiWhitespace = CharacterSet(charactersIn: " \t\n\r\u{0B}\u{0C}")
+
+  private static func isBase64URLAlphabet(_ s: String) -> Bool {
+    s.unicodeScalars.allSatisfy { scalar in
+      switch scalar.value {
+      case 0x41...0x5A, 0x61...0x7A, 0x30...0x39, 0x2D, 0x5F: return true  // A-Z a-z 0-9 - _
+      default: return false
+      }
+    }
+  }
+
+  static func base64URLUnpadded(_ data: Data) -> String {
+    data.base64EncodedString()
+      .replacingOccurrences(of: "+", with: "-")
+      .replacingOccurrences(of: "/", with: "_")
+      .replacingOccurrences(of: "=", with: "")
+  }
+
+  private static func decodeBase64URLUnpadded(_ s: String) -> Data? {
+    // Length % 4 == 1 can never be valid base64.
+    guard s.count % 4 != 1 else { return nil }
+    var b64 = s
+      .replacingOccurrences(of: "-", with: "+")
+      .replacingOccurrences(of: "_", with: "/")
+    let padding = (4 - b64.count % 4) % 4
+    b64 += String(repeating: "=", count: padding)
+    // No `.ignoreUnknownCharacters`: interior whitespace must fail (only
+    // outer ASCII whitespace was stripped).
+    return Data(base64Encoded: b64, options: [])
+  }
+  /// Idempotent store for join: update in place when the entry exists, add
+  /// only when absent — a failed write never leaves the account keyless
+  /// (no delete-then-add window). Unlike `store(key:fileID:)` (generate path,
+  /// duplicate-throws to prevent accidental overwrite), join explicitly
+  /// intends to replace. Used for both file keys and the household
+  /// `syncCode` (stored under `household.<householdId>` in the same service).
+  public static func storeRawKey(_ raw: Data, fileID: String) throws {
+    let query: [String: Any] = [
+      kSecClass as String: kSecClassGenericPassword,
+      kSecAttrService as String: service,
+      kSecAttrAccount as String: fileID,
+    ]
+    let updateStatus = SecItemUpdate(
+      query as CFDictionary, [kSecValueData as String: raw] as CFDictionary)
+    switch updateStatus {
+    case errSecSuccess:
+      return
+    case errSecItemNotFound:
+      try storeRaw(raw, fileID: fileID)
+    default:
+      throw mapStatus(updateStatus)
+    }
+  }
+
+  /// Idempotent import of a file key for join: updates in place when the
+  /// entry exists (via `storeRawKey`), adds only when absent — a failed
+  /// write never leaves the account keyless. Overwriting is explicit here.
+  public static func importFileKey(_ key: SymmetricKey, fileID: String) throws {
     let raw = key.withUnsafeBytes { Data($0) }
-    let wrapped = try ChaChaPoly.seal(raw, using: key).combined
-    return InviteCode(
-      wrappedKey: wrapped, fileID: fileID, expiresAt: Date().addingTimeInterval(ttl))
+    try storeRawKey(raw, fileID: fileID)
   }
 
   // MARK: - Private

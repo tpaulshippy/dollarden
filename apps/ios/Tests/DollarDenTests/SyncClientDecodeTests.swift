@@ -77,7 +77,7 @@ final class SyncClientDecodeTests: XCTestCase {
       SyncClient.isClockDrift(statusCode: 500, headers: [:], body: Data("boom".utf8)))
   }
 
-  func testEngineResumesPersistedCursor() throws {
+  func testEngineResumesPersistedCursor() async throws {
     let account = "test-\(UUID().uuidString)"
     let sinceKey = SyncEngine.sinceKey(for: account)
     let merkleKey = SyncEngine.merkleKey(for: account)
@@ -92,10 +92,13 @@ final class SyncClientDecodeTests: XCTestCase {
     let outbox = OutboxStore(directory: dir)
     let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
     // A fresh engine for the same account resumes instead of starting at 0.
-    let engine = SyncEngine(client: client, outbox: outbox, accountID: account)
-    XCTAssertEqual(engine.since, 123)
-    XCTAssertEqual(engine.merkleHead, "head-1")
-    XCTAssertFalse(engine.isSyncing)
+    let engine = await SyncEngine(client: client, outbox: outbox, accountID: account)
+    let since = await engine.since
+    XCTAssertEqual(since, 123)
+    let head = await engine.merkleHead
+    XCTAssertEqual(head, "head-1")
+    let syncing = await engine.isSyncing
+    XCTAssertFalse(syncing)
   }
 
   func testEngineCursorKeysAreAccountScoped() {

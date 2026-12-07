@@ -16,10 +16,14 @@ normalization stay in the client (plan.md §4).
 | `src/sync.js` | D1 port of `sync-simple.ts` (indexed SELECT-since + batched INSERTs) |
 | `src/email.js` | Phase 1.5 email-alert sync: regex parser engine (Fidelity first), Gmail fetch, stage → dedup → sync-insert, hourly cron fan-out |
 | `src/auth.js` | Salted SHA-256 passwords (WebCrypto) + HS256 JWT sessions |
+| `src/deviceAuth.js` | Ed25519 device signatures (WebCrypto) + millis skew + per-device ts replay guard |
+| `src/devices.js` | Device enrollment (atomic INSERT ... DO NOTHING) + signed self-revocation |
+| `src/e2e.js` | Blind envelope schema: strict b64, canonical millis `updatedAt`, batch cap |
 | `src/validation.js` | Port of `app-sync/validation.ts` + file/group id checks |
 | `src/merkle.js`, `src/timestamp.js`, `src/murmur.js` | Ports of the crdt trie/clock/hash (must match upstream bit-for-bit) |
 | `migrations/0001_init.sql` | D1 schema: `users, sessions, files, messages, merkle_nodes, server_prefs` |
 | `migrations/0002_email_sync.sql` | Phase 1.5 D1 schema: `email_parsers, email_transactions, email_transaction_flags, email_accounts` (mirrors upstream `spending.db`) + seeded Fidelity parsers |
+| `migrations/0003_e2e.sql` | Blind-sync D1 schema: `devices` (incl. `last_seen_ts` replay cursor) + `e2e_envelopes` |
 | `test/` | `node:test` suites (no dev dependencies) |
 | `wrangler.toml` | Worker config (D1 + R2 bindings) |
 
@@ -87,6 +91,11 @@ wrangler secret put GMAIL_API_TOKEN
 # Optional informational var (plain env, not secret):
 # wrangler deploy --var GMAIL_ADDRESS:"you@gmail.com"
 
+# 4c. Blind E2E sync (keep-cooking style): apply the third migration
+# (idempotent; safe to replay) for the `devices` + `e2e_envelopes` tables.
+wrangler d1 execute dollarden --file migrations/0003_e2e.sql
+wrangler d1 execute dollarden --remote --file migrations/0003_e2e.sql
+
 # 5. Sanity-check the bundle without uploading
 wrangler deploy --dry-run
 
@@ -148,7 +157,7 @@ wrangler secret put JWT_SECRET
 ```bash
 cd api
 
-# Unit + round-trip tests (zero deps, node >= 22): 119 tests, exit 0
+# Unit + round-trip tests (zero deps, node >= 22): 144 tests, exit 0
 node --test test/*.test.js
 
 # Wire-compat against the real @actual-app/crdt protobuf implementation
@@ -229,6 +238,25 @@ Deliberate limits:
 - **Aggregators are the follow-up, not this phase.** SimpleFIN/Enable Banking
   passthrough reuses the same stage → dedup → sync-insert pipeline when it
   lands; nothing in `email.js` assumes email-only envelopes.
+
+## Blind E2E sync + device enrollment (v2, additive)
+
+Keep-cooking-style opaque outbox sync for the Dollar Den budget client. The
+server is blind: it validates routing shape only, checks
+`householdHash === :hash`, and stores `(header, nonce, ciphertext)`. Reads
+are open (the 64-hex household hash is the capability); writes require an
+Ed25519 device signature (`x-device-id` / `x-device-ts` unix millis /
+`x-device-sig` over `METHOD\npath+query\nts\nhex(SHA256(body))`, 5-min skew,
+strictly increasing per-device ts as a replay guard). All
+`/sync/*` + `/account/*` + `/email/*` routes are untouched.
+
+| Route | Auth | What |
+|---|---|---|
+| `POST /v2/devices` | open | Enroll `{deviceId UUIDv4, publicKey b64-32B, displayName? ≤64}` → 201 / 200 idempotent / 409 key-mismatch / 410 revoked / 400 |
+| `POST /v2/devices/:id/revoke` | device sig | Self-revoke → 404 unknown / 401 bad sig / 403 cross-device / 200 |
+| `GET /v2/sync/:hash[?since=ISO][?afterSeq=N&limit=M]` | open | Envelopes (`ORDER BY rowid`, `limit` default 500 cap 1000): `since` and `afterSeq` are alternatives — `afterSeq` wins and `since` is ignored when `afterSeq` is present. `hasMore` continuation is only usable via `afterSeq` (resume with the returned `lastSeq`; a `since` scan has no stable cursor). An empty page returns `lastSeq` equal to the requested `afterSeq` (not 0) so the client keeps its cursor → `ok({envelopes, lastSeq, hasMore})` |
+| `PUT /v2/sync/:hash` | device sig | Batch ≤500, 1 MiB body cap, validate-first, atomic LWW per id (canonical millis `updatedAt`) → `ok({stored:[ids]})` |
+| `DELETE /v2/sync/:hash` | device sig | Wipe bucket → `ok({wiped:n})` |
 
 ## Free-tier budget notes
 
