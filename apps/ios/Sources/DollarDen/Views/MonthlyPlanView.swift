@@ -59,6 +59,8 @@ public struct MonthlyPlanView: View {
       .tabItem { Label("Budget", systemImage: "chart.pie") }
       TransactionsView(store: store)
         .tabItem { Label("Track", systemImage: "arrow.left.arrow.right") }
+      AccountListView(store: store)
+        .tabItem { Label("Accounts", systemImage: "banknote") }
       SettingsView(store: store, outbox: outbox, session: session)
         .tabItem { Label("Settings", systemImage: "gear") }
     }
