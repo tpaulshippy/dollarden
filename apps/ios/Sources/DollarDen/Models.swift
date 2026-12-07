@@ -735,27 +735,67 @@ public enum BudgetLens: String, Codable, CaseIterable {
   case planned, spent, remaining
 }
 
+/// One structure tombstone with its delete clock (plan 11 review P0-1):
+/// per-id clocks replace the union-only id sets, so a delete→restore→sync
+/// race converges (remove-wins when the restore page is newer) instead of
+/// flapping forever. Array-encoded (JSON-safe); decodes legacy bare-`[UUID]`
+/// payloads as infinitely-stale (`.distantPast`) marks.
+public struct TombstoneMark: Codable, Equatable, Hashable {
+  public var id: UUID
+  public var at: Date
+
+  public init(id: UUID, at: Date) {
+    self.id = id
+    self.at = at
+  }
+}
+
+extension KeyedDecodingContainer {
+  /// Decode new `[TombstoneMark]` or legacy `[UUID]` (stale by construction).
+  func decodeTombstoneMarks(forKey key: Key) throws -> [TombstoneMark] {
+    if let marks = try? decode([TombstoneMark].self, forKey: key) { return marks }
+    return try decodeIfPresent([UUID].self, forKey: key)?.map {
+      TombstoneMark(id: $0, at: .distantPast)
+    } ?? []
+  }
+}
+
 /// Whole-month structure payload (plan 11): group/category membership,
 /// names, order, planned amounts, and hidden flags in one LWW envelope.
 /// Rides the existing blind outbox/envelope pipeline as the `budget` entity
 /// (month-scoped, default routing — no new sync machinery, no Worker work).
 /// `spent` is NOT authoritative here: the adopter preserves local spent by
 /// id (event-sourced via transaction bumps), so a structure page can never
-/// refund or inflate actuals. Deletes converge via the tombstone id sets.
+/// refund or inflate actuals. Deletes converge via the per-id tombstone
+/// clocks (see `TombstoneMark`): newer pages merge by max clock, and a
+/// locally-held tombstone older than an adopted page that no longer carries
+/// it is dropped (the peer restored or never saw the delete — LWW).
 public struct MonthStructure: Codable, Equatable {
   public var groups: [CategoryGroup]
-  public var deletedGroupIDs: [UUID]
-  public var deletedCategoryIDs: [UUID]
+  public var deletedGroupIDs: [TombstoneMark]
+  public var deletedCategoryIDs: [TombstoneMark]
   public var updatedAt: Date
 
   public init(
-    groups: [CategoryGroup] = [], deletedGroupIDs: [UUID] = [],
-    deletedCategoryIDs: [UUID] = [], updatedAt: Date = Date()
+    groups: [CategoryGroup] = [], deletedGroupIDs: [TombstoneMark] = [],
+    deletedCategoryIDs: [TombstoneMark] = [], updatedAt: Date = Date()
   ) {
     self.groups = groups
     self.deletedGroupIDs = deletedGroupIDs
     self.deletedCategoryIDs = deletedCategoryIDs
     self.updatedAt = updatedAt
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case groups, deletedGroupIDs, deletedCategoryIDs, updatedAt
+  }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    groups = try c.decode([CategoryGroup].self, forKey: .groups)
+    deletedGroupIDs = try c.decodeTombstoneMarks(forKey: .deletedGroupIDs)
+    deletedCategoryIDs = try c.decodeTombstoneMarks(forKey: .deletedCategoryIDs)
+    updatedAt = try c.decode(Date.self, forKey: .updatedAt)
   }
 }
 

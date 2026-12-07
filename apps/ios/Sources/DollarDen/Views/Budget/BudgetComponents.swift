@@ -65,19 +65,27 @@ public struct LeftToAssignHero: View {
 
   public var body: some View {
     VStack(spacing: 4) {
-      Text("Left to Assign")
-        .font(.subheadline)
-        .foregroundStyle(.secondary)
-        .accessibilityAddTraits(.isHeader)
-      Text(Money.string(cents: left))
-        .font(.largeTitle.bold())
-        .monospacedDigit()
-        .foregroundStyle(heroColor)
-        .accessibilityLabel("Left to assign, \(Money.string(cents: left))")
-      Text(heroMessage)
-        .font(.footnote)
-        .foregroundStyle(.secondary)
-        .multilineTextAlignment(.center)
+      // The text stack combines into one announcement; the CTA button
+      // below stays a separate element so VoiceOver can activate it
+      // (a container-level `.combine` would swallow it).
+      VStack(spacing: 4) {
+        Text("Left to Assign")
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+          .accessibilityAddTraits(.isHeader)
+        Text(Money.string(cents: left))
+          .font(.largeTitle.bold())
+          .monospacedDigit()
+          .foregroundStyle(heroColor)
+          .accessibilityLabel("Left to assign, \(Money.string(cents: left))")
+        Text(heroMessage)
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+          .multilineTextAlignment(.center)
+      }
+      .accessibilityElement(children: .combine)
+      .accessibilityLabel(
+        "Left to assign, \(Money.string(cents: left)). \(heroMessage)")
       if state == .empty || state == .over {
         Button(state == .empty ? "Add planned income" : "Fix overspending") {
           if state == .empty { onAddIncome() } else { onFixOverspend() }
@@ -98,9 +106,6 @@ public struct LeftToAssignHero: View {
       RoundedRectangle(cornerRadius: 12)
         .fill(Color.secondary.opacity(0.12))
     )
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel(
-      "Left to assign, \(Money.string(cents: left)). \(heroMessage)")
   }
 
   private var heroColor: Color {

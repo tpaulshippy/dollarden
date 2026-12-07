@@ -265,6 +265,22 @@ final class MonthHistoryTests: XCTestCase {
     XCTAssertEqual(confirmed?.state, .open)
   }
 
+  func testRolloverPreservesHiddenFlag() async throws {
+    // Hidden is a visibility preference, not a balance (P1-3): rollover
+    // clones carry it so hidden rows stay hidden next month.
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (coordinator, foodID, _) = try await seedIncomeMonth(dir: dir)
+    _ = try await coordinator.edit("2026-12") { store in
+      store.setCategoryHidden(id: foodID, hidden: true)
+    }
+    let draft = try await coordinator.createNextMonth(from: "2026-12")
+    let draftFood = await draft.month.groups.flatMap(\.categories)
+      .first(where: { $0.id == foodID })!
+    XCTAssertTrue(draftFood.isHidden)
+    XCTAssertEqual(draftFood.spent, 0)
+  }
+
   func testCreateNextMonthMalformedSourceThrows() async throws {
     let dir = try makeTempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
@@ -333,9 +349,16 @@ final class MonthHistoryTests: XCTestCase {
       store.addTransaction(tx)
     }
     try await coordinator.close("2026-12")
+<<<<<<< HEAD
     // Locally immutable, remotely convergent (P1-5a): a strictly newer
     // remote version still converges the DATA (LWW), while the descriptor
     // stays closed and the gateway still rejects local edits.
+=======
+    // Remote month-scoped writes no-op into a closed month (plan 11 P0-2):
+    // the data does NOT converge while closed (the engine parks these
+    // envelopes in the deferred queue for a later reopen), the descriptor
+    // stays closed, and the gateway still rejects.
+>>>>>>> 35f6423fa (Address review on plan 11: per-id tombstone clocks, closed-month enforcement, LWW docs)
     let store = try await coordinator.open("2026-12")
     var newer = tx
     newer.amountCents = 200
@@ -344,7 +367,7 @@ final class MonthHistoryTests: XCTestCase {
       [("2026-12", .transaction(newer))], monthKey: "2026-12")
     let raceTxs = await store.transactions
     let kept = try XCTUnwrap(raceTxs.first(where: { $0.id == tx.id }))
-    XCTAssertEqual(kept.amountCents, 200)
+    XCTAssertEqual(kept.amountCents, 100)
     let descriptor = await coordinator.descriptor(for: "2026-12")
     XCTAssertEqual(descriptor?.state, .closed)
     do {
@@ -354,6 +377,13 @@ final class MonthHistoryTests: XCTestCase {
     } catch let error as MonthEditError {
       XCTAssertEqual(error, .monthClosed(monthKey: "2026-12"))
     }
+    // After reopen the parked write applies cleanly (nothing lost).
+    try await coordinator.reopen("2026-12", by: "device-1")
+    try await store.applyRemoteBatch(
+      [("2026-12", .transaction(newer))], monthKey: "2026-12")
+    let reopenedTxs = await store.transactions
+    let converged = try XCTUnwrap(reopenedTxs.first(where: { $0.id == tx.id }))
+    XCTAssertEqual(converged.amountCents, 200)
     // A stale remote version never resurrects through the tombstone path
     // either: delete holds against older-or-equal live versions.
   }

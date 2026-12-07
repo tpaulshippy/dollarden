@@ -255,13 +255,16 @@ final class BudgetStructureTests: XCTestCase {
     let giftsID = preDelete[0].categories[1].id
     _ = store.deleteCategory(id: giftsID)
 
-    // A remote payload that still carries the deleted row is filtered.
+    // A remote payload that still carries the deleted row is filtered when
+    // it also carries the delete clock (per-id tombstones, P0-1).
     // Payload reuses the pre-delete ids (merge-by-id).
+    let marks = store.deletedCategoryIDs.map { TombstoneMark(id: $0.key, at: $0.value) }
+    let v1 = store.structureVersion
     let payload = MonthStructure(
       groups: preDelete,
       deletedGroupIDs: [],
-      deletedCategoryIDs: [],
-      updatedAt: Date().addingTimeInterval(60))
+      deletedCategoryIDs: marks,
+      updatedAt: v1.addingTimeInterval(60))
     let adopted = store.applyStructurePayload(payload)
     XCTAssertTrue(adopted)
     let alive = store.month.groups.flatMap(\.categories).map(\.id)
@@ -273,7 +276,120 @@ final class BudgetStructureTests: XCTestCase {
     let foodCatIDs = afterAdopt.first(where: { $0.name == "Food" })?.categories.map(\.id) ?? []
     _ = store.deleteGroup(id: foodID)
     let deleted = store.deletedCategoryIDs
-    XCTAssertTrue(deleted.contains(where: { foodCatIDs.contains($0) }))
+    XCTAssertTrue(deleted.keys.contains(where: { foodCatIDs.contains($0) }))
+  }
+
+  func testStructureDeleteRestoreConvergesAcrossTwoStores() async throws {
+    // Delete → sync → restore → sync (P0-1): B adopts A's delete page
+    // (row filtered), then A's newer restore page (row back, tombstone
+    // dropped) — and B's rebroadcast carries no stale tombstone (no flap).
+    let dirA = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dirA) }
+    let dirB = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dirB) }
+    let (storeA, _) = try await seedStore(dir: dirA, month: seedMonth())
+    let (storeB, _) = try await seedStore(dir: dirB, month: seedMonth())
+    let giftsID = try XCTUnwrap(
+      storeA.month.groups.first?.categories.first(where: { $0.name == "Gifts" })?.id)
+
+    // A deletes; B adopts the delete page.
+    let removed = try XCTUnwrap(storeA.deleteCategory(id: giftsID))
+    let deletePage = MonthStructure(
+      groups: storeA.month.groups,
+      deletedGroupIDs: storeA.deletedGroupIDs.map { TombstoneMark(id: $0.key, at: $0.value) },
+      deletedCategoryIDs: storeA.deletedCategoryIDs.map { TombstoneMark(id: $0.key, at: $0.value) },
+      updatedAt: storeA.structureVersion)
+    let adoptedDelete = storeB.applyStructurePayload(deletePage)
+    XCTAssertTrue(adoptedDelete)
+    let aliveB = storeB.month.groups.flatMap(\.categories).map(\.id)
+    XCTAssertFalse(aliveB.contains(giftsID))
+
+    // A restores locally (view undo); B adopts the newer restore page.
+    storeA.restoreCategory(groupID: removed.groupID, index: removed.index, category: removed.category)
+    XCTAssertNil(storeA.deletedCategoryIDs[giftsID])
+    let restorePage = MonthStructure(
+      groups: storeA.month.groups,
+      deletedGroupIDs: storeA.deletedGroupIDs.map { TombstoneMark(id: $0.key, at: $0.value) },
+      deletedCategoryIDs: storeA.deletedCategoryIDs.map { TombstoneMark(id: $0.key, at: $0.value) },
+      updatedAt: storeA.structureVersion)
+    XCTAssertGreaterThan(restorePage.updatedAt, deletePage.updatedAt)
+    let adoptedRestore = storeB.applyStructurePayload(restorePage)
+    XCTAssertTrue(adoptedRestore)
+    XCTAssertNil(storeB.deletedCategoryIDs[giftsID])
+    let revivedB = storeB.month.groups.flatMap(\.categories).map(\.id)
+    XCTAssertTrue(revivedB.contains(giftsID))
+
+    // The stale delete page no longer re-kills the row (version guard).
+    let adoptedStale = storeB.applyStructurePayload(deletePage)
+    XCTAssertFalse(adoptedStale)
+    let stillAlive = storeB.month.groups.flatMap(\.categories).map(\.id)
+    XCTAssertTrue(stillAlive.contains(giftsID))
+  }
+
+  func testDivergentStructureWritersLastWins() async throws {
+    // Whole-month LWW data-loss window (P1-1, documented): two devices edit
+    // different parts of the same base; the newer page wins WHOLESALE and
+    // the loser's change is dropped (no field merge). Callers accept this:
+    // structure edits are same-user / serialized in practice.
+    let dirA = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dirA) }
+    let dirB = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dirB) }
+    let (storeA, _) = try await seedStore(dir: dirA, month: seedMonth())
+    let (storeB, _) = try await seedStore(dir: dirB, month: seedMonth())
+
+    // A renames Giving → Charity (older page).
+    let givingA = try XCTUnwrap(storeA.month.groups.first(where: { $0.name == "Giving" }))
+    storeA.renameGroup(id: givingA.id, name: "Charity")
+    let pageA = MonthStructure(
+      groups: storeA.month.groups,
+      deletedGroupIDs: storeA.deletedGroupIDs.map { TombstoneMark(id: $0.key, at: $0.value) },
+      deletedCategoryIDs: storeA.deletedCategoryIDs.map { TombstoneMark(id: $0.key, at: $0.value) },
+      updatedAt: storeA.structureVersion)
+
+    // B adds a category (newer page, forced 60s ahead for determinism).
+    let givingB = try XCTUnwrap(storeB.month.groups.first(where: { $0.name == "Giving" }))
+    let addedB = storeB.addCategory(groupID: givingB.id, name: "Extra", planned: 1_000)
+    XCTAssertNotNil(addedB)
+    let pageB = MonthStructure(
+      groups: storeB.month.groups,
+      deletedGroupIDs: storeB.deletedGroupIDs.map { TombstoneMark(id: $0.key, at: $0.value) },
+      deletedCategoryIDs: storeB.deletedCategoryIDs.map { TombstoneMark(id: $0.key, at: $0.value) },
+      updatedAt: pageA.updatedAt.addingTimeInterval(60))
+
+    // Newer wins wholesale on both sides: A's rename is gone, B's category
+    // survives; the older page is then rejected everywhere.
+    let adoptedB = storeA.applyStructurePayload(pageB)
+    XCTAssertTrue(adoptedB)
+    let namesA = storeA.month.groups.map(\.name)
+    XCTAssertTrue(namesA.contains("Giving"))
+    XCTAssertFalse(namesA.contains("Charity"))
+    let catsA = storeA.month.groups.first(where: { $0.name == "Giving" })?.categories
+      .map(\.name) ?? []
+    XCTAssertTrue(catsA.contains("Extra"))
+    let rejectedA = storeB.applyStructurePayload(pageA)
+    XCTAssertFalse(rejectedA)
+    let catsB = storeB.month.groups.first(where: { $0.name == "Giving" })?.categories
+      .map(\.name) ?? []
+    XCTAssertTrue(catsB.contains("Extra"))
+  }
+
+  func testIncomeOnlyWriteLeavesStructureClock() async throws {
+    // `.income`-only writes (local or remote) must not advance
+    // `structureVersion` (P1-1/P2-2): a paycheck edit cannot steal a newer
+    // structure page's win.
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try await seedStore(dir: dir, month: seedMonth())
+    let v0 = store.structureVersion
+    store.applyRemoteChange(monthKey: "2026-12", change: .income(210_000))
+    XCTAssertEqual(store.month.plannedIncome, 210_000)
+    XCTAssertEqual(store.structureVersion, v0)
+    // And a newer structure page still adopts cleanly afterwards.
+    let page = MonthStructure(
+      groups: store.month.groups, updatedAt: v0.addingTimeInterval(60))
+    XCTAssertTrue(store.applyStructurePayload(page))
+    XCTAssertEqual(store.month.plannedIncome, 210_000)
   }
 
   func testPlannedEditBeatsStaleStructurePage() async throws {
@@ -328,6 +444,139 @@ final class BudgetStructureTests: XCTestCase {
     XCTAssertTrue(adopted)
     let namesB = await storeB.month.groups.map(\.name)
     XCTAssertTrue(namesB.contains("Fun"))
+  }
+
+  func testRestoreCategoryWithoutHomeKeepsTombstone() async throws {
+    // Restore with nowhere to land (all groups gone) is a no-op that keeps
+    // delete-wins (P1-2): the row is not inserted AND the tombstone is not
+    // cleared, so a later sync still filters the id.
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let solo = BudgetMonth(
+      monthKey: "2026-12",
+      groups: [CategoryGroup(name: "Solo", categories: [BudgetCategory(name: "Only", planned: 1_000)])])
+    let (store, _) = try await seedStore(dir: dir, month: solo)
+    let groupID = try XCTUnwrap(store.month.groups.first?.id)
+    let cat = try XCTUnwrap(store.month.groups.first?.categories.first)
+    _ = store.deleteCategory(id: cat.id)
+    XCTAssertNotNil(store.deletedCategoryIDs[cat.id])
+    _ = store.deleteGroup(id: groupID)
+    XCTAssertTrue(store.month.groups.isEmpty)
+
+    store.restoreCategory(groupID: groupID, index: 0, category: cat)
+    XCTAssertTrue(store.month.groups.isEmpty)
+    XCTAssertNotNil(store.deletedCategoryIDs[cat.id])
+  }
+
+  func testAdoptedStructureRefoldsBothOrders() async throws {
+    // Unknown ids adopted by a structure page re-fold spent from the local
+    // register (P1-5) — whichever page lands first.
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try await seedStore(dir: dir, month: seedMonth())
+    let freshID = UUID()
+    let fresh = BudgetCategory(id: freshID, name: "New", planned: 5_000)
+    var withFresh = seedMonth().groups
+    withFresh[0].categories.append(fresh)
+
+    // Transaction-page-first: the row lands before its category exists
+    // (spent cannot bump yet), then the structure page refolds it.
+    let txFirst = BudgetTransaction(
+      date: Date(), payee: "Coffee", categoryID: freshID, amountCents: 450)
+    store.applyRemoteChange(monthKey: "2026-12", change: .transaction(txFirst))
+    let page1 = MonthStructure(
+      groups: withFresh, updatedAt: store.structureVersion.addingTimeInterval(60))
+    XCTAssertTrue(store.applyStructurePayload(page1))
+    let adoptedFirst = store.month.groups.flatMap(\.categories).first(where: { $0.id == freshID })
+    XCTAssertEqual(adoptedFirst?.spent, 450)
+
+    // Structure-page-first: the category lands with nothing to fold, then
+    // the transaction bumps it live.
+    let dirB = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dirB) }
+    let (storeB, _) = try await seedStore(dir: dirB, month: seedMonth())
+    let page2 = MonthStructure(
+      groups: withFresh, updatedAt: storeB.structureVersion.addingTimeInterval(60))
+    XCTAssertTrue(storeB.applyStructurePayload(page2))
+    let adoptedEmpty = storeB.month.groups.flatMap(\.categories)
+      .first(where: { $0.id == freshID })
+    XCTAssertEqual(adoptedEmpty?.spent, 0)
+    storeB.applyRemoteChange(monthKey: "2026-12", change: .transaction(txFirst))
+    let adoptedBumped = storeB.month.groups.flatMap(\.categories)
+      .first(where: { $0.id == freshID })
+    XCTAssertEqual(adoptedBumped?.spent, 450)
+  }
+
+  func testClosedMonthRefusesAllStructureMutations() async throws {
+    // Closed months are immutable (P0-2): every structure/budget mutation is
+    // a no-op, remote month-scoped writes are gated, and household rows
+    // still converge.
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, outbox) = try await seedStore(dir: dir, month: seedMonth())
+    _ = store.ensureIncomeCategory(named: "Paycheck")
+    store.setPlannedIncome(200_000)
+    let heldID = try XCTUnwrap(store.expectations.first?.id)
+    store.setClosedFlag(true)
+
+    let groupID = try XCTUnwrap(store.month.groups.first(where: { $0.name == "Giving" })?.id)
+    let catID = try XCTUnwrap(
+      store.month.groups.first(where: { $0.name == "Giving" })?.categories.first?.id)
+    let giftsID = try XCTUnwrap(
+      store.month.groups.first(where: { $0.name == "Giving" })?.categories.last?.id)
+    XCTAssertNil(store.addGroup(name: "Late"))
+    store.renameGroup(id: groupID, name: "Renamed")
+    store.moveGroup(id: groupID, to: 1)
+    XCTAssertNil(store.deleteGroup(id: groupID))
+    store.restoreGroup(CategoryGroup(name: "Ghost"), at: 0)
+    XCTAssertNil(store.addCategory(groupID: groupID, name: "Late", planned: 1))
+    store.renameCategory(id: catID, name: "Renamed")
+    store.setCategoryHidden(id: catID, hidden: true)
+    store.moveCategory(id: catID, toGroup: groupID, at: 0)
+    XCTAssertNil(store.deleteCategory(id: catID))
+    store.restoreCategory(
+      groupID: groupID, index: 0,
+      category: BudgetCategory(name: "Ghost", planned: 1))
+    store.setPlanned(categoryID: catID, cents: 1)
+    store.coverOverspending(from: catID, to: giftsID, cents: 100)
+    store.setFundState(categoryID: catID, isFund: true)
+    store.setHeldForNextMonth(id: heldID, held: true)
+
+    let names = store.month.groups.map(\.name)
+    XCTAssertEqual(names, ["Income", "Giving", "Food"])
+    XCTAssertEqual(
+      store.month.groups.first(where: { $0.name == "Giving" })?.categories.first?.planned,
+      50_000)
+    let giving = store.month.groups.first(where: { $0.name == "Giving" })
+    XCTAssertFalse(giving?.categories.first?.isHidden ?? true)
+    XCTAssertTrue(store.fundStates.isEmpty)
+    XCTAssertFalse(store.expectations.first?.heldForNextMonth ?? true)
+    XCTAssertTrue(store.deletedGroupIDs.isEmpty)
+    XCTAssertTrue(store.deletedCategoryIDs.isEmpty)
+
+    // Remote month-scoped writes no-op (structure + plan + transaction).
+    let v0 = store.structureVersion
+    let remote = MonthStructure(
+      groups: [], updatedAt: v0.addingTimeInterval(60))
+    XCTAssertFalse(store.applyStructurePayload(remote))
+    XCTAssertEqual(store.structureVersion, v0)
+    try store.applyRemoteBatch([
+      ("2026-12", .plan(categoryID: catID, cents: 999)),
+      ("2026-12", .structure(remote)),
+      ("2026-12", .income(1)),
+    ], monthKey: "2026-12")
+    XCTAssertEqual(
+      store.month.groups.first(where: { $0.name == "Giving" })?.categories.first?.planned,
+      50_000)
+    XCTAssertEqual(store.month.plannedIncome, 200_000)
+    XCTAssertEqual(store.structureVersion, v0)
+
+    // Household rows still converge through a closed store.
+    let before = outbox.pending.count
+    store.applyRemoteChange(
+      monthKey: "2026-12", change: .payee(Payee(name: "Closed-friend")))
+    XCTAssertTrue(store.payees.contains(where: { $0.name == "Closed-friend" }))
+    XCTAssertEqual(outbox.pending.count, before)
   }
 
   // MARK: - Hidden decodes tolerant + hidden math

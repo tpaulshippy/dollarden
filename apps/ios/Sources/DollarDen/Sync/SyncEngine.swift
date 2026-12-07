@@ -475,6 +475,10 @@ public final class SyncEngine: ObservableObject {
   /// drained.
   @discardableResult
   public func replayDeferred(monthKey: String, store: BudgetStore) async throws -> Int {
+    // Closed months stay immutable (plan 11 P0-2): the queue is retained
+    // for a later reopen instead of drained — the applier would no-op and
+    // the delete below would silently lose the parked envelopes.
+    guard !store.isClosed else { return 0 }
     let directory = store.directoryURL
     // File read hops off the main thread; decode is pure.
     let queuedOpt = await Task.detached(priority: .userInitiated) {
@@ -735,13 +739,17 @@ public final class SyncEngine: ObservableObject {
         skipped += 1
         continue
       }
-      if scope != storeMonth {
-        // Off-month: defer month-scoped payloads (with the CONVERTED change,
-        // so a foreign tombstone replays as a tombstone, never as a live
-        // row), preserve anything else. Deferred is month routing only.
-        // Deferred ids stage their version but never count toward THIS
-        // store's newly-applied total (P2-1: the target month's replay owns
-        // the activity).
+      if scope != storeMonth
+        || (scope == storeMonth && store.isClosed && SyncEntity.isMonthScoped(entity))
+      {
+        // Off-month — or same-month into a CLOSED store (plan 11 P0-2:
+        // closed months are immutable, so their envelopes park instead of
+        // applying; reopen replays the queue): defer month-scoped payloads
+        // (with the CONVERTED change, so a foreign tombstone replays as a
+        // tombstone, never as a live row), preserve anything else. Deferred
+        // is month routing only. Deferred ids stage their version but never
+        // count toward THIS store's newly-applied total (P2-1: the target
+        // month's replay owns the activity).
         if SyncEntity.isMonthScoped(entity) {
           var queued = try deferredByMonth[scope]
             ?? loadDeferredPayloads(monthKey: scope, directory: directory)

@@ -399,15 +399,21 @@ public struct BudgetHomeView: View {
   }
 
   /// Delete-undo banner (plan 11 §4.2): restores the last deleted group or
-  /// category to its home via the store's restore APIs.
+  /// category to its home via the store's restore APIs. Locked (closed)
+  /// months dismiss without restoring; every element stays separately
+  /// reachable for VoiceOver (no `.combine` over the buttons).
   private func undoBanner(_ backup: DeletedBackup) -> some View {
     HStack {
       Image(systemName: "trash")
         .foregroundStyle(.secondary)
+        .accessibilityHidden(true)
       Text(undoMessage(backup))
         .font(.footnote)
       Spacer()
       Button("Undo") {
+        // Locked months stay immutable (plan 11 P0-2): the store restores
+        // are no-ops when closed, so the banner just clears.
+        guard !store.isClosed else { deletedBackup = nil; return }
         switch backup {
         case .group(let group, let idx):
           store.restoreGroup(group, at: idx)
@@ -432,8 +438,6 @@ public struct BudgetHomeView: View {
       RoundedRectangle(cornerRadius: 12)
         .fill(Color.secondary.opacity(0.12))
     )
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel("\(undoMessage(backup)). Undo available.")
   }
 
   private func undoMessage(_ backup: DeletedBackup) -> String {
@@ -930,10 +934,13 @@ public struct BudgetHomeView: View {
                 .foregroundStyle(.red)
             }
             Spacer()
-            Button("Cover") { coveringCategory = category }
-              .font(.footnote.bold())
-              .buttonStyle(.plain)
-              .foregroundStyle(.blue)
+            // Locked (closed) months are read-only: no cover affordance.
+            if !isLocked {
+              Button("Cover") { coveringCategory = category }
+                .font(.footnote.bold())
+                .buttonStyle(.plain)
+                .foregroundStyle(.blue)
+            }
           }
           Divider()
         }
@@ -1191,10 +1198,9 @@ public struct BudgetHomeView: View {
         }
       }
     }
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel(
-      "\(category.name), \(lensAccessibility(category, income: income))"
-    )
+    // No row-level `.combine`: the name, fund, and planned-pill buttons
+    // must stay separately reachable for VoiceOver (each carries its own
+    // label/hint). The caption + value texts read as native elements.
   }
 
   /// Due-date chip for funds (plan 11 §2): quiet countdown next to the name.
@@ -1328,20 +1334,6 @@ public struct BudgetHomeView: View {
           .padding(.horizontal, 10)
           .padding(.vertical, 6)
       }
-    }
-  }
-
-  private func lensAccessibility(_ category: BudgetCategory, income: Bool) -> String {
-    if income {
-      return "received \(Money.string(cents: category.spent))"
-    }
-    switch lens {
-    case .planned:
-      return "planned \(Money.string(cents: category.planned)), spent \(Money.string(cents: category.spent)), remaining \(Money.string(cents: category.remaining))"
-    case .spent:
-      return "spent \(Money.string(cents: category.spent)) of \(Money.string(cents: category.planned)) planned"
-    case .remaining:
-      return "\(Money.string(cents: category.remaining)) remaining of \(Money.string(cents: category.planned)) planned"
     }
   }
 
@@ -1717,6 +1709,7 @@ struct IncomeDetailSheet: View {
           get: { row.heldForNextMonth },
           set: { store.setHeldForNextMonth(id: row.id, held: $0) }
         ))
+        .disabled(store.isClosed)
         // No next-month promise (cubic PR #12): holding only excludes the
         // row from this month — cross-month pickup is plan 10's lane.
         Text("Held paychecks are excluded from this month's budget.")
@@ -1815,12 +1808,14 @@ struct FundDetailsSheet: View {
         ToolbarItem(placement: .confirmationAction) {
           Button("Save") {
             guard let parsed = targetCents else { return }
+            // Locked (closed) months are read-only: dismiss without writing.
+            guard !store.isClosed else { dismiss(); return }
             store.setFundState(
               categoryID: categoryID, isFund: isFund, targetAmount: parsed,
               dueDate: hasDueDate ? dueDate : nil, isFavorite: isFavorite)
             dismiss()
           }
-          .disabled(targetCents == nil)
+          .disabled(targetCents == nil || store.isClosed)
         }
       }
       .onAppear {
