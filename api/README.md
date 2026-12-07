@@ -87,6 +87,11 @@ wrangler secret put GMAIL_API_TOKEN
 # Optional informational var (plain env, not secret):
 # wrangler deploy --var GMAIL_ADDRESS:"you@gmail.com"
 
+# 4c. Blind E2E sync (keep-cooking style): apply the third migration
+# (idempotent; safe to replay) for the `devices` + `e2e_envelopes` tables.
+wrangler d1 execute dollarden --file migrations/0003_e2e.sql
+wrangler d1 execute dollarden --remote --file migrations/0003_e2e.sql
+
 # 5. Sanity-check the bundle without uploading
 wrangler deploy --dry-run
 
@@ -148,7 +153,7 @@ wrangler secret put JWT_SECRET
 ```bash
 cd api
 
-# Unit + round-trip tests (zero deps, node >= 22): 119 tests, exit 0
+# Unit + round-trip tests (zero deps, node >= 22): 138 tests, exit 0
 node --test test/*.test.js
 
 # Wire-compat against the real @actual-app/crdt protobuf implementation
@@ -229,6 +234,24 @@ Deliberate limits:
 - **Aggregators are the follow-up, not this phase.** SimpleFIN/Enable Banking
   passthrough reuses the same stage → dedup → sync-insert pipeline when it
   lands; nothing in `email.js` assumes email-only envelopes.
+
+## Blind E2E sync + device enrollment (v2, additive)
+
+Keep-cooking-style opaque outbox sync for the Dollar Den budget client. The
+server is blind: it validates routing shape only, checks
+`householdHash === :hash`, and stores `(header, nonce, ciphertext)`. Reads
+are open (the 64-hex household hash is the capability); writes require an
+Ed25519 device signature (`x-device-id` / `x-device-ts` / `x-device-sig`
+over `METHOD\npath+query\nts\nhex(SHA256(body))`, 5-min skew). All
+`/sync/*` + `/account/*` + `/email/*` routes are untouched.
+
+| Route | Auth | What |
+|---|---|---|
+| `POST /v2/devices` | open | Enroll `{deviceId UUIDv4, publicKey b64-32B, displayName? ≤64}` → 201 / 200 idempotent / 409 key-mismatch / 410 revoked / 400 |
+| `POST /v2/devices/:id/revoke` | device sig | Self-revoke → 404 unknown / 401 bad sig / 403 cross-device / 200 |
+| `GET /v2/sync/:hash[?since=ISO]` | open | Envelopes with `updatedAt > since`, ordered → `ok([...])` |
+| `PUT /v2/sync/:hash` | device sig | Batch ≤500, validate-first, LWW per id → `ok({stored:[ids]})` |
+| `DELETE /v2/sync/:hash` | device sig | Wipe bucket → `ok({wiped:n})` |
 
 ## Free-tier budget notes
 

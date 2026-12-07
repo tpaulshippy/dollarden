@@ -20,8 +20,13 @@ export const MIGRATION_SQL_0002 = readFileSync(
   join(root, 'migrations', '0002_email_sync.sql'),
   'utf8',
 );
-// All migrations in order (Phase 1 + Phase 1.5).
-export const MIGRATION_SQL = MIGRATION_SQL_0001 + '\n' + MIGRATION_SQL_0002;
+export const MIGRATION_SQL_0003 = readFileSync(
+  join(root, 'migrations', '0003_e2e.sql'),
+  'utf8',
+);
+// All migrations in order (Phase 1 + Phase 1.5 + blind E2E).
+export const MIGRATION_SQL =
+  MIGRATION_SQL_0001 + '\n' + MIGRATION_SQL_0002 + '\n' + MIGRATION_SQL_0003;
 
 function normalizeValue(v) {
   // node:sqlite may return BigInt for INTEGER; D1 returns numbers.

@@ -32,6 +32,21 @@ public struct SettingsView: View {
     self.session = session
   }
 
+  /// Local household file identifier: the canonical `HouseholdIdentity` id,
+  /// else the pre-identity lane-B key, else the legacy signed-in username,
+  /// else `"local"`.
+  private var householdFileID: String {
+    if let stored = HouseholdIdentity.storedHouseholdId, !stored.isEmpty {
+      return stored
+    }
+    if let legacy = UserDefaults.standard.string(forKey: "den.dollar.householdID"),
+      !legacy.isEmpty
+    {
+      return legacy
+    }
+    return session.accountID ?? "local"
+  }
+
   public var body: some View {
     NavigationStack {
       List {
@@ -52,18 +67,33 @@ public struct SettingsView: View {
                     baseURL: Config.shimBaseURL, tokenProvider: { session.token }),
                   outbox: outbox,
                   accountID: session.accountID)
-              do {
-                let decision = try await engine.syncNow()
-                syncMessage = "Synced (\(String(describing: decision)))."
-                syncFailed = false
-              } catch let engineError as SyncEngine.SyncEngineError
-                where engineError == .alreadySyncing
-              {
-                syncMessage = "Sync already in progress — try again in a moment."
-                syncFailed = true
-              } catch {
-                syncMessage = "Sync failed: \(error.localizedDescription)"
-                syncFailed = true
+              // Prefer the blind v2 transport when a household identity
+              // exists: enroll the device, then push-then-pull envelopes.
+              // Only `missingIdentity` falls back to the legacy JWT path;
+              // any other v2 failure surfaces as today.
+              if let v2 = Self.v2Identity() {
+                do {
+                  try await DeviceAuth.enrollIfNeeded(baseURL: Config.shimBaseURL)
+                  let applied = try await engine.syncNowV2(
+                    hash: v2.hash, householdId: v2.householdId, kid: v2.kid,
+                    store: store)
+                  syncMessage = "Synced (\(applied) remote change(s))."
+                  syncFailed = false
+                } catch let engineError as SyncEngine.SyncEngineError
+                  where engineError == .alreadySyncing
+                {
+                  syncMessage = "Sync already in progress — try again in a moment."
+                  syncFailed = true
+                } catch {
+                  if Self.isMissingIdentity(error) {
+                    await runLegacy(engine: engine)
+                  } else {
+                    syncMessage = "Sync failed: \(error.localizedDescription)"
+                    syncFailed = true
+                  }
+                }
+              } else {
+                await runLegacy(engine: engine)
               }
             }
           } label: {
@@ -76,43 +106,98 @@ public struct SettingsView: View {
               .foregroundStyle(syncFailed ? .red : .secondary)
           }
         }
-        // No shared "default" account: without a signed-in account ID there
-        // is no file key to wrap, so enrollment stays hidden until sign-in
-        // provides one (never `session.accountID ?? "default"`).
-        if let accountID = session.accountID, !accountID.isEmpty {
-          Section("Devices") {
-            NavigationLink {
-              // Stable per-account file identifier, NOT the rotating monthKey:
-              // enrollment wraps the account's file key, and monthKey changes
-              // every month (which would orphan the wrapped key). Any key
-              // provisioning beyond this placeholder is future work owned by
-              // the E2EKeyManager lane (see its honesty docs).
-              DeviceEnrollmentView(fileID: accountID)
-            } label: {
-              Label("Enroll a device", systemImage: "qr.code")
-            }
+        // keep-cooking: Devices is ALWAYS visible — QR enrollment is the
+        // only "login", so it must never be gated on a legacy session.
+        // `fileID` is the local household (stable per-household identifier,
+        // NOT the rotating monthKey — enrollment wraps the household's file
+        // key, and monthKey changes every month which would orphan it).
+        // TODO(other lane): replace `householdFileID` with
+        // `HouseholdIdentity.sharedEnsure()` / `householdId` when that type
+        // lands; the fallback below keeps this compiling until then.
+        Section("Devices") {
+          NavigationLink {
+            DeviceEnrollmentView(fileID: householdFileID)
+          } label: {
+            Label("Enroll a device", systemImage: "qr.code")
           }
         }
         Section("About") {
           LabeledContent("Budget month", value: monthTitle(store.month.monthKey))
         }
-        Section("Account") {
-          Button("Sign out", role: .destructive) {
-            do {
-              try session.signOut()
-              // Success flips `isSignedIn`; the app root observes that and
-              // tears down the account-scoped stores (see DollarDenApp).
-            } catch {
-              signOutError =
-                "Sign-out failed (\(error.localizedDescription)). Your session was kept — try again."
+        // Legacy JWT sign-out only: hidden when there is no session (the
+        // normal keep-cooking state — the budget never needs a login). Kept
+        // for installs still signed in via the old username/password gate.
+        if session.isSignedIn {
+          Section("Account") {
+            Button("Sign out", role: .destructive) {
+              do {
+                try session.signOut()
+                // Success flips `isSignedIn`; the app root observes that and
+                // refreshes the sync token path (see DollarDenApp). The
+                // budget stays open on the local household.
+              } catch {
+                signOutError =
+                  "Sign-out failed (\(error.localizedDescription)). Your session was kept — try again."
+              }
             }
-          }
-          if let signOutError {
-            Text(signOutError).font(.footnote).foregroundStyle(.red)
+            if let signOutError {
+              Text(signOutError).font(.footnote).foregroundStyle(.red)
+            }
           }
         }
       }
       .navigationTitle("Settings")
+    }
+  }
+
+  // MARK: - v2 sync helpers
+
+  struct V2Identity {
+    var householdId: String
+    var hash: String
+    var kid: String
+  }
+
+  /// Best-known v2 identity without minting: nil when no household exists
+  /// yet (legacy path then applies). Non-minting so Settings never creates
+  /// a household as a side effect of tapping Sync.
+  static func v2Identity() -> V2Identity? {
+    guard let householdId = HouseholdIdentity.storedHouseholdId, !householdId.isEmpty,
+      let code = try? HouseholdIdentity.loadSyncCode(householdId: householdId)
+    else { return nil }
+    let hash = HouseholdIdentity.householdHash(syncCode: code, householdId: householdId)
+    guard hash.count == 64 else { return nil }
+    return V2Identity(
+      householdId: householdId, hash: hash, kid: HouseholdIdentity.kid(for: code))
+  }
+
+  /// `missingIdentity` arrives as `SyncClient.SyncError.missingIdentity`,
+  /// `DeviceAuth.AuthError.missingIdentity`, or (across module boundaries)
+  /// any error whose description names it. Only that case falls back.
+  static func isMissingIdentity(_ error: Error) -> Bool {
+    if let syncError = error as? SyncClient.SyncError, case .missingIdentity = syncError {
+      return true
+    }
+    if let authError = error as? DeviceAuth.AuthError, authError == .missingIdentity {
+      return true
+    }
+    return String(describing: error).contains("missingIdentity")
+  }
+
+  @MainActor
+  private func runLegacy(engine: SyncEngine) async {
+    do {
+      let decision = try await engine.syncNow()
+      syncMessage = "Synced (\(String(describing: decision)))."
+      syncFailed = false
+    } catch let engineError as SyncEngine.SyncEngineError
+      where engineError == .alreadySyncing
+    {
+      syncMessage = "Sync already in progress — try again in a moment."
+      syncFailed = true
+    } catch {
+      syncMessage = "Sync failed: \(error.localizedDescription)"
+      syncFailed = true
     }
   }
 }

@@ -61,7 +61,59 @@ public final class BudgetStore: ObservableObject {
     save(enqueue: .transaction(tx))
   }
 
+  // MARK: - Remote apply (v2 blind sync: no outbox append)
+
+  /// Apply a change received from the blind relay WITHOUT re-enqueueing it
+  /// (remote changes are already acknowledged by the relay). Idempotent:
+  /// - `.income` sets absolute (last-writer-wins, v1).
+  /// - `.plan` sets absolute when the category exists (unknown ids ignored).
+  /// - `.cover` reuses the local defensive clamp; already-applied moves
+  ///   clamp to a no-op naturally.
+  /// - `.transaction` dedupes by id (already-present ids are skipped, so a
+  ///   re-delivered envelope never double-counts `spent`).
+  /// A `monthKey` that does not match this store's month is ignored (each
+  /// `BudgetStore` owns one month file).
+  public func applyRemoteChange(monthKey: String, change: OutboxChange) {
+    guard monthKey == month.monthKey else { return }
+    switch change {
+    case .income(let cents):
+      month.plannedIncome = cents
+      persistSnapshot()
+    case .plan(let categoryID, let cents):
+      guard findCategory(id: categoryID) != nil else { return }
+      mutateCategory(id: categoryID) { $0.planned = cents }
+      persistSnapshot()
+    case .cover(let from, let to, let cents):
+      guard from != to, cents > 0 else { return }
+      guard let source = findCategory(id: from), let target = findCategory(id: to)
+      else { return }
+      let amount = max(0, min(cents, source.remaining, max(0, target.spent - target.planned)))
+      guard amount > 0 else { return }
+      mutateCategory(id: from) { $0.planned -= amount }
+      mutateCategory(id: to) { $0.planned += amount }
+      persistSnapshot()
+    case .transaction(let tx):
+      guard tx.amountCents >= 0 else { return }
+      guard !transactions.contains(where: { $0.id == tx.id }) else { return }
+      transactions.append(tx)
+      if let categoryID = tx.categoryID, findCategory(id: categoryID) != nil {
+        mutateCategory(id: categoryID) { $0.spent += tx.amountCents }
+      }
+      persistSnapshot()
+    }
+  }
+
   // MARK: - Persistence
+
+  private func persistSnapshot() {
+    do {
+      let data = try JSONEncoder().encode(Snapshot(month: month, transactions: transactions))
+      try data.write(to: fileURL, options: .atomic)
+    } catch {
+      // Offline-first: keep in-memory state; a production build would
+      // surface this via logging/telemetry.
+    }
+  }
 
   private struct Snapshot: Codable {
     var month: BudgetMonth

@@ -24,6 +24,9 @@ import {
   tooManyRequests,
   verifyPassword,
 } from './auth.js';
+import { authenticateDevice } from './deviceAuth.js';
+import { enrollDevice, revokeDevice } from './devices.js';
+import { E2E_HASH_RE, validateE2EPushBatch } from './e2e.js';
 import { decodeSyncRequest, encodeSyncResponse } from './proto.js';
 import { emailGroupFor, getEmailStatus, handleEmailCron } from './email.js';
 import { resetGroup, syncMessages } from './sync.js';
@@ -907,6 +910,109 @@ async function handleEmailOptIn(req, env) {
   return ok(await getEmailStatus(env.DB, fileId));
 }
 
+// --- /v2/* (blind E2E sync + Ed25519 device enrollment, additive) ---
+//
+// The server is blind: envelopes are opaque (header JSON + nonce +
+// ciphertext). Reads are open (the 64-hex household hash is the capability);
+// writes require a device signature. Existing /sync/* + /account/* + /email/*
+// routes are untouched for web-client compat.
+
+async function handleE2EGet(req, env, hash) {
+  const url = new URL(req.url);
+  const since = url.searchParams.get('since');
+  if (since !== null && Number.isNaN(Date.parse(since))) {
+    return err('invalid-since', 400);
+  }
+  const rows = (
+    await env.DB.prepare(
+      since === null
+        ? 'SELECT header, nonce, ciphertext FROM e2e_envelopes WHERE household_hash = ? ORDER BY updated_at ASC'
+        : 'SELECT header, nonce, ciphertext FROM e2e_envelopes WHERE household_hash = ? AND updated_at > ? ORDER BY updated_at ASC',
+    )
+      .bind(...(since === null ? [hash] : [hash, since]))
+      .all()
+  ).results ?? [];
+  // Blind read: the 64-hex household hash is the capability (no logging of
+  // hashes, envelope bodies, or keys anywhere on this path).
+  return ok(
+    rows.map(r => ({ ...JSON.parse(r.header), nonce: r.nonce, ciphertext: r.ciphertext })),
+  );
+}
+
+async function handleE2EPut(req, env, hash) {
+  const auth = await authenticateDevice(req, env);
+  if (!auth) return err('unauthorized', 401);
+  const text = await req.text();
+  if (text.length > MAX_JSON_BYTES) return err('batch-too-large', 413);
+  let raw;
+  try {
+    raw = JSON.parse(text || '[]');
+  } catch {
+    return err('invalid-payload');
+  }
+  let batch;
+  try {
+    batch = validateE2EPushBatch(hash, raw);
+  } catch (e) {
+    return err(e.message || 'invalid-envelope', e.status || 400);
+  }
+  const stored = [];
+  for (const item of batch) {
+    const existing = await env.DB.prepare(
+      'SELECT updated_at FROM e2e_envelopes WHERE household_hash = ? AND id = ?',
+    )
+      .bind(hash, item.id)
+      .first();
+    // LWW: a strictly older write loses; equal/newer upserts (idempotent
+    // retry of the same envelope still acks its id).
+    if (existing && existing.updated_at > item.updatedAt) continue;
+    const header = JSON.stringify({
+      v: item.v,
+      alg: item.alg,
+      kid: item.kid,
+      householdHash: item.householdHash,
+      id: item.id,
+      entity: item.entity,
+      updatedAt: item.updatedAt,
+      deviceId: item.deviceId,
+      deleted: item.deleted,
+    });
+    await env.DB.prepare(
+      `INSERT INTO e2e_envelopes
+         (household_hash, id, updated_at, device_id, deleted, header, nonce, ciphertext)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT (household_hash, id) DO UPDATE SET
+         updated_at = excluded.updated_at, device_id = excluded.device_id,
+         deleted = excluded.deleted, header = excluded.header,
+         nonce = excluded.nonce, ciphertext = excluded.ciphertext`,
+    )
+      .bind(
+        hash,
+        item.id,
+        item.updatedAt,
+        item.deviceId,
+        item.deleted ? 1 : 0,
+        header,
+        item.nonce,
+        item.ciphertext,
+      )
+      .run();
+    stored.push(item.id);
+  }
+  return ok({ stored });
+}
+
+async function handleE2EDelete(req, env, hash) {
+  const auth = await authenticateDevice(req, env);
+  if (!auth) return err('unauthorized', 401);
+  const result = await env.DB.prepare(
+    'DELETE FROM e2e_envelopes WHERE household_hash = ?',
+  )
+    .bind(hash)
+    .run();
+  return ok({ wiped: Number(result.meta?.changes ?? 0) });
+}
+
 // --- health / metrics ---
 
 async function handleHealth() {
@@ -953,6 +1059,9 @@ const CORS_ALLOW_HEADERS = [
   'X-ACTUAL-GROUP-ID',
   'X-ACTUAL-ENCRYPT-META',
   'X-ACTUAL-FORMAT',
+  'X-DEVICE-ID',
+  'X-DEVICE-TS',
+  'X-DEVICE-SIG',
 ].join(', ');
 
 function withCors(res) {
@@ -967,7 +1076,7 @@ function corsPreflight() {
     status: 204,
     headers: {
       'Access-Control-Allow-Origin': '*',
-      'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
+      'Access-Control-Allow-Methods': 'GET, POST, PUT, DELETE, OPTIONS',
       'Access-Control-Allow-Headers': CORS_ALLOW_HEADERS,
       'Access-Control-Max-Age': '86400',
     },
@@ -1015,6 +1124,48 @@ export async function handleRequest(req, env) {
 
   const handler = routes.get(`${method} ${path}`);
   if (!handler) {
+    // Additive v2 routes (blind E2E sync + device enrollment). Param
+    // segments need prefix matching the exact Map above cannot express.
+    if (method === 'POST' && path === '/v2/devices') {
+      try {
+        return withCors(await enrollDevice(req, env));
+      } catch (e) {
+        console.log('Unhandled worker error', e);
+        return withCors(json({ status: 'error', reason: 'internal-error' }, 500));
+      }
+    }
+    const revokeMatch = /^\/v2\/devices\/([^/]+)\/revoke$/.exec(path);
+    if (revokeMatch) {
+      if (method !== 'POST') {
+        return err('method-not-allowed', 405);
+      }
+      try {
+        return withCors(await revokeDevice(req, env, revokeMatch[1]));
+      } catch (e) {
+        console.log('Unhandled worker error', e);
+        return withCors(json({ status: 'error', reason: 'internal-error' }, 500));
+      }
+    }
+    const syncMatch = /^\/v2\/sync\/([^/]+)$/.exec(path);
+    if (syncMatch) {
+      const hash = syncMatch[1];
+      const allowed =
+        (method === 'GET' || method === 'PUT' || method === 'DELETE');
+      if (!allowed) {
+        return err('method-not-allowed', 405);
+      }
+      if (!E2E_HASH_RE.test(hash)) {
+        return err('invalid-household-hash', 400);
+      }
+      try {
+        if (method === 'GET') return withCors(await handleE2EGet(req, env, hash));
+        if (method === 'PUT') return withCors(await handleE2EPut(req, env, hash));
+        return withCors(await handleE2EDelete(req, env, hash));
+      } catch (e) {
+        console.log('Unhandled worker error', e);
+        return withCors(json({ status: 'error', reason: 'internal-error' }, 500));
+      }
+    }
     const pathExists = [...routes.keys()].some(k => k.split(' ')[1] === path);
     return err(
       pathExists ? 'method-not-allowed' : 'not-found',

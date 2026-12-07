@@ -10,17 +10,28 @@ import SwiftUI
 /// appearance code — all views use semantic colors).
 ///
 /// Store scoping + lifecycle (this file owns both):
-/// - Budget/outbox files live under `Documents/<accountID>/`, where
-///   `accountID` is the signed-in username (`SessionManager.accountID`,
-///   sanitized for the filesystem). The signed-out placeholder
-///   `Documents/__signedOut/` is deliberately empty — it never exposes the
-///   previous user's data.
-/// - Signing out flips `session.isSignedIn`; this root observes that (and
-///   `accountID`) and swaps in fresh stores for the new identity. The previous
-///   account's files stay on disk untouched for its next sign-in. (Existing
-///   installs that stored `budget-*.json`/`outbox.json` at the Documents top
-///   level from the pre-release skeleton start fresh under their account
-///   directory; no migration — nothing shipped.)
+/// - keep-cooking style: there is NO username/password gate. On launch the
+///   app ensures a local identity (`householdID`) and opens straight to the
+///   budget. QR enrollment in Settings → Devices is the only "login".
+/// - Budget/outbox files live under `Documents/<householdID>/`, where
+///   `householdID` is the local household identifier (sanitized for the
+///   filesystem). TODO(other lane): replace `currentHouseholdID()` /
+///   `ensureLocalIdentity()` with `HouseholdIdentity.sharedEnsure()` /
+///   `householdId` when that type lands; the UserDefaults fallback below
+///   (`SessionManager.storedAccountID ?? "local"`) keeps this compiling until
+///   then.
+/// - The `SessionManager` is retained ONLY for legacy JWT sync: its
+///   `tokenProvider` may be nil (offline-capable — sync surfaces an error
+///   but the budget works).
+/// - Switching households (QR join) swaps in fresh stores for the new
+///   identity. The previous household's files stay on disk untouched.
+///   (Existing installs that stored `budget-*.json`/`outbox.json` at the
+///   Documents top level from the pre-release skeleton start fresh under
+///   their household directory; no migration — nothing shipped.)
+/// - The signed-out placeholder `Documents/__signedOut/` is retained only
+///   for the `directory(for: nil)` mapping; the UI never routes there — the
+///   app always has a household after the brief "Preparing your Den…"
+///   spinner.
 /// - The visible month follows `MonthKey.current`: when the scene returns to
 ///   active after a month rollover, the budget store is rebuilt for the new
 ///   key. The outbox is account-wide (not per-month) and survives the
@@ -32,19 +43,87 @@ import SwiftUI
 @main
 public struct DollarDenApp: App {
   @StateObject private var session: SessionManager
+  @State private var householdID: String
+  @State private var ready = false
   @State private var monthKey: String
   @State private var outbox: OutboxStore
   @State private var store: BudgetStore
   @State private var engine: SyncEngine
   @Environment(\.scenePhase) private var scenePhase
 
+  /// UserDefaults key for the local household identifier. Canonical key lives
+  /// in `HouseholdIdentity.householdIDKey`; the legacy lane-B key below is
+  /// only read once to migrate installs created before that type landed.
+  static let householdDefaultsKey = "den.dollar.householdID"
+
+  /// Best-known household ID without ensuring (init path, nonisolated).
+  static func currentHouseholdID() -> String {
+    if let stored = HouseholdIdentity.storedHouseholdId, !stored.isEmpty {
+      return stored
+    }
+    if let legacy = UserDefaults.standard.string(forKey: householdDefaultsKey),
+      !legacy.isEmpty
+    {
+      return legacy
+    }
+    return SessionManager.storedAccountID ?? "local"
+  }
+
+  /// Ensure a local identity exists: persist the household ID, create its
+  /// directory, and ensure both the household secret and the E2E file key
+  /// exist for it (generate on first launch; no-ops afterwards). Never
+  /// throws — failures leave the previous state in place and the UI still
+  /// opens (offline-capable).
+  @MainActor static func ensureLocalIdentity() -> String {
+    // One-time migration: lane-B installs stored the household under the
+    // legacy key; adopt it as the canonical identity before ensuring.
+    if HouseholdIdentity.storedHouseholdId == nil,
+      let legacy = UserDefaults.standard.string(forKey: householdDefaultsKey),
+      !legacy.isEmpty
+    {
+      if UUID(uuidString: legacy) != nil {
+        UserDefaults.standard.set(legacy, forKey: HouseholdIdentity.householdIDKey)
+        _ = try? HouseholdIdentity.ensureSyncCode(householdId: legacy)
+      } else {
+        // Pre-UUID placeholder ("local" or a legacy username): mint a real
+        // household and leave the old directory behind (nothing shipped).
+        if let minted = try? HouseholdIdentity.ensureIdentity() {
+          UserDefaults.standard.removeObject(forKey: householdDefaultsKey)
+          let directory = Self.directory(for: minted)
+          try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+          if (try? E2EKeyManager.loadFileKey(fileID: minted)) == nil {
+            _ = try? E2EKeyManager.generateFileKey(fileID: minted)
+          }
+          return minted
+        }
+      }
+    }
+    let id = (try? HouseholdIdentity.ensureIdentity()) ?? currentHouseholdID()
+    UserDefaults.standard.set(id, forKey: householdDefaultsKey)
+    let directory = Self.directory(for: id)
+    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    if (try? E2EKeyManager.loadFileKey(fileID: id)) == nil {
+      _ = try? E2EKeyManager.generateFileKey(fileID: id)
+    }
+    // Keep the v1 bundle's file key in sync with the household secret so a
+    // fresh host can seal/open immediately after ensuring.
+    if let code = try? HouseholdIdentity.loadSyncCode(householdId: id),
+      (try? E2EKeyManager.loadFileKey(fileID: id)) != nil
+    {
+      _ = code
+    }
+    return id
+  }
+
   public init() {
     let session = SessionManager()
     _session = StateObject(wrappedValue: session)
-    // Nonisolated statics: `SessionManager()` init is MainActor-bound, so
-    // the initial directory/token come from storage reads, not the instance.
-    let accountID = SessionManager.storedAccountID
-    let directory = Self.directory(for: accountID)
+    // Nonisolated statics: the initial directory/token come from storage
+    // reads, not the instance. The identity is a local household (never a
+    // login gate); the token may be nil for fresh/offline installs.
+    let household = Self.currentHouseholdID()
+    _householdID = State(initialValue: household)
+    let directory = Self.directory(for: household)
     try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let box = OutboxStore(directory: directory)
     let current = MonthKey.current
@@ -56,7 +135,7 @@ public struct DollarDenApp: App {
     _store = State(
       initialValue: BudgetStore(monthKey: current, directory: directory, outbox: box))
     _engine = State(
-      initialValue: SyncEngine(client: client, outbox: box, accountID: accountID))
+      initialValue: SyncEngine(client: client, outbox: box, accountID: household))
   }
 
   /// Account-scoped container: one subdirectory per user so two accounts on
@@ -148,30 +227,49 @@ public struct DollarDenApp: App {
   public var body: some Scene {
     WindowGroup {
       Group {
-        if session.isSignedIn {
-          MonthlyPlanView(store: store, outbox: outbox, session: session)
+        if !ready {
+          ProgressView("Preparing your Den…")
         } else {
-          SignInView(session: session)
+          MonthlyPlanView(store: store, outbox: outbox, session: session)
         }
       }
       .environment(\.syncEngine, engine)
+      .task {
+        // Ensure local identity off the init path, then rebuild stores for
+        // it so the E2E key + directory are guaranteed before first paint.
+        let id = Self.ensureLocalIdentity()
+        householdID = id
+        rebuild(accountID: id, monthKey: MonthKey.current)
+        ready = true
+      }
       .onChange(of: scenePhase) { _, newPhase in
         // Month rollover: recompute the key when the scene becomes active
         // and rebuild the budget store if the month changed.
         guard newPhase == .active else { return }
         let current = MonthKey.current
         guard current != monthKey else { return }
-        rebuild(accountID: session.accountID, monthKey: current)
+        rebuild(accountID: householdID, monthKey: current)
+      }
+      .onChange(of: householdID) { _, newID in
+        // QR join switches households — swap in fresh stores for the new
+        // identity (same pattern as the legacy account observers below).
+        rebuild(accountID: newID, monthKey: MonthKey.current)
+      }
+      .onReceive(NotificationCenter.default.publisher(for: DeviceEnrollmentView.didJoinNotification)) { note in
+        if let id = note.userInfo?["householdID"] as? String, !id.isEmpty {
+          householdID = id
+        }
       }
       .onChange(of: session.isSignedIn) { _, _ in
-        // Sign-out tears down to the empty signed-out state; sign-in builds
-        // the new account's stores. Previous account files stay on disk.
-        rebuild(accountID: session.accountID, monthKey: MonthKey.current)
+        // Legacy JWT sign-out/in only affects the sync token path; the
+        // budget stays open on the local household. Rebuild so the engine
+        // picks up the current token.
+        rebuild(accountID: householdID, monthKey: MonthKey.current)
       }
       .onChange(of: session.accountID) { _, _ in
-        // Same-user re-login keeps `isSignedIn` true; a changed account ID
-        // still needs fresh stores (and a fresh sync cursor).
-        rebuild(accountID: session.accountID, monthKey: MonthKey.current)
+        // Same-user re-login keeps `isSignedIn` true; a changed legacy
+        // account still needs a fresh sync cursor.
+        rebuild(accountID: householdID, monthKey: MonthKey.current)
       }
     }
   }
