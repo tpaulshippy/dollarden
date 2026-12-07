@@ -1,0 +1,14 @@
+api/wrangler.toml
+  h_6bbd00fe0a456a 18-24
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5ef37e2e905c3b82df2f0a3e9a084543de2ec1cb",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
