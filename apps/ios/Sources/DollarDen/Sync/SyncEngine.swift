@@ -188,8 +188,8 @@ public final class SyncEngine: ObservableObject {
   /// must be idempotent the same way.
   public typealias EntityBatchApplier = ([(monthKey: String?, change: OutboxChange)]) throws -> Void
 
-  /// Applier registry (plan 07 §3): entity → batch applier. The two
-  /// month-scoped entities (`transaction`, `budget`) default to the
+  /// Applier registry (plan 07 §3): entity → batch applier. Month-scoped
+  /// entities (`SyncEntity.isMonthScoped`) default to the
   /// current-month store (one batch per entity, first-seen order); consumer
   /// lanes register their entities here. Unknown entities are never
   /// applied — their versions are recorded and counted so the relay's bytes
@@ -713,7 +713,7 @@ public final class SyncEngine: ObservableObject {
         // Off-month: defer month-scoped payloads (with the CONVERTED change,
         // so a foreign tombstone replays as a tombstone, never as a live
         // row), preserve anything else. Deferred is month routing only.
-        if entity == SyncEntity.transaction || entity == SyncEntity.budget {
+        if SyncEntity.isMonthScoped(entity) {
           var queued = try deferredByMonth[scope]
             ?? loadDeferredPayloads(monthKey: scope, directory: directory)
           queued.append(
@@ -729,7 +729,7 @@ public final class SyncEngine: ObservableObject {
         continue
       }
       let known =
-        entity == SyncEntity.transaction || entity == SyncEntity.budget
+        SyncEntity.isMonthScoped(entity)
         || entityAppliers[entity] != nil
       if !known {
         // Unknown payload entity: preserve (record + count, never apply).
