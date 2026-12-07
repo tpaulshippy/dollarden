@@ -1,0 +1,22 @@
+apps/ios/Sources/DollarDen/Store/BudgetStore.swift
+  h_6bbd00fe0a456a 17-23,42,139-140,146,152-153,158,171,178,181-182,187-189,193-213,314-322,339-341,350-351,353-356,360,364,372-373,377-379,382,392,455-464
+apps/ios/Sources/DollarDen/Views/MonthlyPlanView.swift
+  h_6bbd00fe0a456a 183-186,188
+apps/ios/Sources/DollarDen/Views/TransactionsView.swift
+  h_6bbd00fe0a456a 71-73,77-111,169-170
+apps/ios/Tests/DollarDenTests/PendingTrashTests.swift
+  h_6bbd00fe0a456a 253,255,281-383,450,472,483-484,487
+upcoming-release-notes/dollar-den-pending-trash.md
+  h_6bbd00fe0a456a 6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "55e445e3b838520296e6af8dc8ab7d23f066fbdf",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
