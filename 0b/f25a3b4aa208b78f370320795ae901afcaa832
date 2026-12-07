@@ -1,0 +1,30 @@
+apps/ios/Config/Info-App.plist
+  h_6bbd00fe0a456a 1-30
+apps/ios/Config/PrivacyInfo.xcprivacy
+  h_6bbd00fe0a456a 1-37
+apps/ios/DollarDen.xcodeproj/project.pbxproj
+  h_6bbd00fe0a456a 1-423
+apps/ios/DollarDen.xcodeproj/project.xcworkspace/contents.xcworkspacedata
+  h_6bbd00fe0a456a 1-7
+apps/ios/DollarDen.xcodeproj/xcshareddata/xcschemes/DollarDen.xcscheme
+  h_6bbd00fe0a456a 1-92
+apps/ios/ExportOptions.plist
+  h_6bbd00fe0a456a 1-26
+apps/ios/README-TestFlight.md
+  h_6bbd00fe0a456a 1-61
+apps/ios/ci_scripts/ci_pre_xcodebuild.sh
+  h_6bbd00fe0a456a 1-55
+apps/ios/project.yml
+  h_6bbd00fe0a456a 1-90
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0bf25a3b4aa208b78f370320795ae901afcaa832",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
