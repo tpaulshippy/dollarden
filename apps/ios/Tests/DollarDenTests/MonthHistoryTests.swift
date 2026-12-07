@@ -349,16 +349,10 @@ final class MonthHistoryTests: XCTestCase {
       store.addTransaction(tx)
     }
     try await coordinator.close("2026-12")
-<<<<<<< HEAD
-    // Locally immutable, remotely convergent (P1-5a): a strictly newer
-    // remote version still converges the DATA (LWW), while the descriptor
-    // stays closed and the gateway still rejects local edits.
-=======
     // Remote month-scoped writes no-op into a closed month (plan 11 P0-2):
     // the data does NOT converge while closed (the engine parks these
     // envelopes in the deferred queue for a later reopen), the descriptor
     // stays closed, and the gateway still rejects.
->>>>>>> 35f6423fa (Address review on plan 11: per-id tombstone clocks, closed-month enforcement, LWW docs)
     let store = try await coordinator.open("2026-12")
     var newer = tx
     newer.amountCents = 200
