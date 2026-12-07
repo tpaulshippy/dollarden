@@ -11,10 +11,11 @@
 -- devices so 0001-0003 stay untouched.
 --
 --   device_households <- enrollment binding: which 64-hex household hash a
---                        device may write. PUT/DELETE on /v2/sync/:hash reject
---                        any signed device whose binding != :hash (403), so a
+--                        device may write. PUT rejects any signed device
+--                        whose binding != the :hash path param (403), so a
 --                        device enrolled for household A can never write
---                        household B even when it learns B's hash.
+--                        household B even when it learns B's hash. (DELETE is
+--                        gone entirely -- 410 -- so it needs no gate.)
 --   household_invites <- single-use, 24h server invite codes. The first
 --                        device to claim a household binds openly (no invite
 --                        exists to mint one with); every later join, and every

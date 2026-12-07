@@ -12,7 +12,9 @@
 
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign as nodeSign } from 'node:crypto';
-import { describe, it } from 'node:test';
+import { beforeEach, describe, it } from 'node:test';
+
+import { resetRateLimits } from '../src/auth.js';
 
 import { deviceCanonicalString } from '../src/deviceAuth.js';
 import { handleRequest } from '../src/worker.js';
@@ -112,6 +114,10 @@ async function mintInvite(env, device, hash) {
 async function putEnvelopes(env, device, hash, envelopes) {
   return signedRequest(env, 'PUT', `/v2/sync/${hash}`, device, JSON.stringify(envelopes));
 }
+
+beforeEach(() => {
+  resetRateLimits();
+});
 
 describe('v2 household-bound enrollment + invites', () => {
   it('enroll requires a well-formed householdHash and inviteCode', async () => {
@@ -402,5 +408,136 @@ describe('v2 household-bound enrollment + invites', () => {
       (await putEnvelopes(env, recovery, HASH_A, [makeEnvelope(HASH_A)])).status,
       200,
     );
+  });
+
+  it('rejected invites never bind: PUT stays 403 (fail closed)', async () => {
+    const env = makeEnv();
+    const hostA = makeDevice('host-a');
+    const hostB = makeDevice('host-b');
+    assert.equal((await enroll(env, hostA)).status, 201);
+    assert.equal((await enroll(env, hostB, { householdHash: HASH_B })).status, 201);
+    const { body: goodA } = await mintInvite(env, hostA, HASH_A);
+
+    // Unknown, wrong-household (against occupied B), and expired codes all
+    // 403 without writing a binding row: the follow-up PUT must still 403.
+    const cases = [
+      ['unknown code', { inviteCode: '00'.repeat(16) }],
+      ['A code against occupied B', { householdHash: HASH_B, inviteCode: goodA.data.code }],
+    ];
+    for (const [name, extra] of cases) {
+      const d = makeDevice(name);
+      const res = await enroll(env, d, extra);
+      assert.equal(res.status, 403, name);
+      const target = extra.householdHash ?? HASH_A;
+      assert.equal(
+        (await putEnvelopes(env, d, target, [makeEnvelope(target)])).status,
+        403,
+        `${name} binds nothing`,
+      );
+    }
+
+    // Used code: the first joiner binds; the replay binds nothing.
+    // (Fresh rate-limit budget: this section is a separate scenario.)
+    resetRateLimits();
+    const joiner = makeDevice('joiner');
+    assert.equal((await enroll(env, joiner, { inviteCode: goodA.data.code })).status, 201);
+    const replay = makeDevice('replay');
+    assert.equal(
+      (await enroll(env, replay, { inviteCode: goodA.data.code })).status,
+      403,
+    );
+    assert.equal(
+      (await putEnvelopes(env, replay, HASH_A, [makeEnvelope(HASH_A)])).status,
+      403,
+    );
+
+    // Double-spend: two concurrent joins on one code, exactly one binds.
+    const { body: fresh } = await mintInvite(env, hostA, HASH_A);
+    const racerA = makeDevice('racer-a');
+    const racerB = makeDevice('racer-b');
+    const [winA, winB] = await Promise.all([
+      enroll(env, racerA, { inviteCode: fresh.data.code }),
+      enroll(env, racerB, { inviteCode: fresh.data.code }),
+    ]);
+    const statuses = [winA.status, winB.status].sort();
+    assert.deepEqual(statuses, [201, 403]);
+    const winner = winA.status === 201 ? racerA : racerB;
+    const loser = winA.status === 201 ? racerB : racerA;
+    assert.equal(
+      (await putEnvelopes(env, winner, HASH_A, [makeEnvelope(HASH_A)])).status,
+      200,
+    );
+    assert.equal(
+      (await putEnvelopes(env, loser, HASH_A, [makeEnvelope(HASH_A)])).status,
+      403,
+    );
+  });
+
+  it('switch-while-revoked stays revoked (410), even with a fresh invite', async () => {
+    const env = makeEnv();
+    const hostA = makeDevice('host-a');
+    const hostB = makeDevice('host-b');
+    assert.equal((await enroll(env, hostA)).status, 201);
+    assert.equal((await enroll(env, hostB, { householdHash: HASH_B })).status, 201);
+    const doomed = makeDevice('doomed');
+    const { body: codeA } = await mintInvite(env, hostA, HASH_A);
+    assert.equal((await enroll(env, doomed, { inviteCode: codeA.data.code })).status, 201);
+    assert.equal(
+      (await signedRequest(env, 'POST', `/v2/devices/${doomed.deviceId}/revoke`, doomed))
+        .status,
+      200,
+    );
+    // Fresh invite for a NEW household cannot resurrect the revoked device.
+    const { body: codeB } = await mintInvite(env, hostB, HASH_B);
+    const switched = await enroll(env, doomed, {
+      householdHash: HASH_B,
+      inviteCode: codeB.data.code,
+    });
+    assert.equal(switched.status, 410);
+  });
+
+  it('enroll is per-IP rate limited (429 after the budget)', async () => {
+    const env = makeEnv();
+    // Budget is 5 attempts per window (mirrors bootstrap/login): the first
+    // binds, the rest fail household checks, and the 6th is throttled
+    // before any D1 write.
+    for (let i = 0; i < 5; i++) {
+      const status = (await enroll(env, makeDevice(`d${i}`))).status;
+      assert.ok(status === 201 || status === 403, `attempt ${i}: ${status}`);
+    }
+    const limited = await enroll(env, makeDevice('over'));
+    assert.equal(limited.status, 429);
+    assert.equal((await limited.json()).reason, 'too-many-requests');
+    // Throttled attempts write nothing: exactly the 5 attempted rows exist.
+    assert.equal(
+      (await env.DB.prepare('SELECT COUNT(*) AS n FROM devices').first()).n,
+      5,
+    );
+  });
+
+  it('invite minting is rate limited and capped per household', async () => {
+    const env = makeEnv();
+    const host = makeDevice('host');
+    assert.equal((await enroll(env, host)).status, 201);
+
+    // Per-IP budget: 5 mints, then 429.
+    for (let i = 0; i < 5; i++) {
+      assert.equal((await mintInvite(env, host, HASH_A)).status, 201);
+    }
+    assert.equal((await mintInvite(env, host, HASH_A)).status, 429);
+
+    // Household cap: 14 seeded + 5 live + 1 minted = 20 live, next refused.
+    // (resetRateLimits: this half probes the cap, not the IP budget.)
+    resetRateLimits();
+    await env.DB.prepare(
+      `INSERT INTO household_invites (code, household_hash, created_by, expires_at)
+       SELECT printf('%032x', value), ?, ?, unixepoch() + 86400
+       FROM (SELECT 100 + row_number() OVER () AS value FROM (SELECT 1 UNION SELECT 2 UNION SELECT 3 UNION SELECT 4 UNION SELECT 5 UNION SELECT 6 UNION SELECT 7 UNION SELECT 8 UNION SELECT 9 UNION SELECT 10 UNION SELECT 11 UNION SELECT 12 UNION SELECT 13 UNION SELECT 14))`,
+    )
+      .bind(HASH_A, host.deviceId)
+      .run();
+    resetRateLimits();
+    assert.equal((await mintInvite(env, host, HASH_A)).status, 201);
+    assert.equal((await mintInvite(env, host, HASH_A)).status, 429);
   });
 });

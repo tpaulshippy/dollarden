@@ -100,6 +100,13 @@ public struct SettingsView: View {
                     syncMessage =
                       "Sync paused: this device's clock is behind the server. Wait a few minutes and tap Sync now again — if it keeps failing, re-enroll the device."
                     syncFailed = true
+                  } else if case SyncClient.SyncError.http(403) = error {
+                    // PUT-side household-mismatch: same guidance as the
+                    // enroll-side 403 above (e.g. enrollment lapsed or the
+                    // device was rebound elsewhere).
+                    syncMessage =
+                      "Sync not enrolled for this household — open Devices and join with a fresh server code from the host."
+                    syncFailed = true
                   } else if Self.isMissingIdentity(error) {
                     await runLegacy(engine: engine)
                   } else {

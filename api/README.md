@@ -162,7 +162,7 @@ wrangler secret put JWT_SECRET
 ```bash
 cd api
 
-# Unit + round-trip tests (zero deps, node >= 22): 160 tests, exit 0
+# Unit + round-trip tests (zero deps, node >= 22): 164 tests, exit 0
 node --test test/*.test.js
 
 # Wire-compat against the real @actual-app/crdt protobuf implementation
@@ -274,11 +274,17 @@ code minted by a device already bound to that household
 file-key invites (which wrap the ChaChaPoly file key): the server code
 authorizes *enrollment* and carries no key material.
 
+Rollout: this is breaking for pre-binding clients — they send no
+`householdHash`, so enroll 400s and their writes 403 as legacy-unbound.
+Ship the server and the app update together; old installs recover by
+updating and re-syncing (same `deviceId` re-enrolls and binds, no invite
+needed unless another device is already bound).
+
 | Route | Auth | What |
 |---|---|---|
-| `POST /v2/devices` | open shape, invite-gated | Enroll `{deviceId UUIDv4, publicKey b64-32B, displayName? ≤64, householdHash 64-hex, inviteCode? 32-hex}` → 201 first-claim-or-join / 200 rejoin-or-switch / 409 key-mismatch / 410 revoked / 403 `invite-required` (occupied, no code) or `invite-invalid` (unknown/used/expired/wrong-household) / 400 |
+| `POST /v2/devices` | open shape, invite-gated | Enroll `{deviceId UUIDv4, publicKey b64-32B, displayName? ≤64, householdHash 64-hex, inviteCode? 32-hex}` → 201 first-claim-or-join / 200 rejoin-or-switch / 409 key-mismatch / 410 revoked / 403 `invite-required` (occupied, no code) or `invite-invalid` (unknown/used/expired/wrong-household) / 400 / 429 per-IP rate limited |
 | `POST /v2/devices/:id/revoke` | device sig | Self-revoke → 404 unknown / 401 bad sig / 403 cross-device / 200. Revocation keeps the binding row; a revoked device re-enrolling gets 410 even with a fresh invite — recovery means a new `deviceId`. When the last active device of a household is revoked the claim re-opens (first-claim rules again). |
-| `POST /v2/sync/:hash/invites` | device sig + bound to `:hash` | Mint a single-use 24h invite → 201 `ok({code, expiresAt})` / 401 bad sig-or-revoked / 403 `household-mismatch` (signer bound elsewhere, or legacy unbound — re-enroll first) |
+| `POST /v2/sync/:hash/invites` | device sig + bound to `:hash` | Mint a single-use 24h invite → 201 `ok({code, expiresAt})` / 401 bad sig-or-revoked / 403 `household-mismatch` (signer bound elsewhere, or legacy unbound — re-enroll first) / 429 per-IP rate limited or household live-invite cap reached |
 | `GET /v2/sync/:hash[?since=ISO][?afterSeq=N&limit=M]` | open | Envelopes (`ORDER BY rowid`, `limit` default 500 cap 1000): `since` and `afterSeq` are alternatives — `afterSeq` wins and `since` is ignored when `afterSeq` is present. Every effective write mints a fresh rowid, so edits to already-seen envelopes re-appear (no stale reads). `hasMore` continuation is only usable via `afterSeq` (resume with the returned `lastSeq`; a `since` scan has no stable cursor). An empty page returns `lastSeq` equal to the requested `afterSeq` (not 0) so the client keeps its cursor → `ok({envelopes, lastSeq, hasMore})` |
 | `PUT /v2/sync/:hash` | device sig + bound to `:hash` | Batch ≤500, 1 MiB body cap, validate-first, atomic LWW per id (canonical millis `updatedAt`) → `ok({stored:[ids]})` / 403 `household-mismatch` (legacy devices enrolled before the binding migration re-enroll with the same `deviceId` to bind — openly if no device is bound yet, else with an invite) |
 | `DELETE /v2/sync/:hash` | — | Gone (`410 gone-tombstone-via-put`): no one-call wipe; delete per envelope via `PUT [{...deleted:true}]` |

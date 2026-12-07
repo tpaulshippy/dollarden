@@ -7,8 +7,9 @@
 // device that learned a 64-hex household hash could write that household.
 // Devices are now bound to exactly one household at enrollment time
 // (device_households.household_hash, migration 0004 -- logically
-// devices.household_hash), and PUT/DELETE reject a signed device whose
-// binding != the :hash path param (403 household-mismatch).
+// devices.household_hash), and PUT rejects a signed device whose binding
+// != the :hash path param (403 household-mismatch). DELETE is gone (410),
+// so it needs no binding check.
 //
 // Enrollment rules (POST /v2/devices {deviceId, publicKey, displayName?,
 // householdHash, inviteCode?}):
@@ -26,10 +27,16 @@
 //     invite-invalid), binding is rebound, 200.
 //   revoked -> 410, key mismatch -> 409 (both before any household logic).
 
+import { consumeRateLimit, tooManyRequests } from './auth.js';
 import { authenticateDevice } from './deviceAuth.js';
 import { decodeB64Strict, E2E_HASH_RE, UUID_V4_RE } from './e2e.js';
 
 const MAX_JSON_BYTES = 1024 * 1024;
+
+// Cap on live (unused, unexpired) invites per household: one bound device
+// cannot inflate household_invites without bound. 20 leaves generous room
+// for family fleets while keeping the table trivially small.
+const MAX_ACTIVE_INVITES = 20;
 
 // Server invite codes: 128-bit entropy, 32 lowercase hex chars, single-use,
 // 24h expiry. Distinct from the client-side kc3 file-key invites (which wrap
@@ -48,6 +55,14 @@ function json(data, status = 200) {
 const ok = data => json({ status: 'ok', data });
 const err = (reason, status = 400) =>
   json({ status: 'error', reason }, status);
+
+function clientIp(req) {
+  return (
+    req.headers.get('cf-connecting-ip') ||
+    req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ||
+    'unknown'
+  );
+}
 
 async function readJsonObject(req) {
   let text;
@@ -118,6 +133,9 @@ async function bindDevice(db, deviceId, householdHash) {
 // 201 bound / 200 idempotent-or-switched / 409 different-key / 410 revoked /
 // 403 invite-required|invite-invalid / 400 invalid.
 export async function enrollDevice(req, env) {
+  // Open D1-writing endpoint like bootstrap/login: per-IP budget first, so
+  // one caller cannot inflate devices/device_households without bound.
+  if (!consumeRateLimit(`enroll:${clientIp(req)}`)) return tooManyRequests();
   const { body, invalid } = await readJsonObject(req);
   if (invalid) return err('invalid-payload');
   const {
@@ -208,41 +226,48 @@ export async function enrollDevice(req, env) {
     return json({ status: 'ok', data: { deviceId } }, isNew ? 201 : 200);
   }
   if (inviteCode === undefined) return err('invite-required', 403);
-  // Atomic consume: the UPDATE claims the code only when it is unused,
-  // unexpired, and minted for THIS household. A concurrent join racing the
-  // same code loses here (changes === 0) and gets invite-invalid, never a
-  // double-spend. Batched with the bind so a crash cannot burn the invite
-  // without binding (or bind without burning it).
-  const results = await env.DB.batch([
-    env.DB.prepare(
-      `UPDATE household_invites SET used_at = unixepoch(), used_by = ?
-       WHERE code = ? AND household_hash = ?
-         AND used_at IS NULL AND expires_at > unixepoch()`,
-    ).bind(deviceId, inviteCode, householdHash),
-    env.DB.prepare(
-      `INSERT INTO device_households (device_id, household_hash, bound_at)
-       VALUES (?, ?, unixepoch())
-       ON CONFLICT (device_id) DO UPDATE SET
-         household_hash = excluded.household_hash, bound_at = unixepoch()`,
-    ).bind(deviceId, householdHash),
-  ]);
-  if ((results[0].meta?.changes ?? 0) !== 1) {
-    return err('invite-invalid', 403);
-  }
+  // Fail closed, sequentially: consume first, bind only on success. The
+  // single conditional UPDATE is atomic, so exactly one concurrent consumer
+  // wins a raced code (losers get changes === 0 -> invite-invalid AND no
+  // binding). This must NOT be a batch: D1 batch() runs statements
+  // sequentially without rollback, so a batched unconditional bind would
+  // write the binding even when the conditional consume matched nothing --
+  // voiding the invite gate while reporting invite-invalid.
+  const consumed = await env.DB.prepare(
+    `UPDATE household_invites SET used_at = unixepoch(), used_by = ?
+     WHERE code = ? AND household_hash = ?
+       AND used_at IS NULL AND expires_at > unixepoch()`,
+  )
+    .bind(deviceId, inviteCode, householdHash)
+    .run();
+  if ((consumed.meta?.changes ?? 0) !== 1) return err('invite-invalid', 403);
+  // A crash between consume and bind burns the invite without binding (fail
+  // closed); the host mints another. The reverse order would be worse: a
+  // crash between bind and consume would grant access on a still-live code.
+  await bindDevice(env.DB, deviceId, householdHash);
   return json({ status: 'ok', data: { deviceId } }, isNew ? 201 : 200);
 }
 
 // POST /v2/sync/:hash/invites (signed): mint a single-use 24h invite code
 // for :hash. The signer must be an active device bound to :hash (401 bad
 // sig/revoked, 403 household-mismatch otherwise) -> 201 {code, expiresAt}
-// (expiresAt is canonical millis ISO, like envelope updatedAt).
+// (expiresAt is canonical millis ISO, like envelope updatedAt). Per-IP
+// rate-limited and capped at MAX_ACTIVE_INVITES live codes per household.
 export async function createInvite(req, env, hash) {
+  if (!consumeRateLimit(`invite:${clientIp(req)}`)) return tooManyRequests();
   const auth = await authenticateDevice(req, env);
   if (!auth) return err('unauthorized', 401);
   if ((await getBinding(env.DB, auth.deviceId)) !== hash) {
     // Legacy unbound devices cannot mint: bind (re-enroll) first.
     return err('household-mismatch', 403);
   }
+  const active = await env.DB.prepare(
+    `SELECT COUNT(*) AS n FROM household_invites
+     WHERE household_hash = ? AND used_at IS NULL AND expires_at > unixepoch()`,
+  )
+    .bind(hash)
+    .first();
+  if ((active?.n ?? 0) >= MAX_ACTIVE_INVITES) return tooManyRequests();
   for (let attempt = 0; attempt < 3; attempt++) {
     const code = randomInviteCode();
     const expiresAt = new Date(Date.now() + INVITE_TTL_SECONDS * 1000);

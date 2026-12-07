@@ -106,8 +106,13 @@ export class FakeD1 {
   }
 
   async batch(statements) {
-    // D1 executes batch() transactionally (all-or-nothing): emulate that so
-    // tests cannot pass with partial writes that production would roll back.
+    // Transactional here (pinned by helpers.test.js), but production D1
+    // batch() only runs statements sequentially WITHOUT rollback -- so the
+    // worker must never depend on batch atomicity. A conditional statement
+    // matching zero rows does not stop later statements in prod; code
+    // needing all-or-nothing must sequence single atomic statements and
+    // check each result (see enrollDevice's consume-then-bind, which binds
+    // only after the conditional consume reports changes === 1).
     const out = [];
     this.db.exec('BEGIN');
     try {

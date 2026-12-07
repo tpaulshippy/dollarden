@@ -13,7 +13,9 @@
 
 import assert from 'node:assert/strict';
 import { generateKeyPairSync, sign as nodeSign } from 'node:crypto';
-import { describe, it } from 'node:test';
+import { beforeEach, describe, it } from 'node:test';
+
+import { resetRateLimits } from '../src/auth.js';
 
 import { deviceCanonicalString } from '../src/deviceAuth.js';
 import { handleRequest } from '../src/worker.js';
@@ -129,6 +131,10 @@ async function enroll(env, device, extra = {}) {
     env,
   );
 }
+
+beforeEach(() => {
+  resetRateLimits();
+});
 
 describe('v2 blind E2E sync + device enrollment', () => {
   it('hash guard rejects non-64-hex before auth', async () => {

@@ -256,8 +256,10 @@ public struct DeviceEnrollmentView: View {
           inviteCode: trimmed.isEmpty ? nil : trimmed)
       } catch let authError as DeviceAuth.AuthError where authError == .http(403) {
         // Occupied household and the code is missing/invalid/used: nothing
-        // local changed — the host mints a fresh one (single-use, 24h).
-        pendingSwitchCode = nil
+        // local changed — the host mints a fresh one (single-use, 24h). The
+        // armed household-switch gate stays armed (only editing the code
+        // disarms it), so the user taps Join again right after pasting the
+        // fresh server code instead of re-arming the gate.
         joinSucceeded = false
         joinMessage =
           "The server needs a fresh code from the host: Devices → Show server code (each code works once, then ask for a new one)."
