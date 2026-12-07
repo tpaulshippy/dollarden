@@ -1,0 +1,18 @@
+apps/ios/Sources/DollarDen/Sync/SyncClient.swift
+  h_6bbd00fe0a456a 14-16,18-21,24,67-71,304,314-318,326-352,362,370-377,379,381-396,398-430
+apps/ios/Tests/DollarDenTests/V2SyncTests.swift
+  h_6bbd00fe0a456a 105,350-602
+upcoming-release-notes/fix-v2-replay-and-wipe.md
+  h_6bbd00fe0a456a 6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6978e0616002ac432043b6174b457c1aba975323",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
