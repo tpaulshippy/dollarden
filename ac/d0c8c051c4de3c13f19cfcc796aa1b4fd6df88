@@ -1,0 +1,16 @@
+plans/05-planned-income.md
+  h_6bbd00fe0a456a 37-43,94-98,117-122,136-139
+plans/06-assignment-ledger.md
+  h_6bbd00fe0a456a 87-88
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "acd0c8c051c4de3c13f19cfcc796aa1b4fd6df88",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
