@@ -229,27 +229,43 @@ public struct BudgetHomeView: View {
   @ViewBuilder
   private var incomeCard: some View {
     if store.liveExpectations.isEmpty {
-      Button { editingIncome = true } label: {
-        HStack {
-          Label("Planned income", systemImage: "dollarsign.circle")
-            .foregroundStyle(.primary)
-          Spacer()
-          Text(Money.string(cents: store.month.plannedIncome))
-            .font(.headline)
-            .monospacedDigit()
-            .foregroundStyle(.primary)
-          Image(systemName: "chevron.right")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
+      // Scalar path (legacy months): edit the scalar, or add the first
+      // line item (cubic PR #12 — without this, the new-category fallback
+      // in AddIncomeSheet is unreachable for new budgets).
+      VStack(alignment: .leading, spacing: 0) {
+        Button { editingIncome = true } label: {
+          HStack {
+            Label("Planned income", systemImage: "dollarsign.circle")
+              .foregroundStyle(.primary)
+            Spacer()
+            Text(Money.string(cents: store.month.plannedIncome))
+              .font(.headline)
+              .monospacedDigit()
+              .foregroundStyle(.primary)
+            Image(systemName: "chevron.right")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          }
+          .padding()
         }
-        .padding()
-        .background(
-          RoundedRectangle(cornerRadius: 12)
-            .fill(Color.secondary.opacity(0.12))
-        )
+        .buttonStyle(.plain)
+        .accessibilityHint("Edit planned income")
+        Divider().padding(.horizontal)
+        Button { showingAddIncome = true } label: {
+          HStack {
+            Label("Add Income", systemImage: "plus.circle")
+              .foregroundStyle(.green)
+            Spacer()
+          }
+          .padding()
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Add the first expected paycheck")
       }
-      .buttonStyle(.plain)
-      .accessibilityHint("Edit planned income")
+      .background(
+        RoundedRectangle(cornerRadius: 12)
+          .fill(Color.secondary.opacity(0.12))
+      )
     } else {
       incomeLineItemsCard
     }
@@ -731,14 +747,10 @@ struct AddIncomeSheet: View {
   @State private var categoryID: UUID?
   @State private var newCategoryName = ""
 
-  private var allCategories: [(group: String, category: BudgetCategory)] {
-    let groups = store.month.groups.sorted(by: {
-      ($0.name.localizedCaseInsensitiveCompare("Income") == .orderedSame)
-        && ($1.name.localizedCaseInsensitiveCompare("Income") != .orderedSame)
-    })
-    return groups.flatMap { group in
-      group.categories.map { (group: group.name, category: $0) }
-    }
+  private var incomeCategories: [BudgetCategory] {
+    store.month.groups.filter {
+      CategoryGroup.isIncomeGroupName($0.name)
+    }.flatMap(\.categories)
   }
 
   private var amountCents: Int? {
@@ -750,9 +762,31 @@ struct AddIncomeSheet: View {
     newCategoryName.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
+  /// The picked category already backs another live paycheck (cubic PR #12:
+  /// one category per row) — Save stays off with a hint.
+  private var pickedOccupied: Bool {
+    guard resolvedCategoryName.isEmpty, let picked = categoryID else { return false }
+    return store.expectationExists(forCategory: picked)
+  }
+
+  private var monthRange: ClosedRange<Date>? {
+    let parts = store.month.monthKey.split(separator: "-").compactMap { Int($0) }
+    guard parts.count == 2 else { return nil }
+    var comps = DateComponents()
+    comps.year = parts[0]
+    comps.month = parts[1]
+    comps.day = 1
+    let calendar = Calendar.current
+    guard let start = calendar.date(from: comps),
+      let next = calendar.date(byAdding: .month, value: 1, to: start)
+    else { return nil }
+    return start...(next.addingTimeInterval(-1))
+  }
+
   private var isValid: Bool {
     !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
       && amountCents != nil
+      && !pickedOccupied
       && (categoryID != nil || !resolvedCategoryName.isEmpty)
   }
 
@@ -765,23 +799,38 @@ struct AddIncomeSheet: View {
             .decimalKeyboard()
         }
         Section("Category") {
-          if allCategories.isEmpty {
-            TextField("New income category", text: $newCategoryName)
-            Text("No categories yet — this creates one in a new Income group.")
-              .font(.footnote)
-              .foregroundStyle(.secondary)
-          } else {
+          // Income-group categories only (cubic PR #12): binding an expense
+          // category would count its spending as income received. One
+          // category backs one live row, so a fresh name is usually right.
+          if !incomeCategories.isEmpty {
             Picker("Income category", selection: $categoryID) {
-              ForEach(allCategories, id: \.category.id) { entry in
-                Text("\(entry.group) · \(entry.category.name)").tag(entry.category.id as UUID?)
+              ForEach(incomeCategories) { category in
+                Text(category.name).tag(category.id as UUID?)
               }
             }
+            if pickedOccupied {
+              Text("That category already backs a live paycheck — pick another or enter a new name below.")
+                .font(.footnote)
+                .foregroundStyle(.orange)
+            }
+          }
+          TextField("Or new income category", text: $newCategoryName)
+          if incomeCategories.isEmpty {
+            Text("No income categories yet — this creates one in a new Income group.")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
           }
         }
         Section("Expected date") {
           Toggle("Specific date", isOn: $hasDate)
           if hasDate {
-            DatePicker("Pay date", selection: $date, displayedComponents: .date)
+            // Month-scoped rows (cubic PR #12): the picker cannot leave
+            // the month (the store clamps API misuse to nil the same way).
+            if let range = monthRange {
+              DatePicker("Pay date", selection: $date, in: range, displayedComponents: .date)
+            } else {
+              DatePicker("Pay date", selection: $date, displayedComponents: .date)
+            }
           } else {
             Text("Any time this month.")
               .font(.footnote)
@@ -792,7 +841,13 @@ struct AddIncomeSheet: View {
       .navigationTitle("Add income")
       .onAppear {
         if categoryID == nil {
-          categoryID = allCategories.first?.category.id
+          // Prefer an untracked income category so Save is valid immediately.
+          categoryID = incomeCategories.first(where: { cat in
+            !store.expectationExists(forCategory: cat.id)
+          })?.id ?? incomeCategories.first?.id
+        }
+        if let range = monthRange {
+          date = min(max(date, range.lowerBound), range.upperBound)
         }
       }
       .toolbar {
@@ -805,10 +860,10 @@ struct AddIncomeSheet: View {
             let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedName.isEmpty else { return }
             let catID: UUID?
-            if let picked = categoryID {
-              catID = picked
-            } else {
+            if !resolvedCategoryName.isEmpty {
               catID = store.ensureIncomeCategory(named: resolvedCategoryName)
+            } else {
+              catID = categoryID
             }
             guard let catID else { return }
             if store.addIncomeExpectation(
@@ -835,10 +890,6 @@ struct IncomeDetailSheet: View {
 
   private var expectation: IncomeExpectation? {
     store.liveExpectations.first(where: { $0.id == expectationID })
-  }
-
-  private var planDate: Date {
-    expectation?.expectedDate ?? firstOfMonth(store.month.monthKey)
   }
 
   var body: some View {
@@ -891,27 +942,39 @@ struct IncomeDetailSheet: View {
         HStack {
           Label("Expected", systemImage: "calendar")
           Spacer()
-          Text(planDate.formatted(.dateTime.month(.abbreviated).day()))
-            .foregroundStyle(.secondary)
+          // No fallback date (cubic PR #12): nil means any time this
+          // month — showing the 1st would invent a payday.
+          Text(
+            row.expectedDate.map {
+              $0.formatted(.dateTime.month(.abbreviated).day())
+            } ?? "Any time this month"
+          )
+          .foregroundStyle(.secondary)
         }
         Toggle("Hold for next month", isOn: Binding(
           get: { row.heldForNextMonth },
           set: { store.setHeldForNextMonth(id: row.id, held: $0) }
         ))
-        Text("Held paychecks leave this month's budget and count toward next month.")
+        // No next-month promise (cubic PR #12): holding only excludes the
+        // row from this month — cross-month pickup is plan 10's lane.
+        Text("Held paychecks are excluded from this month's budget.")
           .font(.footnote)
           .foregroundStyle(.secondary)
       }
       Section("Activity This Month") {
         HStack {
-          Label("Planned This Month", systemImage: "doc.plaintext")
+          // Held rows are not planned this month (cubic PR #12): label
+          // the expectation accordingly instead of double-counting intent.
+          Label(
+            row.heldForNextMonth ? "Held for Next Month" : "Planned This Month",
+            systemImage: "doc.plaintext")
           Spacer()
           Text(Money.string(cents: row.expectedAmount))
             .monospacedDigit()
             .foregroundStyle(.secondary)
         }
         .accessibilityLabel(
-          "Planned this month, \(Money.string(cents: row.expectedAmount))")
+          "\(row.heldForNextMonth ? "Held for next month" : "Planned this month"), \(Money.string(cents: row.expectedAmount))")
         ForEach(store.incomeTransactions(for: row)) { tx in
           HStack {
             VStack(alignment: .leading, spacing: 1) {
@@ -944,17 +1007,6 @@ struct IncomeDetailSheet: View {
       }
     }
   }
-}
-
-/// First day of "2026-12" (falls back to today for malformed keys).
-private func firstOfMonth(_ monthKey: String) -> Date {
-  let parts = monthKey.split(separator: "-").compactMap { Int($0) }
-  guard parts.count == 2 else { return Date() }
-  var comps = DateComponents()
-  comps.year = parts[0]
-  comps.month = parts[1]
-  comps.day = 1
-  return Calendar.current.date(from: comps) ?? Date()
 }
 
 private struct EditPlannedSheet: View {

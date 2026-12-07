@@ -500,9 +500,10 @@ final class IncomeTests: XCTestCase {
     // Two devices set different scalars offline: each migrates the SAME
     // deterministic row id with its own amount/clock and enqueues both the
     // scalar and the row. Full exchange converges last-writer-wins on the
-    // row; scalars follow the derived sum on both sides.
+    // row; scalars follow the derived sum on both sides. One shared fixture
+    // (same category UUIDs) so convergence holds with a shared category.
     let (monthA, _, _) = incomeMonth()
-    let (monthB, _, _) = incomeMonth()
+    let monthB = monthA
     let dirA = try makeTempDir()
     let dirB = try makeTempDir()
     defer {
@@ -605,8 +606,7 @@ final class IncomeTests: XCTestCase {
     XCTAssertEqual(after.plannedIncome, 0)
   }
 
-  func testIncomeGroupActivityIsNotSpending() async throws {
-    // "Income" (any case) marks the group: received money never inflates
+  func testIncomeGroupActivityIsNotSpending() async throws {    // "Income" (any case) marks the group: received money never inflates
     // Spent and never trips the overspent/cover warning.
     XCTAssertTrue(CategoryGroup(name: "Income").isIncomeGroup)
     XCTAssertTrue(CategoryGroup(name: "  income ").isIncomeGroup)
@@ -642,5 +642,207 @@ final class IncomeTests: XCTestCase {
     let paycheckSpent = current.groups.flatMap(\.categories)
       .first(where: { $0.id == payID })?.spent
     XCTAssertEqual(paycheckSpent, 900_000)
+  }
+
+  // MARK: - Cubic PR #12 regressions
+
+  func testExpenseCategoryCannotBackAnExpectation() async throws {
+    // incomeMonth's Groceries category is in "Everyday", not "Income".
+    let (month, payID, spendID) = incomeMonth()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, outbox) = try await seedStore(dir: dir, month: month)
+
+    // Expense categories refuse (store-level, not just the sheet).
+    let bad = await store.addIncomeExpectation(
+      name: "Groceries", incomeCategoryID: spendID, expectedAmount: 100)
+    XCTAssertNil(bad)
+    let good = await store.addIncomeExpectation(
+      name: "Paycheck", incomeCategoryID: payID, expectedAmount: 100_000)
+    XCTAssertNotNil(good)
+    // Updates cannot move a row onto an expense category either.
+    var rows = await store.liveExpectations
+    var moved = try XCTUnwrap(rows.first)
+    moved.incomeCategoryID = spendID
+    await store.updateIncomeExpectation(moved)
+    rows = await store.liveExpectations
+    XCTAssertEqual(rows.first?.incomeCategoryID, payID)
+    XCTAssertEqual(outbox.pending.count, 1, "only the create enqueued")
+  }
+
+  func testMigrationSkipsExpenseFallback() async throws {
+    // A legacy scalar month with NO income group migrates nothing (cubic
+    // PR #12: no arbitrary expense fallback) and keeps the scalar path.
+    let foodID = UUID()
+    let month = BudgetMonth(
+      monthKey: "2026-12", plannedIncome: 75_000,
+      groups: [CategoryGroup(
+        name: "Everyday",
+        categories: [BudgetCategory(id: foodID, name: "Groceries", planned: 50_000)])])
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, outbox) = try await seedStore(dir: dir, month: month)
+    let emptyLive = await store.liveExpectations
+    XCTAssertTrue(emptyLive.isEmpty)
+    let effective = await store.effectivePlannedIncome
+    XCTAssertEqual(effective, 0, "no rows: scalar path untouched")
+    let scalar = await store.month.plannedIncome
+    XCTAssertEqual(scalar, 75_000)
+    XCTAssertTrue(outbox.pending.isEmpty, "silent migration enqueues nothing")
+  }
+
+  func testFirstRowPreservesLegacyScalar() async throws {
+    // Legacy scalar + no income category at load: nothing migrates. Once an
+    // income category exists, the first line item migrates the scalar to
+    // the canonical row (different amount / different category).
+    let foodID = UUID()
+    let month = BudgetMonth(
+      monthKey: "2026-12", plannedIncome: 500_000,
+      groups: [CategoryGroup(
+        name: "Everyday",
+        categories: [BudgetCategory(id: foodID, name: "Groceries", planned: 50_000)])])
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, outbox) = try await seedStore(dir: dir, month: month)
+    let preLive = await store.liveExpectations
+    XCTAssertTrue(preLive.isEmpty)
+    // Two income categories: the new row takes Bonus, the canonical
+    // migration takes Paycheck — both visible, nothing discarded.
+    let payOpt = await store.ensureIncomeCategory(named: "Paycheck")
+    let pay = try XCTUnwrap(payOpt)
+    let bonusOpt = await store.ensureIncomeCategory(named: "Bonus")
+    let bonus = try XCTUnwrap(bonusOpt)
+    _ = pay
+
+    let first = await store.addIncomeExpectation(
+      name: "Bonus", incomeCategoryID: bonus, expectedAmount: 100_000)
+    XCTAssertNotNil(first)
+    let live = await store.liveExpectations
+    XCTAssertEqual(live.count, 2, "canonical legacy row + the new line item")
+    let canonical = live.first(where: { $0.expectedAmount == 500_000 })
+    XCTAssertNotNil(canonical, "legacy scalar migrated, not discarded")
+    XCTAssertEqual(canonical?.incomeCategoryID, pay)
+    let effective = await store.effectivePlannedIncome
+    XCTAssertEqual(effective, 600_000)
+    XCTAssertTrue(outbox.pending.contains(where: {
+      if case .incomeExpectation = $0 { return true }
+      return false
+    }))
+  }
+
+  func testFirstRowAbsorbsMatchingScalar() async throws {
+    // Same amount as the legacy scalar: the new row IS the scalar (no
+    // duplicate canonical row).
+    let foodID = UUID()
+    let month = BudgetMonth(
+      monthKey: "2026-12", plannedIncome: 100_000,
+      groups: [CategoryGroup(
+        name: "Everyday",
+        categories: [BudgetCategory(id: foodID, name: "Groceries", planned: 50_000)])])
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    let payOpt = await store.ensureIncomeCategory(named: "Paycheck")
+    let pay = try XCTUnwrap(payOpt)
+    let first = await store.addIncomeExpectation(
+      name: "My Paycheck", incomeCategoryID: pay, expectedAmount: 100_000)
+    XCTAssertNotNil(first)
+    let live = await store.liveExpectations
+    XCTAssertEqual(live.count, 1)
+    XCTAssertEqual(live.first?.name, "My Paycheck")
+    let effective = await store.effectivePlannedIncome
+    XCTAssertEqual(effective, 100_000)
+  }
+
+  func testSharedCategoryRejected() async throws {
+    // One category backs one live row: a second row on the same category
+    // refuses, and updates cannot steal an occupied link.
+    let (month, payID, _) = incomeMonth()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, outbox) = try await seedStore(dir: dir, month: month)
+    let bonusID = await store.ensureIncomeCategory(named: "Bonus")
+    let bonus = try XCTUnwrap(bonusID)
+    let first = await store.addIncomeExpectation(
+      name: "Paycheck", incomeCategoryID: payID, expectedAmount: 100_000)
+    XCTAssertNotNil(first)
+    let dupe = await store.addIncomeExpectation(
+      name: "Second", incomeCategoryID: payID, expectedAmount: 50_000)
+    XCTAssertNil(dupe, "occupied category refuses")
+    let second = await store.addIncomeExpectation(
+      name: "Bonus", incomeCategoryID: bonus, expectedAmount: 50_000)
+    XCTAssertNotNil(second)
+    var rows = await store.liveExpectations
+    var steal = try XCTUnwrap(rows.first(where: { $0.id == second }))
+    steal.incomeCategoryID = payID
+    await store.updateIncomeExpectation(steal)
+    rows = await store.liveExpectations
+    XCTAssertEqual(
+      rows.first(where: { $0.id == second })?.incomeCategoryID, bonus)
+    // Two creates enqueued; the refused ops added nothing.
+    XCTAssertEqual(outbox.pending.count, 2)
+  }
+
+  func testRemoteMalformedRowsAreSkipped() async throws {
+    let (month, payID, _) = incomeMonth()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    var blank = IncomeExpectation(
+      incomeCategoryID: payID, monthKey: "2026-12", name: "  ",
+      expectedAmount: 100)
+    await store.applyRemoteChange(monthKey: "2026-12", change: .incomeExpectation(blank))
+    blank.expectedAmount = 0
+    blank.name = "Zero"
+    await store.applyRemoteChange(monthKey: "2026-12", change: .incomeExpectation(blank))
+    let skippedLive = await store.liveExpectations
+    XCTAssertTrue(skippedLive.isEmpty)
+    let scalar = await store.month.plannedIncome
+    XCTAssertEqual(scalar, 0, "skipped rows never touch derived income")
+  }
+
+  func testOutOfMonthDatesClampToNil() async throws {
+    let (month, payID, _) = incomeMonth()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    // 2026-11-11 on a 2026-12 row degrades to any-time-this-month.
+    let outOfMonth = Date(timeIntervalSince1970: 1_794_355_200)
+    let idOpt = await store.addIncomeExpectation(
+      name: "Paycheck", incomeCategoryID: payID, expectedAmount: 100_000,
+      expectedDate: outOfMonth)
+    let id = try XCTUnwrap(idOpt)
+    let rows = await store.liveExpectations
+    XCTAssertNil(rows.first(where: { $0.id == id })?.expectedDate)
+    // In-month dates survive, including via update (2026-12-15).
+    var row = try XCTUnwrap(rows.first(where: { $0.id == id }))
+    row.expectedDate = Date(timeIntervalSince1970: 1_797_292_800)
+    await store.updateIncomeExpectation(row)
+    let rows2 = await store.liveExpectations
+    XCTAssertNotNil(rows2.first(where: { $0.id == id })?.expectedDate)
+  }
+
+  func testSameCategoryAbsorbsCanonical() async throws {
+    // One income category, different amount: the explicit new input wins
+    // the canonical id instead of stacking a duplicate link.
+    let foodID = UUID()
+    let month = BudgetMonth(
+      monthKey: "2026-12", plannedIncome: 500_000,
+      groups: [CategoryGroup(
+        name: "Everyday",
+        categories: [BudgetCategory(id: foodID, name: "Groceries", planned: 50_000)])])
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    let absorbPayOpt = await store.ensureIncomeCategory(named: "Paycheck")
+    let absorbPay = try XCTUnwrap(absorbPayOpt)
+    let first = await store.addIncomeExpectation(
+      name: "Paycheck", incomeCategoryID: absorbPay, expectedAmount: 100_000)
+    XCTAssertNotNil(first)
+    let live = await store.liveExpectations
+    XCTAssertEqual(live.count, 1)
+    XCTAssertEqual(live.first?.expectedAmount, 100_000)
+    let effective = await store.effectivePlannedIncome
+    XCTAssertEqual(effective, 100_000)
   }
 }
