@@ -1,0 +1,14 @@
+apps/ios/Sources/DollarDen/Store/MonthStore.swift
+  h_6bbd00fe0a456a 162,459-461,463-464
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "efd52691981f5366bf6ad293291c843d32786f37",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
