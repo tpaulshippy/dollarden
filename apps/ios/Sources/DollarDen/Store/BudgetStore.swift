@@ -2026,6 +2026,22 @@ public final class BudgetStore: ObservableObject {
     saveAccountLedger()
   }
 
+  /// Explicit institution edit (plan 13 — "edit nickname/institution"):
+  /// cash rows have no institution (the field is hidden, never written).
+  /// Same validated envelope path as renames; blank clears to "".
+  public func setInstitutionName(id: UUID, institutionName: String) {
+    guard let idx = accounts.firstIndex(where: { $0.id == id && !$0.tombstone }) else {
+      return
+    }
+    guard accounts[idx].kind == .banking else { return }
+    let trimmed = institutionName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard accounts[idx].institutionName != trimmed else { return }
+    accounts[idx].institutionName = trimmed
+    accounts[idx].updatedAt = max(Date(), accounts[idx].updatedAt.addingTimeInterval(0.001))
+    outbox.append(.account(accounts[idx]), monthKey: "")
+    saveAccountLedger()
+  }
+
   /// Reopen a closed account (clear the date; plan 04 §3). Unknown, open, or
   /// deleted rows are a no-op.
   public func reopenAccount(id: UUID) {
