@@ -119,9 +119,7 @@ public var accountID: UUID?            // nil = unassigned (legacy)
 - Web check: shared months show identical budget totals (accounts carry no
   budget amounts, only the transaction link).
 
-## 6. Open questions
+## 6. Decisions (locked)
 
-- Default account when several are open: last-used wins (recommend);
-  confirm in UI review.
-- Cash `institutionName`: hide the field for cash, or allow e.g. “Wallet”?
-  Recommend hide — nickname covers it.
+- Default account when several are open: last-used wins.
+- Cash `institutionName`: hidden — nickname covers it.

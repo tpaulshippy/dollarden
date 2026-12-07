@@ -129,9 +129,8 @@ linked income category (reuse existing `sum-amount` semantics);
 - Free-tier: expectations ride existing envelope pages — no new endpoints,
   no extra cron, no D1 migration.
 
-## 6. Open questions
+## 6. Decisions (locked)
 
 - An expectation links to its schedule from the start (`scheduleID`);
   auto-post on payday reuses the existing schedule machinery.
-- Should holding be per-item or whole-month? Per-item composes to
-  whole-month; confirm in UI review.
+- Holding is per-item (composes to whole-month).

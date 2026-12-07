@@ -171,10 +171,8 @@ difference[acct]      = acct.balance − assignedBalance[acct]
 - Free-tier: both entities ride existing envelope pages; map/flag lists are
   client-paginated; no new endpoints, cron, or D1 migration.
 
-## 6. Open questions
+## 6. Decisions (locked)
 
-- Should a fund target block overspend elsewhere (hard) or just display
-  progress (soft)? Recommend soft — Actual’s envelope math stays
+- Fund targets are soft progress displays; envelope math stays
   authoritative.
-- Cap history/balancer lists? Map is tiny (one row per fund); no cap needed,
-  but confirm at review.
+- No cap on history/balancer lists (one row per fund).

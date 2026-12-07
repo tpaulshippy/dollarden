@@ -111,9 +111,9 @@ public struct OutboxEntry: Codable, Equatable, Identifiable {
 - Perf: 5k-envelope household syncs in ≤10 pull pages on a throttled
   connection; CPU off main thread (crypto/file helpers stay nonisolated).
 
-## 6. Open questions
+## 6. Decisions (locked)
 
-- Version-map cap 2000: raise per-entity or global? Recommend global with
-  per-entity LRU if eviction pressure appears in telemetry.
-- Should household-scoped entities bypass deferred files entirely?
-  Recommend yes — deferred is month routing only.
+- Version-map cap 2000 is global, with per-entity LRU only if eviction
+  pressure appears in telemetry.
+- Household-scoped entities bypass deferred files; deferred is month
+  routing only.

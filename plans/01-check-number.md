@@ -75,9 +75,7 @@ public var checkNumber: String?   // nil = not a check / unknown
 - Web check: month with check numbers opens in the web client with amounts
   and totals identical.
 
-## 6. Open questions
+## 6. Decisions (locked)
 
-- Include check images / attachments? No — out of scope; notes-style
-  reference only if ever needed.
-- Should search treat `000123` and `123` as equal? Recommend exact match
-  first; revisit if users report otherwise.
+- Check images / attachments: out of scope; field stays reference-only.
+- Search treats `000123` and `123` as distinct (exact match).

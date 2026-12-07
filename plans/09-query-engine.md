@@ -105,8 +105,8 @@ public struct TransactionQuery: Equatable {
 - Selection stability: apply a sync page mid-selection, assert selected
   ids persist and bulk actions apply to the intended set.
 
-## 6. Open questions
+## 6. Decisions (locked)
 
-- Should amount-text match respect locale decimal separators? Recommend
-  yes (normalize both sides through the existing cents parser).
-- Persist recent searches per device? Recommend yes, local-only, cap 10.
+- Amount-text match normalizes locale decimal separators through the
+  existing cents parser.
+- Recent searches persist per device, local-only, cap 10.

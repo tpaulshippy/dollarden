@@ -87,9 +87,8 @@ previews over fixtures (no live sync in previews).
 - Visual: snapshot matrix (light/dark × 3 lenses × empty/assigned/over).
 - A11y: VoiceOver pass on rows/sheets, Dynamic Type AX3 no-clipping audit.
 
-## 6. Open questions
+## 6. Decisions (locked)
 
-- Should hiding a category require zero balance? Recommend warn-but-allow
-  (matches upstream hidden semantics), confirm in review.
-- Does the lens toggle persist per month or globally? Recommend global
-  default Planned, per-month memory after first switch.
+- Hiding a category warns but allows a nonzero balance.
+- Lens toggle defaults to Planned globally, with per-month memory after
+  the first switch.

@@ -85,9 +85,7 @@ derived selectors, mutations call 04/06 store methods.
 - Two-device assign race: same fund to two accounts offline → single
   deterministic winner per 06, UI shows no duplicated fund rows.
 
-## 6. Open questions
+## 6. Decisions (locked)
 
-- Should closed accounts keep showing in net-worth totals? Recommend yes
-  with a closed marker (matches upstream visibility), confirm in review.
-- Cash institution field: hide for cash (nickname covers it) — confirm in
-  UI copy review.
+- Closed accounts stay in net-worth totals with a closed marker.
+- Cash hides the institution field.

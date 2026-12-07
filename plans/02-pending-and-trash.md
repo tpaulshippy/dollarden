@@ -92,9 +92,7 @@ public var deletedAt: Date?      // nil = alive; set = in trash
 - Web check: cleared states match the web register; trashed-but-not-emptied
   items still count there (documented divergence until emptied).
 
-## 6. Open questions
+## 6. Decisions (locked)
 
-- Trash retention: manual empty only for v1 (recommend); timed auto-purge
-  later.
-- Auto-clear on bank match: deferred to the synced-accounts lane (needs a
-  match source first).
+- Trash retention: manual empty only for v1; timed auto-purge later.
+- Auto-clear on bank match: deferred to the synced-accounts lane.

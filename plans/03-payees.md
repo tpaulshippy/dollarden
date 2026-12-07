@@ -111,9 +111,7 @@ public var importedName: String?          // raw text before resolution
 - Web check: canonical names render in the web register; totals unchanged
   by payee edits (payees never move amounts).
 
-## 6. Open questions
+## 6. Decisions (locked)
 
-- Transfer pseudo-payees: deferred to a transfers lane (needs paired
-  transactions first).
-- Should aliases be shared per-household or per-device-learned? Recommend
-  shared (they sync as entities); personal tuning later.
+- Transfer pseudo-payees: deferred to a transfers lane.
+- Aliases are shared per-household (they sync as entities).

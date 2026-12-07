@@ -106,10 +106,9 @@ public struct MonthDescriptor: Codable, Equatable {
 - Perf: cold open of a 12-month household <500ms to interactive current
   month; neighbor prefetch off the critical path.
 
-## 6. Open questions
+## 6. Decisions (locked)
 
-- Auto-create next month's draft how early? Recommend on first navigation
-  past month-end + background prefetch 7 days before, never silently
-  without the rollover preview.
-- Should closed months hide from the switcher or show locked? Recommend
-  show locked (history stays discoverable).
+- Next month's draft creates on first navigation past month-end, with
+  background prefetch 7 days before; never silently without the rollover
+  preview.
+- Closed months show locked in the switcher.

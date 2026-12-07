@@ -104,9 +104,8 @@ public struct TransactionSplit: Codable, Equatable, Identifiable {
 - Web check: edited/split/transferred months open in the web client with
   identical totals and register rows.
 
-## 6. Open questions
+## 6. Decisions (locked)
 
-- Should amount edits on reconciled transactions warn or lock? Recommend
-  warn in v1 (hard lock follows with the reconcile lane).
-- Cap split children per transaction? Recommend 20 for v1 (matches common
-  receipt sizes, bounds envelope size).
+- Amount edits on reconciled transactions warn in v1 (hard lock follows
+  with the reconcile lane).
+- Split children capped at 20 per transaction.

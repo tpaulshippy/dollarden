@@ -82,9 +82,7 @@ query API; mutations call 08 store methods.
 - A11y + visual: VoiceOver labels per row/action, Dynamic Type audit,
   light/dark snapshots (empty, populated, select mode, trash).
 
-## 6. Open questions
+## 6. Decisions (locked)
 
-- Should the add button be a floating action or a header item? Recommend
-  floating on the list + header item on desktop-width, confirm in review.
-- Cap bulk selection size? Recommend 200 with chunked writes (bounds a
-  single outbox flush).
+- Add entry is floating on the list plus a header item at desktop widths.
+- Bulk selection caps at 200 with chunked writes.
