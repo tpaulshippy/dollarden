@@ -17,13 +17,14 @@ normalization stay in the client (plan.md §4).
 | `src/email.js` | Phase 1.5 email-alert sync: regex parser engine (Fidelity first), Gmail fetch, stage → dedup → sync-insert, hourly cron fan-out |
 | `src/auth.js` | Salted SHA-256 passwords (WebCrypto) + HS256 JWT sessions |
 | `src/deviceAuth.js` | Ed25519 device signatures (WebCrypto) + millis skew + strict per-device ts replay guard (stored ts never capped) |
-| `src/devices.js` | Device enrollment (atomic INSERT ... DO NOTHING) + signed self-revocation |
+| `src/devices.js` | Household-bound enrollment (atomic claim + binding) + signed self-revocation + server invite minting |
 | `src/e2e.js` | Blind envelope schema: strict b64, canonical millis `updatedAt`, batch cap |
 | `src/validation.js` | Port of `app-sync/validation.ts` + file/group id checks |
 | `src/merkle.js`, `src/timestamp.js`, `src/murmur.js` | Ports of the crdt trie/clock/hash (must match upstream bit-for-bit) |
 | `migrations/0001_init.sql` | D1 schema: `users, sessions, files, messages, merkle_nodes, server_prefs` |
 | `migrations/0002_email_sync.sql` | Phase 1.5 D1 schema: `email_parsers, email_transactions, email_transaction_flags, email_accounts` (mirrors upstream `spending.db`) + seeded Fidelity parsers |
 | `migrations/0003_e2e.sql` | Blind-sync D1 schema: `devices` (incl. `last_seen_ts` replay cursor) + `e2e_envelopes` |
+| `migrations/0004_household_binding.sql` | Household binding D1 schema: `device_households` (logical `devices.household_hash`) + `household_invites` (single-use 24h server codes). New tables only (no ALTER) so the deploy replay-everything rule holds |
 | `test/` | `node:test` suites (no dev dependencies) |
 | `wrangler.toml` | Worker config (D1 + R2 bindings) |
 
@@ -91,10 +92,14 @@ wrangler secret put GMAIL_API_TOKEN
 # Optional informational var (plain env, not secret):
 # wrangler deploy --var GMAIL_ADDRESS:"you@gmail.com"
 
-# 4c. Blind E2E sync (keep-cooking style): apply the third migration
-# (idempotent; safe to replay) for the `devices` + `e2e_envelopes` tables.
+# 4c. Blind E2E sync (keep-cooking style): apply the third and fourth
+# migrations (idempotent; safe to replay) for the `devices` +
+# `e2e_envelopes` tables and the `device_households` + `household_invites`
+# household-binding tables.
 wrangler d1 execute dollarden --file migrations/0003_e2e.sql
 wrangler d1 execute dollarden --remote --file migrations/0003_e2e.sql
+wrangler d1 execute dollarden --file migrations/0004_household_binding.sql
+wrangler d1 execute dollarden --remote --file migrations/0004_household_binding.sql
 
 # 5. Sanity-check the bundle without uploading
 wrangler deploy --dry-run
@@ -157,7 +162,7 @@ wrangler secret put JWT_SECRET
 ```bash
 cd api
 
-# Unit + round-trip tests (zero deps, node >= 22): 148 tests, exit 0
+# Unit + round-trip tests (zero deps, node >= 22): 164 tests, exit 0
 node --test test/*.test.js
 
 # Wire-compat against the real @actual-app/crdt protobuf implementation
@@ -242,29 +247,46 @@ Deliberate limits:
 ## Blind E2E sync + device enrollment (v2, additive)
 
 Keep-cooking-style opaque outbox sync for the Dollar Den budget client. The
-server is blind: it validates routing shape only, checks
-`householdHash === :hash`, and stores `(header, nonce, ciphertext)`. Reads
-are open (the 64-hex household hash is the capability); PUT writes require an
-Ed25519 device signature (`x-device-id` / `x-device-ts` unix millis /
-`x-device-sig` over `METHOD\npath+query\nts\nhex(SHA256(body))`, 5-min skew,
-strictly increasing per-device ts as a replay guard; the stored ts is never
-capped so a consumed ts can never be replayed). Reads are open and so are
-writes in practice: enrollment is open, so any enrolled device that learns
-a household hash can write that household — hash secrecy is the entire
-access model until household-bound enrollment lands (follow-up). There is
-no one-call bucket
+server is blind: it validates routing shape only, binds each device to one
+household at enrollment (`device_households.household_hash`, migration
+0004), checks `householdHash === :hash`, and stores
+`(header, nonce, ciphertext)`. Reads are open (the 64-hex household hash is
+the capability); PUT writes require an Ed25519 device signature
+(`x-device-id` / `x-device-ts` unix millis / `x-device-sig` over
+`METHOD\npath+query\nts\nhex(SHA256(body))`, 5-min skew, strictly increasing
+per-device ts as a replay guard; the stored ts is never capped so a consumed
+ts can never be replayed) **and** a binding for the target household (`403
+household-mismatch` otherwise). Hash disclosure is therefore read access
+only: an enrolled device that learns another household's hash can GET its
+(opaque) envelopes but can never PUT there. There is no one-call bucket
 wipe: `DELETE /v2/sync/:hash` is gone (`410 gone-tombstone-via-put`);
 deleting now takes one tombstone PUT per envelope (`PUT
 [{...deleted:true}]`), which costs N requests instead of one and stays
-auditable per id — but it is rate, not authorization. All
+auditable per id — and the binding check scopes even those tombstones to
+the device's own household. All
 `/sync/*` + `/account/*` + `/email/*` routes are untouched.
+
+Enrollment is invite-gated once a household is occupied. The first device
+claims a household openly (no one exists to mint an invite); every later
+join — and every household switch — consumes a single-use 24h server invite
+code minted by a device already bound to that household
+(`POST /v2/sync/:hash/invites`). This is separate from the client-side kc3
+file-key invites (which wrap the ChaChaPoly file key): the server code
+authorizes *enrollment* and carries no key material.
+
+Rollout: this is breaking for pre-binding clients — they send no
+`householdHash`, so enroll 400s and their writes 403 as legacy-unbound.
+Ship the server and the app update together; old installs recover by
+updating and re-syncing (same `deviceId` re-enrolls and binds, no invite
+needed unless another device is already bound).
 
 | Route | Auth | What |
 |---|---|---|
-| `POST /v2/devices` | open | Enroll `{deviceId UUIDv4, publicKey b64-32B, displayName? ≤64}` → 201 / 200 idempotent / 409 key-mismatch / 410 revoked / 400 |
-| `POST /v2/devices/:id/revoke` | device sig | Self-revoke → 404 unknown / 401 bad sig / 403 cross-device / 200 |
+| `POST /v2/devices` | open shape, invite-gated | Enroll `{deviceId UUIDv4, publicKey b64-32B, displayName? ≤64, householdHash 64-hex, inviteCode? 32-hex}` → 201 first-claim-or-join / 200 rejoin-or-switch / 409 key-mismatch / 410 revoked / 403 `invite-required` (occupied, no code) or `invite-invalid` (unknown/used/expired/wrong-household) / 400 / 429 per-IP rate limited |
+| `POST /v2/devices/:id/revoke` | device sig | Self-revoke → 404 unknown / 401 bad sig / 403 cross-device / 200. Revocation keeps the binding row; a revoked device re-enrolling gets 410 even with a fresh invite — recovery means a new `deviceId`. When the last active device of a household is revoked the claim re-opens (first-claim rules again). |
+| `POST /v2/sync/:hash/invites` | device sig + bound to `:hash` | Mint a single-use 24h invite → 201 `ok({code, expiresAt})` / 401 bad sig-or-revoked / 403 `household-mismatch` (signer bound elsewhere, or legacy unbound — re-enroll first) / 429 per-IP rate limited or household live-invite cap reached |
 | `GET /v2/sync/:hash[?since=ISO][?afterSeq=N&limit=M]` | open | Envelopes (`ORDER BY rowid`, `limit` default 500 cap 1000): `since` and `afterSeq` are alternatives — `afterSeq` wins and `since` is ignored when `afterSeq` is present. Every effective write mints a fresh rowid, so edits to already-seen envelopes re-appear (no stale reads). `hasMore` continuation is only usable via `afterSeq` (resume with the returned `lastSeq`; a `since` scan has no stable cursor). An empty page returns `lastSeq` equal to the requested `afterSeq` (not 0) so the client keeps its cursor → `ok({envelopes, lastSeq, hasMore})` |
-| `PUT /v2/sync/:hash` | device sig | Batch ≤500, 1 MiB body cap, validate-first, atomic LWW per id (canonical millis `updatedAt`) → `ok({stored:[ids]})` |
+| `PUT /v2/sync/:hash` | device sig + bound to `:hash` | Batch ≤500, 1 MiB body cap, validate-first, atomic LWW per id (canonical millis `updatedAt`) → `ok({stored:[ids]})` / 403 `household-mismatch` (legacy devices enrolled before the binding migration re-enroll with the same `deviceId` to bind — openly if no device is bound yet, else with an invite) |
 | `DELETE /v2/sync/:hash` | — | Gone (`410 gone-tombstone-via-put`): no one-call wipe; delete per envelope via `PUT [{...deleted:true}]` |
 
 ## Free-tier budget notes

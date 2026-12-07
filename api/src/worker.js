@@ -25,7 +25,7 @@ import {
   verifyPassword,
 } from './auth.js';
 import { authenticateDevice } from './deviceAuth.js';
-import { enrollDevice, revokeDevice } from './devices.js';
+import { createInvite, enrollDevice, getBinding, revokeDevice } from './devices.js';
 import { E2E_HASH_RE, validateE2EPushBatch } from './e2e.js';
 import { decodeSyncRequest, encodeSyncResponse } from './proto.js';
 import { emailGroupFor, getEmailStatus, handleEmailCron } from './email.js';
@@ -918,12 +918,18 @@ async function handleEmailOptIn(req, env) {
   return ok(await getEmailStatus(env.DB, fileId));
 }
 
-// --- /v2/* (blind E2E sync + Ed25519 device enrollment, additive) ---
+// --- /v2/* (blind E2E sync + household-bound device enrollment, additive) ---
 //
 // The server is blind: envelopes are opaque (header JSON + nonce +
 // ciphertext). Reads are open (the 64-hex household hash is the capability);
-// writes require a device signature. Existing /sync/* + /account/* + /email/*
-// routes are untouched for web-client compat.
+// writes require a device signature AND a household binding: enrollment
+// records devices.household_hash (migration 0004) and PUT rejects a signed
+// device whose binding != the :hash path param (403). DELETE is gone (410).
+// Invites are
+// single-use server codes minted by a bound device
+// (POST /v2/sync/:hash/invites); the first device claims a household openly
+// and later joins/switches consume an invite. Existing /sync/* + /account/*
+// + /email/* routes are untouched for web-client compat.
 
 // Declared-length pre-check for v2 write handlers: reject an oversized
 // Content-Length with 413 BEFORE authenticateDevice reads the body. An
@@ -1008,6 +1014,14 @@ async function handleE2EPut(req, env, hash) {
   if (e2eDeclaredTooLarge(req)) return err('batch-too-large', 413);
   const auth = await authenticateDevice(req, env);
   if (!auth) return err('unauthorized', 401);
+  // Household binding: a device enrolled for household A can never write
+  // household B, even when it learns B's hash (GET is capability-open, so
+  // hash disclosure must not imply write access). Legacy devices enrolled
+  // before the binding migration have no row and are rejected until they
+  // re-enroll (same deviceId, no invite needed on an empty re-claim).
+  if ((await getBinding(env.DB, auth.deviceId)) !== hash) {
+    return err('household-mismatch', 403);
+  }
   const buf = new Uint8Array(await req.arrayBuffer());
   if (buf.length > E2E_MAX_BODY_BYTES) return err('batch-too-large', 413);
   let raw;
@@ -1214,7 +1228,7 @@ export async function handleRequest(req, env) {
     const revokeMatch = /^\/v2\/devices\/([^/]+)\/revoke$/.exec(path);
     if (revokeMatch) {
       if (method !== 'POST') {
-        return err('method-not-allowed', 405);
+        return withCors(err('method-not-allowed', 405));
       }
       try {
         return withCors(await revokeDevice(req, env, revokeMatch[1]));
@@ -1224,15 +1238,34 @@ export async function handleRequest(req, env) {
       }
     }
     const syncMatch = /^\/v2\/sync\/([^/]+)$/.exec(path);
+    const inviteMatch = /^\/v2\/sync\/([^/]+)\/invites$/.exec(path);
+    if (inviteMatch) {
+      // Invite minting is a sub-route of the sync bucket: validate the hash
+      // shape before auth (same order as the bucket routes below). Errors
+      // are CORS-wrapped like successes so browser-hosted clients read the
+      // JSON reason instead of an opaque CORS failure.
+      if (method !== 'POST') {
+        return withCors(err('method-not-allowed', 405));
+      }
+      if (!E2E_HASH_RE.test(inviteMatch[1])) {
+        return withCors(err('invalid-household-hash', 400));
+      }
+      try {
+        return withCors(await createInvite(req, env, inviteMatch[1]));
+      } catch (e) {
+        console.log('Unhandled worker error', e);
+        return withCors(json({ status: 'error', reason: 'internal-error' }, 500));
+      }
+    }
     if (syncMatch) {
       const hash = syncMatch[1];
       const allowed =
         (method === 'GET' || method === 'PUT' || method === 'DELETE');
       if (!allowed) {
-        return err('method-not-allowed', 405);
+        return withCors(err('method-not-allowed', 405));
       }
       if (!E2E_HASH_RE.test(hash)) {
-        return err('invalid-household-hash', 400);
+        return withCors(err('invalid-household-hash', 400));
       }
       try {
         if (method === 'GET') return withCors(await handleE2EGet(req, env, hash));
@@ -1244,9 +1277,11 @@ export async function handleRequest(req, env) {
       }
     }
     const pathExists = [...routes.keys()].some(k => k.split(' ')[1] === path);
-    return err(
-      pathExists ? 'method-not-allowed' : 'not-found',
-      pathExists ? 405 : 404,
+    return withCors(
+      err(
+        pathExists ? 'method-not-allowed' : 'not-found',
+        pathExists ? 405 : 404,
+      ),
     );
   }
   try {

@@ -9,9 +9,11 @@ import Security
 ///   password (`service "den.dollar.device"`, `account "ed25519"`,
 ///   `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`). The public key is
 ///   derived, never stored.
-/// - `enrollIfNeeded(baseURL:)` POSTs `/v2/devices` (open endpoint). It is
-///   idempotent: 200/201 ok; 409/410 rotate the deviceId (+ fresh keypair)
-///   and retry once.
+/// - `enrollIfNeeded(baseURL:householdHash:inviteCode:)` POSTs
+///   `/v2/devices` with the household binding. Idempotent on rejoin:
+///   200/201 ok; 403 means the occupied household needs a fresh server
+///   invite (no rotation — ask the host); 409/410 rotate the deviceId
+///   (+ fresh keypair) and retry once.
 /// - `sign(method:pathAndQuery:ts:body:)` returns std-base64 Ed25519 over
 ///   `METHOD\npath+query\nts\nhex(SHA256(body))` (hex lowercase).
 public enum DeviceAuth {
@@ -173,32 +175,64 @@ public enum DeviceAuth {
   struct EnrollRequest: Encodable {
     var deviceId: String
     var publicKey: String
+    var householdHash: String
+    var inviteCode: String?
   }
 
-  /// POST `{baseURL}/v2/devices` with `{deviceId, publicKey}`. Open endpoint.
-  /// 200/201 → ok. 409/410 → rotate deviceId (+ fresh keypair) and retry
-  /// once; only 200/201 return — a rejected retry throws
+  struct InviteResponse: Decodable {
+    var status: String
+    var data: InviteData
+  }
+
+  struct InviteData: Decodable {
+    var code: String
+    var expiresAt: String
+  }
+
+  /// Household-bound server invite minted by `mintInviteCode` (single-use,
+  /// 24h). Distinct from the kc3 file-key invite: this authorizes
+  /// *enrollment* and carries no key material.
+  public struct ServerInvite: Sendable {
+    public var code: String
+    public var expiresAt: String
+  }
+
+  /// POST `{baseURL}/v2/devices` with `{deviceId, publicKey, householdHash,
+  /// inviteCode?}`. The first device claims the household openly; later
+  /// joins and household switches need the `inviteCode` from
+  /// `mintInviteCode` on an already-bound device.
+  /// 200/201 → ok. 403 → the household is occupied and the code is missing
+  /// or invalid: surfaces as `AuthError.http(403)` (rotating cannot fix it —
+  /// ask the host for a fresh code). 409/410 → rotate deviceId (+ fresh
+  /// keypair) and retry once; only 200/201 return — a rejected retry throws
   /// `AuthError.http(retry)`. Anything else → `AuthError.http(status)`.
-  public static func enrollIfNeeded(baseURL: URL, session: URLSession = .shared) async throws {
+  public static func enrollIfNeeded(
+    baseURL: URL, householdHash: String, inviteCode: String? = nil,
+    session: URLSession = .shared
+  ) async throws {
     var creds = try ensureCredentials()
     let url = baseURL.appendingPathComponent("v2/devices")
-    func post(_ c: Credentials) async throws -> Int {
+    func post(_ c: Credentials, code: String?) async throws -> Int {
       var request = URLRequest(url: url)
       request.httpMethod = "POST"
       request.setValue("application/json", forHTTPHeaderField: "Content-Type")
       request.httpBody = try JSONEncoder().encode(
-        EnrollRequest(deviceId: c.deviceId.uuidString, publicKey: c.publicKeyB64))
+        EnrollRequest(
+          deviceId: c.deviceId.uuidString, publicKey: c.publicKeyB64,
+          householdHash: householdHash, inviteCode: code))
       let (_, response) = try await session.data(for: request)
       guard let http = response as? HTTPURLResponse else { return -1 }
       return http.statusCode
     }
-    let status = try await post(creds)
+    let status = try await post(creds, code: inviteCode)
     switch status {
     case 200, 201:
       return
+    case 403:
+      throw AuthError.http(status)
     case 409, 410:
       creds = try rotateCredentials()
-      let retry = try await post(creds)
+      let retry = try await post(creds, code: inviteCode)
       switch retry {
       case 200, 201:
         return
@@ -208,5 +242,35 @@ public enum DeviceAuth {
     default:
       throw AuthError.http(status)
     }
+  }
+
+  /// POST `{baseURL}/v2/sync/:hash/invites` (device-signed): mint a
+  /// single-use 24h server invite for a joining device. The caller must
+  /// already be enrolled and bound to `householdHash` (else 401/403).
+  public static func mintInviteCode(
+    baseURL: URL, householdHash: String, session: URLSession = .shared
+  ) async throws -> ServerInvite {
+    let creds = try ensureCredentials()
+    let url = baseURL.appendingPathComponent("v2/sync/\(householdHash)/invites")
+    let body = Data()
+    let ts = String(Int(Date().timeIntervalSince1970 * 1000))
+    let pathAndQuery = SyncClient.signedPath(for: url)
+    let canonical = canonicalString(
+      method: "POST", pathAndQuery: pathAndQuery, ts: ts, body: body)
+    let sig = Data(try creds.privateKey.signature(for: Data(canonical.utf8)))
+      .base64EncodedString()
+    var request = URLRequest(url: url)
+    request.httpMethod = "POST"
+    request.httpBody = body
+    request.setValue(creds.deviceId.uuidString, forHTTPHeaderField: "x-device-id")
+    request.setValue(ts, forHTTPHeaderField: "x-device-ts")
+    request.setValue(sig, forHTTPHeaderField: "x-device-sig")
+    let (data, response) = try await session.data(for: request)
+    guard let http = response as? HTTPURLResponse else {
+      throw AuthError.http(-1)
+    }
+    guard http.statusCode == 201 else { throw AuthError.http(http.statusCode) }
+    let decoded = try JSONDecoder().decode(InviteResponse.self, from: data)
+    return ServerInvite(code: decoded.data.code, expiresAt: decoded.data.expiresAt)
   }
 }

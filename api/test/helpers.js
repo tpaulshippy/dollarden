@@ -24,9 +24,19 @@ export const MIGRATION_SQL_0003 = readFileSync(
   join(root, 'migrations', '0003_e2e.sql'),
   'utf8',
 );
-// All migrations in order (Phase 1 + Phase 1.5 + blind E2E).
+export const MIGRATION_SQL_0004 = readFileSync(
+  join(root, 'migrations', '0004_household_binding.sql'),
+  'utf8',
+);
+// All migrations in order (Phase 1 + Phase 1.5 + blind E2E + binding).
 export const MIGRATION_SQL =
-  MIGRATION_SQL_0001 + '\n' + MIGRATION_SQL_0002 + '\n' + MIGRATION_SQL_0003;
+  MIGRATION_SQL_0001 +
+  '\n' +
+  MIGRATION_SQL_0002 +
+  '\n' +
+  MIGRATION_SQL_0003 +
+  '\n' +
+  MIGRATION_SQL_0004;
 
 function normalizeValue(v) {
   // node:sqlite may return BigInt for INTEGER; D1 returns numbers.
@@ -96,8 +106,13 @@ export class FakeD1 {
   }
 
   async batch(statements) {
-    // D1 executes batch() transactionally (all-or-nothing): emulate that so
-    // tests cannot pass with partial writes that production would roll back.
+    // Transactional here (pinned by helpers.test.js), but production D1
+    // batch() only runs statements sequentially WITHOUT rollback -- so the
+    // worker must never depend on batch atomicity. A conditional statement
+    // matching zero rows does not stop later statements in prod; code
+    // needing all-or-nothing must sequence single atomic statements and
+    // check each result (see enrollDevice's consume-then-bind, which binds
+    // only after the conditional consume reports changes === 1).
     const out = [];
     this.db.exec('BEGIN');
     try {
