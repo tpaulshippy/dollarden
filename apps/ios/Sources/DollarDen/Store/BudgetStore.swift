@@ -10,6 +10,10 @@ import Foundation
 public final class BudgetStore: ObservableObject {
   @Published public private(set) var month: BudgetMonth
   @Published public private(set) var transactions: [BudgetTransaction]
+  /// Expunged transaction ids → tombstone time (plan 02). Suppresses
+  /// older-or-equal live versions so a delete→restore→delete race converges
+  /// and re-delivered deletes never resurrect. Persisted in the snapshot.
+  public private(set) var tombstones: [UUID: Date] = [:]
   /// Set when the on-disk snapshot fails to decode (file moved aside, see `load()`).
   @Published public private(set) var lastLoadError: String?
 
@@ -27,6 +31,7 @@ public final class BudgetStore: ObservableObject {
     self.outbox = outbox
     self.month = BudgetMonth(monthKey: monthKey)
     self.transactions = []
+    self.tombstones = [:]
     load()
   }
 
@@ -92,6 +97,89 @@ public final class BudgetStore: ObservableObject {
     save(enqueue: .transaction(next))
   }
 
+  // MARK: - Cleared lifecycle + trash (plan 02)
+
+  /// Alive (non-trashed) transactions — the register's working set.
+  public var aliveTransactions: [BudgetTransaction] {
+    transactions.filter(\.isAlive)
+  }
+
+  /// Alive but uncleared: entered, not yet confirmed against the statement.
+  public var pendingTransactions: [BudgetTransaction] {
+    transactions.filter(\.isPending)
+  }
+
+  /// Trashed (restorable) transactions, most-recently-trashed first.
+  public var trashedTransactions: [BudgetTransaction] {
+    transactions.filter { !isAlive($0) }
+      .sorted(by: { ($0.deletedAt ?? .distantPast) > ($1.deletedAt ?? .distantPast) })
+  }
+
+  private func isAlive(_ tx: BudgetTransaction) -> Bool { tx.deletedAt == nil }
+
+  /// Register header totals over ALIVE transactions only (trash lives on its
+  /// own screen). Spent accounting is historical: trashing never refunds
+  /// `spent`, so flags cannot move any budget total.
+  public var clearedTotal: Int {
+    aliveTransactions.filter(\.cleared).reduce(0) { $0 + $1.amountCents }
+  }
+
+  public var unclearedTotal: Int {
+    aliveTransactions.filter { !$0.cleared }.reduce(0) { $0 + $1.amountCents }
+  }
+
+  /// Mark a transaction cleared/uncleared. Unknown ids are a no-op.
+  public func setCleared(id: UUID, cleared: Bool) {
+    guard let idx = transactions.firstIndex(where: { $0.id == id }) else { return }
+    guard transactions[idx].cleared != cleared else { return }
+    var next = transactions[idx]
+    next.cleared = cleared
+    next.updatedAt = Date()
+    transactions[idx] = next
+    save(enqueue: .transaction(next))
+  }
+
+  /// Move a transaction to the trash (restorable; syncs as a field edit).
+  /// Already-trashed or unknown ids are a no-op.
+  public func trashTransaction(id: UUID) {
+    guard let idx = transactions.firstIndex(where: { $0.id == id }) else { return }
+    guard transactions[idx].deletedAt == nil else { return }
+    var next = transactions[idx]
+    next.deletedAt = Date()
+    next.updatedAt = next.deletedAt!
+    transactions[idx] = next
+    save(enqueue: .transaction(next))
+  }
+
+  /// Restore a trashed transaction. Unknown ids, alive rows, and expunged
+  /// (tombstoned) ids are a no-op — expunged rows are gone for good.
+  public func restoreTransaction(id: UUID) {
+    guard let idx = transactions.firstIndex(where: { $0.id == id }) else { return }
+    guard transactions[idx].deletedAt != nil else { return }
+    var next = transactions[idx]
+    next.deletedAt = nil
+    next.updatedAt = Date()
+    transactions[idx] = next
+    save(enqueue: .transaction(next))
+  }
+
+  /// Permanently remove every trashed transaction. Each removal enqueues a
+  /// `.deleteTransaction` tombstone write (no-op when the trash is empty).
+  /// `spent` is historical and untouched — emptying the trash cannot move
+  /// any budget total (documented divergence: the web register stops
+  /// counting tombstoned rows, iOS keeps the historical spent).
+  public func emptyTrash() {
+    let trashed = transactions.filter { !isAlive($0) }
+    guard !trashed.isEmpty else { return }
+    let at = Date()
+    for tx in trashed {
+      tombstones[tx.id] = at
+      transactions.removeAll(where: { $0.id == tx.id })
+      outbox.append(.deleteTransaction(id: tx.id, at: at), monthKey: month.monthKey)
+    }
+    persistSnapshot()
+  }
+
   // MARK: - Remote apply (v2 blind sync: no outbox append)
 
   /// Apply a change received from the blind relay WITHOUT re-enqueueing it
@@ -107,6 +195,15 @@ public final class BudgetStore: ObservableObject {
   ///   `spent`). A newer remote version replaces the row with a spent-delta
   ///   adjustment; an older-or-equal one is skipped. Two devices editing the
   ///   same transaction offline converge on the single newest version.
+  ///   A live version older-or-equal to a recorded tombstone is skipped
+  ///   (delete wins); a strictly newer one resurrects the row (restore wins)
+  ///   and clears the tombstone. Concurrent clear/trash/restore therefore
+  ///   converge deterministically on both devices.
+  /// - `.deleteTransaction` records a tombstone and drops the row (idempotent;
+  ///   `spent` is historical and untouched — flags never move totals).
+  /// A `monthKey` that does not match this store's month is ignored (each
+  /// `BudgetStore` owns one month file; cross-month payloads go to the
+  /// engine's deferred queue).
   /// A `monthKey` that does not match this store's month is ignored (each
   /// `BudgetStore` owns one month file; cross-month payloads go to the
   /// engine's deferred queue).
@@ -158,6 +255,9 @@ public final class BudgetStore: ObservableObject {
       return true
     case .transaction(let tx):
       guard tx.amountCents >= 0 else { return false }
+      // A tombstone at-or-newer than the live version wins (delete holds);
+      // a strictly newer live version resurrects (restore wins) and clears it.
+      if let buried = tombstones[tx.id], buried >= tx.updatedAt { return false }
       if let idx = transactions.firstIndex(where: { $0.id == tx.id }) {
         // LWW: stored ties-or-newer win (re-delivery is a no-op); a strictly
         // newer remote row replaces with a spent-delta adjustment.
@@ -170,12 +270,21 @@ public final class BudgetStore: ObservableObject {
         if let newCategory = tx.categoryID, findCategory(id: newCategory) != nil {
           mutateCategory(id: newCategory) { $0.spent += tx.amountCents }
         }
+        if tombstones[tx.id] != nil { tombstones.removeValue(forKey: tx.id) }
         return true
       }
       transactions.append(tx)
       if let categoryID = tx.categoryID, findCategory(id: categoryID) != nil {
         mutateCategory(id: categoryID) { $0.spent += tx.amountCents }
       }
+      if tombstones[tx.id] != nil { tombstones.removeValue(forKey: tx.id) }
+      return true
+    case .deleteTransaction(let id, let at):
+      // LWW on the tombstone clock: an older-or-equal delete is a no-op
+      // (a newer restore already won); otherwise drop the row and record.
+      guard tombstones[id].map({ at > $0 }) ?? true else { return false }
+      tombstones[id] = at
+      transactions.removeAll(where: { $0.id == id })
       return true
     }
   }
@@ -192,13 +301,33 @@ public final class BudgetStore: ObservableObject {
   }
 
   private func persistSnapshotThrowing() throws {
-    let data = try JSONEncoder().encode(Snapshot(month: month, transactions: transactions))
+    let data = try JSONEncoder().encode(
+      Snapshot(month: month, transactions: transactions, tombstones: tombstones))
     try data.write(to: fileURL, options: .atomic)
   }
 
   private struct Snapshot: Codable {
     var month: BudgetMonth
     var transactions: [BudgetTransaction]
+    /// Added in plan 02; missing in older files → empty (no tombstones yet).
+    var tombstones: [UUID: Date]
+
+    init(month: BudgetMonth, transactions: [BudgetTransaction], tombstones: [UUID: Date] = [:]) {
+      self.month = month
+      self.transactions = transactions
+      self.tombstones = tombstones
+    }
+
+    private enum CodingKeys: String, CodingKey {
+      case month, transactions, tombstones
+    }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      month = try c.decode(BudgetMonth.self, forKey: .month)
+      transactions = try c.decode([BudgetTransaction].self, forKey: .transactions)
+      tombstones = try c.decodeIfPresent([UUID: Date].self, forKey: .tombstones) ?? [:]
+    }
   }
 
   private func save(enqueue change: OutboxChange) {
@@ -218,6 +347,7 @@ public final class BudgetStore: ObservableObject {
       let snapshot = try JSONDecoder().decode(Snapshot.self, from: data)
       month = snapshot.month
       transactions = snapshot.transactions
+      tombstones = snapshot.tombstones
     } catch {
       // Preserve the corrupt file for forensics; the next successful save
       // replaces only the live file, never the `.corrupt-*` copy.
@@ -326,6 +456,9 @@ public enum OutboxChange: Codable, Equatable {
   case plan(categoryID: UUID, cents: Int)
   case cover(from: UUID, to: UUID, cents: Int)
   case transaction(BudgetTransaction)
+  /// Tombstone write from `emptyTrash` (plan 02): permanently drop `id`.
+  /// `at` is the tombstone clock — LWW against concurrent live versions.
+  case deleteTransaction(id: UUID, at: Date)
 }
 
 /// Month/file scope for an outbox entry: which budget file the change belongs

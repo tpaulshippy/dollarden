@@ -7,13 +7,19 @@ public struct TransactionsView: View {
   @State private var showingAdd = false
   @State private var searchText = ""
   @State private var editingTransaction: BudgetTransaction?
+  @State private var pendingOnly: Bool
 
-  public init(store: BudgetStore) { self.store = store }
+  public init(store: BudgetStore, pendingOnly: Bool = false) {
+    self.store = store
+    _pendingOnly = State(initialValue: pendingOnly)
+  }
 
   private var visibleTransactions: [BudgetTransaction] {
+    var txs = store.aliveTransactions
+    if pendingOnly { txs = txs.filter(\.isPending) }
     let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !q.isEmpty else { return store.transactions }
-    return store.transactions.filter { $0.matchesSearch(q) }
+    guard !q.isEmpty else { return txs }
+    return txs.filter { $0.matchesSearch(q) }
   }
 
   private var days: [(date: Date, items: [BudgetTransaction])] {
@@ -43,18 +49,22 @@ public struct TransactionsView: View {
   public var body: some View {
     NavigationStack {
       Group {
-        if store.transactions.isEmpty {
+        if store.aliveTransactions.isEmpty {
           VStack(spacing: 8) {
             Image(systemName: "arrow.left.arrow.right")
               .font(.largeTitle)
               .foregroundStyle(.secondary)
-            Text("No spending tracked yet")
+            Text(pendingOnly ? "Nothing pending" : "No spending tracked yet")
               .font(.headline)
-            Text("Tap + to log what you spend — each transaction counts against its category's planned amount.")
-              .font(.footnote)
-              .foregroundStyle(.secondary)
-              .multilineTextAlignment(.center)
-              .padding(.horizontal)
+            Text(
+              pendingOnly
+                ? "Every transaction is cleared — nice. New transactions arrive pending until you confirm them."
+                : "Tap + to log what you spend — each transaction counts against its category's planned amount."
+            )
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal)
           }
           .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if days.isEmpty {
@@ -72,39 +82,61 @@ public struct TransactionsView: View {
           }
           .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-          List {
-            ForEach(days, id: \.date) { day in
-              Section(header: dayHeader(for: day)) {
-                ForEach(day.items) { tx in
-                  Button { editingTransaction = tx } label: {
-                    HStack {
-                      VStack(alignment: .leading, spacing: 2) {
-                        Text(tx.payee)
-                          .font(.subheadline.bold())
-                        Text(categoryName(for: tx))
-                          .font(.caption)
-                          .foregroundStyle(.secondary)
-                        if let check = tx.checkNumber {
-                          Text("Check \(check)")
+          VStack(spacing: 0) {
+            filterBar
+            totalsStrip
+            List {
+              ForEach(days, id: \.date) { day in
+                Section(header: dayHeader(for: day)) {
+                  ForEach(day.items) { tx in
+                    Button { editingTransaction = tx } label: {
+                      HStack(spacing: 10) {
+                        clearedMarker(for: tx)
+                        VStack(alignment: .leading, spacing: 2) {
+                          Text(tx.payee)
+                            .font(.subheadline.bold())
+                          Text(categoryName(for: tx))
                             .font(.caption)
                             .foregroundStyle(.secondary)
-                            .monospacedDigit()
+                          if let check = tx.checkNumber {
+                            Text("Check \(check)")
+                              .font(.caption)
+                              .foregroundStyle(.secondary)
+                              .monospacedDigit()
+                          }
+                          if !tx.note.isEmpty {
+                            Text(tx.note)
+                              .font(.caption)
+                              .foregroundStyle(.secondary)
+                          }
                         }
-                        if !tx.note.isEmpty {
-                          Text(tx.note)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        }
+                        Spacer()
+                        Text(Money.string(cents: tx.amountCents))
+                          .font(.subheadline)
+                          .monospacedDigit()
                       }
-                      Spacer()
-                      Text(Money.string(cents: tx.amountCents))
-                        .font(.subheadline)
-                        .monospacedDigit()
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(
+                      "\(tx.payee), \(categoryName(for: tx)), \(Money.string(cents: tx.amountCents)), \(tx.cleared ? "cleared" : "pending")"
+                    )
+                    .accessibilityHint("Edit transaction")
+                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                      Button(role: .destructive) { store.trashTransaction(id: tx.id) } label: {
+                        Label("Trash", systemImage: "trash")
+                      }
+                    }
+                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
+                      Button {
+                        store.setCleared(id: tx.id, cleared: !tx.cleared)
+                      } label: {
+                        Label(
+                          tx.cleared ? "Unclear" : "Clear",
+                          systemImage: tx.cleared ? "circle" : "checkmark.circle")
+                      }
+                      .tint(tx.cleared ? .gray : .green)
                     }
                   }
-                  .buttonStyle(.plain)
-                  .accessibilityLabel("\(tx.payee), \(categoryName(for: tx)), \(Money.string(cents: tx.amountCents))")
-                  .accessibilityHint("Edit transaction")
                 }
               }
             }
@@ -121,6 +153,14 @@ public struct TransactionsView: View {
             Label("Add transaction", systemImage: "plus")
           }
         }
+        ToolbarItem(placement: .secondaryAction) {
+          NavigationLink(destination: TrashView(store: store)) {
+            let trashed = store.trashedTransactions.count
+            Label(
+              trashed == 0 ? "Trash" : "Trash (\(trashed))",
+              systemImage: "trash")
+          }
+        }
       }
       .sheet(isPresented: $showingAdd) {
         AddTransactionView(store: store)
@@ -129,6 +169,51 @@ public struct TransactionsView: View {
         EditTransactionView(store: store, transaction: tx)
       }
     }
+  }
+
+  /// All / Pending toggle (plan 02 §4): pending-only shows unconfirmed items.
+  private var filterBar: some View {
+    Picker("Show", selection: $pendingOnly) {
+      Text("All").tag(false)
+      Text("Pending").tag(true)
+    }
+    .pickerStyle(.segmented)
+    .padding(.horizontal)
+    .padding(.top, 8)
+    .accessibilityLabel("Transaction filter")
+  }
+
+  /// Cleared vs uncleared totals over alive transactions (plan 02 §2).
+  private var totalsStrip: some View {
+    HStack {
+      Label(
+        "Cleared \(Money.string(cents: store.clearedTotal))",
+        systemImage: "checkmark.circle.fill"
+      )
+      .foregroundStyle(.green)
+      Spacer()
+      Label(
+        "Pending \(Money.string(cents: store.unclearedTotal))",
+        systemImage: "circle"
+      )
+      .foregroundStyle(.secondary)
+    }
+    .font(.footnote)
+    .monospacedDigit()
+    .padding(.horizontal)
+    .padding(.vertical, 6)
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel(
+      "Cleared \(Money.string(cents: store.clearedTotal)), pending \(Money.string(cents: store.unclearedTotal))"
+    )
+  }
+
+  /// Per-row cleared state (plan 02 §4): green check = cleared, gray circle =
+  /// pending. Pure display — never affects totals.
+  private func clearedMarker(for tx: BudgetTransaction) -> some View {
+    Image(systemName: tx.cleared ? "checkmark.circle.fill" : "circle")
+      .foregroundStyle(tx.cleared ? .green : .secondary)
+      .accessibilityHidden(true)
   }
 
   private func dayHeader(for day: (date: Date, items: [BudgetTransaction])) -> some View {
@@ -272,9 +357,9 @@ struct AddTransactionView: View {
 }
 
 /// Edit sheet for an existing transaction (plan 01: payee/amount/category/
-/// date/note plus the check-number field). Saves via
-/// `BudgetStore.updateTransaction`, which re-folds category `spent` and
-/// enqueues the full row for blind sync.
+/// date/note plus the check-number field; plan 02: cleared toggle + move to
+/// trash). Saves via `BudgetStore.updateTransaction`, which re-folds category
+/// `spent` and enqueues the full row for blind sync.
 struct EditTransactionView: View {
   @ObservedObject var store: BudgetStore
   let transactionID: UUID
@@ -285,6 +370,7 @@ struct EditTransactionView: View {
   @State private var date: Date
   @State private var note: String
   @State private var checkNumber: String
+  @State private var cleared: Bool
 
   init(store: BudgetStore, transaction: BudgetTransaction) {
     self.store = store
@@ -295,6 +381,7 @@ struct EditTransactionView: View {
     _date = State(initialValue: transaction.date)
     _note = State(initialValue: transaction.note)
     _checkNumber = State(initialValue: transaction.checkNumber ?? "")
+    _cleared = State(initialValue: transaction.cleared)
   }
 
   private var allCategories: [(group: String, category: BudgetCategory)] {
@@ -365,6 +452,21 @@ struct EditTransactionView: View {
             .font(.footnote)
             .foregroundStyle(.secondary)
         }
+        Section("Status") {
+          Toggle("Cleared", isOn: $cleared)
+          Text("New transactions arrive pending — flip this once you've confirmed the charge against your statement.")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+        Section {
+          Button(role: .destructive) {
+            store.trashTransaction(id: transactionID)
+            dismiss()
+          } label: {
+            Label("Move to Trash", systemImage: "trash")
+          }
+          .accessibilityHint("Moves this transaction to the trash; restore it later from Track → Trash")
+        }
       }
       .navigationTitle("Edit transaction")
       .toolbar {
@@ -383,12 +485,102 @@ struct EditTransactionView: View {
             next.amountCents = cents
             next.note = note.trimmingCharacters(in: .whitespacesAndNewlines)
             next.checkNumber = BudgetTransaction.normalizeCheckNumber(checkNumber)
+            next.cleared = cleared
             store.updateTransaction(next)
             dismiss()
           }
           .disabled(!isValid)
         }
       }
+    }
+  }
+}
+
+/// Trash bin (plan 02): restorable soft-deleted transactions + empty-trash.
+/// Deleting here is permanent (tombstoned + synced); restoring returns the
+/// row to the register.
+struct TrashView: View {
+  @ObservedObject var store: BudgetStore
+  @State private var confirmingEmpty = false
+
+  init(store: BudgetStore) { self.store = store }
+
+  func categoryName(for tx: BudgetTransaction) -> String {
+    guard let id = tx.categoryID else { return "No category" }
+    for group in store.month.groups {
+      if let match = group.categories.first(where: { $0.id == id }) {
+        return match.name
+      }
+    }
+    return "No category"
+  }
+
+  var body: some View {
+    Group {
+      if store.trashedTransactions.isEmpty {
+        VStack(spacing: 8) {
+          Image(systemName: "trash")
+            .font(.largeTitle)
+            .foregroundStyle(.secondary)
+          Text("Trash is empty")
+            .font(.headline)
+          Text("Deleted transactions rest here until you empty the trash — restore any of them before then.")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+            .multilineTextAlignment(.center)
+            .padding(.horizontal)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+      } else {
+        List {
+          ForEach(store.trashedTransactions) { tx in
+            HStack {
+              VStack(alignment: .leading, spacing: 2) {
+                Text(tx.payee)
+                  .font(.subheadline.bold())
+                Text(categoryName(for: tx))
+                  .font(.caption)
+                  .foregroundStyle(.secondary)
+                if let check = tx.checkNumber {
+                  Text("Check \(check)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .monospacedDigit()
+                }
+              }
+              Spacer()
+              VStack(alignment: .trailing, spacing: 4) {
+                Text(Money.string(cents: tx.amountCents))
+                  .font(.subheadline)
+                  .monospacedDigit()
+                Button("Restore") { store.restoreTransaction(id: tx.id) }
+                  .font(.footnote.bold())
+                  .buttonStyle(.bordered)
+              }
+            }
+            .accessibilityLabel("\(tx.payee), \(Money.string(cents: tx.amountCents)) in trash")
+          }
+        }
+      }
+    }
+    .navigationTitle("Trash")
+    .toolbar {
+      ToolbarItem(placement: .primaryAction) {
+        Button("Empty trash") { confirmingEmpty = true }
+          .disabled(store.trashedTransactions.isEmpty)
+      }
+    }
+    .confirmationDialog(
+      "Empty the trash?",
+      isPresented: $confirmingEmpty,
+      titleVisibility: .visible
+    ) {
+      Button("Empty trash", role: .destructive) { store.emptyTrash() }
+      Button("Cancel", role: .cancel) {}
+    } message: {
+      Text(
+        "\(store.trashedTransactions.count) transaction(s) will be permanently deleted on this device and every synced device."
+      )
     }
   }
 }
