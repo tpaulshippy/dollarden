@@ -156,11 +156,14 @@ public func paceCurve(
   // Spend per day, dated directly from the register (same exclusions as
   // the summary: transfers are movement, opening markers are baselines).
   // Ordinary rows count whole; split parents fan out per child (exactly
-  // the store's `bumpSpent` rule). Two intentional divergences from the
+  // the store's `bumpSpent` rule). Three intentional divergences from the
   // Budget summary number: deleted categories take their folded spent
-  // with them (the register still dates it), and the expunge ledger is
-  // undated by construction — the curve is a pace guide, the summary
-  // stays authoritative.
+  // with them (the register still dates it), the expunge ledger is
+  // undated by construction, and trashed rows are excluded (only alive
+  // rows date) while the summary keeps their folded spend — the curve is
+  // a pace guide, the summary stays authoritative. Pinned by
+  // `testPaceTrashDivergencePinsFormula`:
+  // `curve.last + trashedSpend == summarySpent`.
   for tx in transactions where tx.isAlive {
     let comps = calendar.dateComponents([.year, .month, .day], from: tx.date)
     guard comps.year == parts[0], comps.month == parts[1],

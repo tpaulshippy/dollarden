@@ -53,15 +53,18 @@ public struct TodayView: View {
   /// Digest column without navigation/scroll chrome, for the screenshot
   /// harness. Public for the harness only.
   public var contentStack: some View {
-    VStack(spacing: 16) {
+    // The digest builds ONCE per body evaluation (plan 14 review P1-5):
+    // the cards slice it instead of each recomputing sorts/filters.
+    let d = digest
+    return VStack(spacing: 16) {
       if isNewHousehold {
         welcomeCard
       } else {
         greetingHeader
-        summaryCard
-        topCategoriesCard
-        attentionCard
-        recentsCard
+        summaryCard(digest: d)
+        topCategoriesCard(tops: d.topCategories)
+        attentionCard(items: d.attention)
+        recentsCard(recents: d.recents)
       }
     }
     .padding()
@@ -83,8 +86,7 @@ public struct TodayView: View {
     .accessibilityLabel("\(dayGreeting()). \(store.month.monthKey.monthTitle) summary.")
   }
 
-  private var summaryCard: some View {
-    let d = digest
+  private func summaryCard(digest d: MonthDigest) -> some View {
     let income = max(d.plannedIncome, 0)
     let spentFrac = income > 0 ? Double(min(d.spent, income)) / Double(income) : 0
     let assignedFrac = income > 0 ? Double(min(d.assigned, income)) / Double(income) : 0
@@ -154,8 +156,7 @@ public struct TodayView: View {
   }
 
   @ViewBuilder
-  private var topCategoriesCard: some View {
-    let tops = digest.topCategories
+  private func topCategoriesCard(tops: [MonthDigest.TopCategory]) -> some View {
     if !tops.isEmpty {
       VStack(alignment: .leading, spacing: 8) {
         Text("Top spending")
@@ -163,7 +164,7 @@ public struct TodayView: View {
           .accessibilityAddTraits(.isHeader)
         ForEach(tops, id: \.id) { top in
           Button {
-            router.showTransactions(TransactionQuery(categoryIDs: [top.id]))
+            router.showTransactions(TransactionQuery(categoryIDs: [top.id], includeUnassigned: false))
           } label: {
             VStack(alignment: .leading, spacing: 4) {
               HStack {
@@ -195,8 +196,7 @@ public struct TodayView: View {
   }
 
   @ViewBuilder
-  private var attentionCard: some View {
-    let items = digest.attention
+  private func attentionCard(items: [AttentionItem]) -> some View {
     if !items.isEmpty {
       VStack(alignment: .leading, spacing: 8) {
         Text("Needs attention")
@@ -276,8 +276,7 @@ public struct TodayView: View {
   }
 
   @ViewBuilder
-  private var recentsCard: some View {
-    let recents = digest.recents
+  private func recentsCard(recents: [BudgetTransaction]) -> some View {
     if !recents.isEmpty {
       VStack(alignment: .leading, spacing: 8) {
         HStack {

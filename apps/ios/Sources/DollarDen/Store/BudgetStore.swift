@@ -835,6 +835,11 @@ public final class BudgetStore: ObservableObject {
   /// Already-trashed or unknown ids are a no-op. Trash-time doubles as the
   /// mutation clock and advances monotonically (see `updateTransaction`).
   ///
+  /// Folded spend stays historical (never unbumped): the Budget summary
+  /// keeps it, while the Insights pace curve excludes trashed rows — the
+  /// third documented divergence (`curve.last + trashedSpend ==
+  /// summarySpent`, see `Insights.swift`).
+  ///
   /// Transfer pairs trash atomically (cubic PR #11): trashing one leg trashes
   /// the partner in the same write, so `emptyTrash`/expunge can never strand
   /// half a transfer.

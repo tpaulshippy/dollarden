@@ -47,4 +47,12 @@ public final class DenRouter: ObservableObject {
     editTransactionID = id
     tab = .track
   }
+
+  /// Consume the pending edit request (plan 14 review P0-1): returns the id
+  /// and clears the one-shot so a re-render never re-presents the sheet.
+  /// Covered by `DenRouterTests`.
+  public func consumeEditTransactionID() -> UUID? {
+    defer { editTransactionID = nil }
+    return editTransactionID
+  }
 }

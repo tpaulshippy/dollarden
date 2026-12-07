@@ -6,8 +6,10 @@ import SwiftUI
 public struct TransactionsView: View {
   @ObservedObject var store: BudgetStore
   /// Cross-tab router (plan 14): one-shot edit requests + filtered-list
-  /// deep links. Nil in previews and legacy call sites.
-  var router: DenRouter?
+  /// deep links. Observed (never a plain `var`): same-tab deep links must
+  /// re-render `activeQuery`/the chip/`onChange` without a tab switch.
+  /// Defaults to a fresh router for previews and legacy call sites.
+  @ObservedObject var router: DenRouter
   @State private var showingAdd = false
   @State private var searchText = ""
   @State private var debouncedSearch = ""
@@ -21,7 +23,7 @@ public struct TransactionsView: View {
 
   public init(
     store: BudgetStore, pendingOnly: Bool = false, searchText: String = "",
-    router: DenRouter? = nil
+    router: DenRouter = DenRouter()
   ) {
     self.store = store
     self.router = router
@@ -35,7 +37,7 @@ public struct TransactionsView: View {
   /// leg runs on the debounced text (plan 12 review) so keystrokes stay
   /// cheap.
   private var activeQuery: TransactionQuery {
-    if let linked = router?.trackQuery {
+    if let linked = router.trackQuery {
       return linked
     }
     return TransactionQuery(
@@ -286,7 +288,7 @@ public struct TransactionsView: View {
         TransactionEntrySheet(store: store, existing: tx)
       }
       .onAppear(perform: consumeEditRequest)
-      .onChange(of: router?.editTransactionID) { _, _ in consumeEditRequest() }
+      .onChange(of: router.editTransactionID) { _, _ in consumeEditRequest() }
       .sheet(item: $detailTransaction) { tx in
         NavigationStack {
           TransactionDetailView(
@@ -432,20 +434,19 @@ public struct TransactionsView: View {
   /// One-shot edit request from Today recents (plan 14): opens the entry
   /// sheet for the row, then clears the request.
   private func consumeEditRequest() {
-    guard let router, let id = router.editTransactionID else { return }
+    guard let id = router.consumeEditTransactionID() else { return }
     if let tx = store.transactions.first(where: { $0.id == id }) {
       editingTransaction = tx
     }
-    router.editTransactionID = nil
   }
 
   /// Transient deep-link chip (plan 14 §2): explains which filter opened
   /// this list and offers a one-tap return to the local scope.
   @ViewBuilder
   private var linkedFilterChip: some View {
-    if let linked = router?.trackQuery {
+    if let linked = router.trackQuery {
       Button {
-        router?.trackQuery = nil
+        router.trackQuery = nil
       } label: {
         HStack(spacing: 6) {
           Image(systemName: "line.3.horizontal.decrease.circle.fill")

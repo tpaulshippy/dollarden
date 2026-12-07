@@ -37,6 +37,7 @@ public struct InsightsView: View {
   @State private var trend: [TrendPoint]
   @State private var sparks: [AccountSpark]
   @State private var loadedKey: String?
+  @State private var loadError: String?
 
   /// `preloadedTrend`/`preloadedSparks` skip the snapshot load (screenshot
   /// harness + previews); the live path always loads from snapshots.
@@ -49,9 +50,19 @@ public struct InsightsView: View {
     self.router = router
     self._trend = State(initialValue: preloadedTrend ?? [])
     self._sparks = State(initialValue: preloadedSparks ?? [])
+    let preloaded = (preloadedTrend == nil && preloadedSparks == nil)
     self._loadedKey = State(
-      initialValue: (preloadedTrend == nil && preloadedSparks == nil)
-        ? nil : store.month.monthKey)
+      initialValue: preloaded
+        ? nil : "\(store.month.monthKey)#\(store.searchIndexVersion)")
+    self._loadError = State(initialValue: nil)
+  }
+
+  /// Reload key (plan 14 review P1-3): month + snapshot/index version, so a
+  /// same-month edit or sync page refreshes trend/sparks instead of going
+  /// stale. The full summary-cache refactor is out of scope — freshness +
+  /// error surfacing only.
+  private var trendReloadKey: String {
+    "\(store.month.monthKey)#\(store.searchIndexVersion)"
   }
 
   private var curve: [PacePoint] { paceCurve(month: store.month, transactions: store.transactions) }
@@ -84,7 +95,7 @@ public struct InsightsView: View {
         contentStack
       }
       .navigationTitle("Insights")
-      .task(id: store.month.monthKey) {
+      .task(id: trendReloadKey) {
         await load()
       }
     }
@@ -94,11 +105,17 @@ public struct InsightsView: View {
   /// harness (`ImageRenderer` cannot host `ScrollView`). Public for the
   /// harness only.
   public var contentStack: some View {
-    VStack(spacing: 16) {
-      paceCard
-      breakdownCard
+    // The derived selectors build ONCE per body evaluation (plan 14 review
+    // P1-5): the cards slice them instead of each re-running the register
+    // scans and sorts.
+    let points = curve
+    let (income, expense) = breakdown
+    let leaders = leaderboard
+    return VStack(spacing: 16) {
+      paceCard(points: points)
+      breakdownCard(income: income, expense: expense)
       trendCard
-      leaderboardCard
+      leaderboardCard(leaders: leaders)
       balancesCard
     }
     .padding()
@@ -110,9 +127,10 @@ public struct InsightsView: View {
   /// month reads directly, older months open on demand (deferred replay
   /// runs on first open) — no full-snapshot fan-out on the critical path.
   private func load() async {
-    let key = store.month.monthKey
+    let key = trendReloadKey
     guard loadedKey != key else { return }
     loadedKey = key
+    loadError = nil
     guard let coordinator else {
       trend = trendPoints(months: [
         (
@@ -135,13 +153,20 @@ public struct InsightsView: View {
           uniqueKeysWithValues: store.accounts.map {
             ($0.id, store.currentBalance(accountID: $0.id) ?? 0)
           })
-      } else if let other = try? await coordinator.open(k) {
-        rows.append(
-          (k, other.month, other.transactions, other.expungedUnassignedCents))
-        perMonthBalances[k] = Dictionary(
-          uniqueKeysWithValues: other.accounts.map {
-            ($0.id, other.currentBalance(accountID: $0.id) ?? 0)
-          })
+      } else {
+        do {
+          let other = try await coordinator.open(k)
+          rows.append(
+            (k, other.month, other.transactions, other.expungedUnassignedCents))
+          perMonthBalances[k] = Dictionary(
+            uniqueKeysWithValues: other.accounts.map {
+              ($0.id, other.currentBalance(accountID: $0.id) ?? 0)
+            })
+        } catch {
+          // Surface instead of swallowing (P1-3): the trend still renders
+          // the months that did load.
+          loadError = "Couldn't load \(k): \(error.localizedDescription)"
+        }
       }
     }
     trend = trendPoints(months: rows)
@@ -164,8 +189,7 @@ public struct InsightsView: View {
 
   // MARK: Cards
 
-  private var paceCard: some View {
-    let points = curve
+  private func paceCard(points: [PacePoint]) -> some View {
     let spent = points.last?.spentCumulative ?? 0
     let planned = EnvelopeMath.totalPlanned(store.month)
     let today = Calendar.current.component(.day, from: Date())
@@ -200,8 +224,7 @@ public struct InsightsView: View {
     .accessibilityHint("Open all transactions")
   }
 
-  private var breakdownCard: some View {
-    let (income, expense) = breakdown
+  private func breakdownCard(income: [BreakdownRow], expense: [BreakdownRow]) -> some View {
     return VStack(alignment: .leading, spacing: 8) {
       Text("Where it went")
         .font(.headline)
@@ -210,7 +233,7 @@ public struct InsightsView: View {
         ForEach(expense, id: \.name) { row in
           Button {
             if let id = row.id {
-              router.showTransactions(TransactionQuery(categoryIDs: [id]))
+              router.showTransactions(TransactionQuery(categoryIDs: [id], includeUnassigned: false))
             }
           } label: {
             VStack(alignment: .leading, spacing: 4) {
@@ -242,7 +265,7 @@ public struct InsightsView: View {
         ForEach(income, id: \.name) { row in
           Button {
             if let id = row.id {
-              router.showTransactions(TransactionQuery(categoryIDs: [id]))
+              router.showTransactions(TransactionQuery(categoryIDs: [id], includeUnassigned: false))
             }
           } label: {
             HStack {
@@ -280,6 +303,12 @@ public struct InsightsView: View {
       Text("Planned vs spent")
         .font(.headline)
         .accessibilityAddTraits(.isHeader)
+      if let loadError {
+        Text(loadError)
+          .font(.footnote)
+          .foregroundStyle(.red)
+          .accessibilityLabel("Trend load error: \(loadError)")
+      }
       if trend.isEmpty {
         Text("No month history yet — trends build as months close.")
           .font(.footnote)
@@ -326,20 +355,20 @@ public struct InsightsView: View {
     )
   }
 
-  private var leaderboardCard: some View {
+  private func leaderboardCard(leaders: [PayeeLeaderRow]) -> some View {
     VStack(alignment: .leading, spacing: 8) {
       Text("Top payees")
         .font(.headline)
         .accessibilityAddTraits(.isHeader)
-      if leaderboard.isEmpty {
+      if leaders.isEmpty {
         Text("Payees show up here once you log spending — favorites and recency power the entry autocomplete.")
           .font(.footnote)
           .foregroundStyle(.secondary)
       } else {
-        ForEach(leaderboard, id: \.payeeID) { row in
+        ForEach(leaders, id: \.payeeID) { row in
           Button {
             router.showTransactions(
-              TransactionQuery(text: row.name, payeeIDs: [row.payeeID]))
+              TransactionQuery(payeeIDs: [row.payeeID]))
           } label: {
             HStack {
               VStack(alignment: .leading, spacing: 2) {
@@ -374,7 +403,7 @@ public struct InsightsView: View {
           .buttonStyle(.plain)
           .accessibilityLabel(
             "\(row.name), \(Money.string(cents: row.spent)) across \(row.transactionCount) transactions. Show transactions.")
-          if row.payeeID != leaderboard.last?.payeeID {
+          if row.payeeID != leaders.last?.payeeID {
             Divider()
           }
         }

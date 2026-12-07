@@ -182,7 +182,7 @@ final class InsightsTests: XCTestCase {
       }
       XCTAssertEqual(curve.last?.paceCumulative, EnvelopeMath.totalPlanned(month))
       // Final cumulative == dated register spend (see Insights.swift for
-      // the two documented divergences from the summary number).
+      // the three documented divergences from the summary number).
       var incomeIDs = Set<UUID>()
       for group in month.groups where group.isIncomeGroup {
         incomeIDs.formUnion(group.categories.map(\.id))
@@ -300,5 +300,186 @@ final class InsightsTests: XCTestCase {
     XCTAssertEqual(dayGreeting(now: at(12)), "Good afternoon")
     XCTAssertEqual(dayGreeting(now: at(17)), "Good afternoon")
     XCTAssertEqual(dayGreeting(now: at(18)), "Good evening")
+  }
+
+  // MARK: - Trash divergence + real-store parity (review P1-1 / P1-4)
+
+  private func dec(_ day: Int) -> Date {
+    var comps = DateComponents()
+    comps.year = 2026
+    comps.month = 12
+    comps.day = day
+    comps.hour = 12
+    return Calendar.current.date(from: comps) ?? Date()
+  }
+
+  /// Spend attributable to trashed in-month rows under the pace exclusions
+  /// (third documented divergence): transfers/opening/income excluded, split
+  /// children fan out, unassigned children + unassigned rows count whole.
+  private func trashedSpend(
+    in txs: [BudgetTransaction], incomeIDs: Set<UUID>
+  ) -> Int {
+    var total = 0
+    for tx in txs where !tx.isAlive {
+      let comps = Calendar.current.dateComponents([.year, .month], from: tx.date)
+      guard comps.year == 2026, comps.month == 12 else { continue }
+      if tx.isSplit {
+        guard tx.transferID == nil, !tx.isOpeningBalance else { continue }
+        total += (tx.splits ?? []).reduce(0) { sum, child in
+          guard let cid = child.categoryID else { return sum + child.amountCents }
+          return incomeIDs.contains(cid) ? sum : sum + child.amountCents
+        }
+        continue
+      }
+      guard !tx.isOpeningBalance, tx.transferID == nil else { continue }
+      if let cid = tx.categoryID, incomeIDs.contains(cid) { continue }
+      total += tx.amountCents
+    }
+    return total
+  }
+
+  func testPaceTrashDivergencePinsFormula() {
+    // Groceries spent INCLUDES the later-trashed 5_000 (folded, historical);
+    // the curve excludes trashed rows while the summary keeps them:
+    // curve.last + trashedSpend == summarySpent (document-and-pin, P1-1).
+    let groceriesID = UUID()
+    let month = BudgetMonth(
+      monthKey: "2026-12",
+      groups: [CategoryGroup(
+        name: "Everyday",
+        categories: [
+          BudgetCategory(id: groceriesID, name: "Groceries", planned: 60_000, spent: 9_000),
+          BudgetCategory(name: "Vacation", planned: 30_000, spent: 0),
+        ])])
+    var spent = BudgetTransaction(
+      date: dec(1), payee: "Store", categoryID: groceriesID, amountCents: 5_000,
+      cleared: true)
+    spent.deletedAt = dec(5)
+    var nomad = BudgetTransaction(date: dec(2), payee: "Nomad", amountCents: 2_000, cleared: true)
+    nomad.deletedAt = dec(5)
+    let split = BudgetTransaction(
+      date: dec(3), payee: "Split", amountCents: 6_000, cleared: true,
+      splits: [
+        TransactionSplit(categoryID: groceriesID, amountCents: 4_000),
+        TransactionSplit(amountCents: 2_000),
+      ])
+    let txs = [spent, nomad, split]
+
+    let curve = paceCurve(month: month, transactions: txs)
+    let summary = EnvelopeMath.totalSpentIncludingUnassigned(month, transactions: txs)
+    let trashed = trashedSpend(in: txs, incomeIDs: [])
+    XCTAssertEqual(summary, 13_000)
+    XCTAssertEqual(curve.last?.spentCumulative, 6_000)
+    XCTAssertEqual(trashed, 7_000)
+    XCTAssertEqual((curve.last?.spentCumulative ?? 0) + trashed, summary)
+  }
+
+  func testParityThroughRealStore() async throws {
+    // P1-4: digest/breakdown/leaderboard/trend built through a real
+    // BudgetStore (add/splits/trash) vs store-state-derived numbers —
+    // including a trashed unassigned row (pins P1-1 end to end).
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let groceriesID = UUID(), vacationID = UUID(), salaryID = UUID()
+    let month = BudgetMonth(
+      monthKey: "2026-12", plannedIncome: 200_000,
+      groups: [
+        CategoryGroup(
+          name: "Income",
+          categories: [BudgetCategory(id: salaryID, name: "Salary")]),
+        CategoryGroup(
+          name: "Everyday",
+          categories: [
+            BudgetCategory(id: groceriesID, name: "Groceries", planned: 60_000),
+            BudgetCategory(id: vacationID, name: "Vacation", planned: 30_000),
+          ]),
+      ])
+    struct Snap: Codable { var month: BudgetMonth; var transactions: [BudgetTransaction] }
+    try JSONEncoder().encode(Snap(month: month, transactions: [])).write(
+      to: dir.appendingPathComponent("budget-2026-12.json"), options: .atomic)
+    let outbox = OutboxStore(directory: dir)
+    let store = await BudgetStore(monthKey: "2026-12", directory: dir, outbox: outbox)
+
+    await store.addTransaction(BudgetTransaction(
+      date: dec(1), payee: "Store", categoryID: groceriesID, amountCents: 5_000,
+      cleared: true))
+    await store.addTransaction(BudgetTransaction(
+      date: dec(2), payee: "Nomad", amountCents: 2_000, cleared: true))
+    await store.addTransaction(BudgetTransaction(
+      date: dec(3), payee: "Split", amountCents: 6_000, cleared: true,
+      splits: [
+        TransactionSplit(categoryID: groceriesID, amountCents: 4_000),
+        TransactionSplit(amountCents: 2_000),
+      ]))
+    await store.addTransaction(BudgetTransaction(
+      date: dec(4), payee: "Employer", categoryID: salaryID,
+      amountCents: 100_000, cleared: false))
+    let txs = await store.transactions
+    let t1 = try XCTUnwrap(txs.first(where: { $0.payee == "Store" }))
+    let t2 = try XCTUnwrap(txs.first(where: { $0.payee == "Nomad" }))
+    await store.trashTransaction(id: t1.id)
+    await store.trashTransaction(id: t2.id)
+
+    let liveMonth = await store.month
+    let liveTxs = await store.transactions
+    let expunged = await store.expungedUnassignedCents
+    var incomeIDs = Set<UUID>()
+    for group in liveMonth.groups where group.isIncomeGroup {
+      incomeIDs.formUnion(group.categories.map(\.id))
+    }
+
+    // Digest == store-state-derived summary (Budget tab numbers).
+    let digest = makeMonthDigest(
+      month: liveMonth, transactions: liveTxs,
+      expungedUnassignedCents: expunged,
+      unassignedFundNames: [], rolloverDraftKey: nil)
+    let summary =
+      EnvelopeMath.totalSpentIncludingUnassigned(liveMonth, transactions: liveTxs) + expunged
+    XCTAssertEqual(digest.spent, summary)
+    XCTAssertEqual(digest.spent, 13_000)
+    XCTAssertEqual(digest.assigned, EnvelopeMath.totalPlanned(liveMonth))
+    XCTAssertEqual(digest.assigned, 90_000)
+    XCTAssertEqual(digest.leftToAssign, liveMonth.plannedIncome - 90_000)
+    // Trash keeps folded spend; the curve excludes it (P1-1, end to end).
+    let curve = paceCurve(month: liveMonth, transactions: liveTxs)
+    let trashed = trashedSpend(in: liveTxs, incomeIDs: incomeIDs)
+    XCTAssertEqual(trashed, 7_000, "trashed categorized + trashed unassigned")
+    XCTAssertEqual((curve.last?.spentCumulative ?? 0) + trashed, digest.spent)
+
+    // Breakdown reads the same category spent.
+    let (income, expense) = categoryBreakdown(month: liveMonth)
+    XCTAssertEqual(expense.first(where: { $0.name == "Groceries" })?.spent, 9_000)
+    XCTAssertEqual(expense.first(where: { $0.name == "Vacation" })?.spent, 0)
+    XCTAssertEqual(income.first(where: { $0.name == "Salary" })?.spent, 100_000)
+
+    // Leaderboard: trashed + income rows excluded; splits fan out.
+    let payees = await store.payees
+    let rows = payeeLeaderboard(
+      transactions: liveTxs, payees: payees, incomeCategoryIDs: incomeIDs,
+      categoryName: { id in
+        guard let id else { return nil }
+        for group in liveMonth.groups {
+          if let match = group.categories.first(where: { $0.id == id }) {
+            return match.name
+          }
+        }
+        return nil
+      })
+    XCTAssertEqual(rows.map(\.name), ["Split"])
+    XCTAssertEqual(rows.first?.spent, 6_000)
+    XCTAssertEqual(rows.first?.transactionCount, 1)
+
+    // Trend: this month's point equals the Budget-tab numbers.
+    let points = trendPoints(months: [(
+      monthKey: liveMonth.monthKey, month: liveMonth, transactions: liveTxs,
+      expunged: expunged)])
+    XCTAssertEqual(points.count, 1)
+    XCTAssertEqual(points.first?.planned, 90_000)
+    XCTAssertEqual(points.first?.spent, 13_000)
+
+    // Recents: alive only, newest first; pending attention intact.
+    XCTAssertEqual(digest.recents.map(\.payee), ["Employer", "Split"])
+    XCTAssertTrue(digest.attention.contains(.pending(count: 1)))
   }
 }
