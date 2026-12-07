@@ -2594,7 +2594,61 @@ public final class BudgetStore: ObservableObject {
         fundAssignments.append(row)
       }
       return true
+    case .month:
+      // Month descriptors apply at the coordinator (`MonthStore`), never
+      // the month store: a batch routed here ignores them (the engine only
+      // delivers `month` to the registered coordinator applier anyway).
+      return false
     }
+  }
+
+  // MARK: - Coordinator (plan 10)
+
+  /// Closed-month marker (plan 10): persisted in the snapshot, set by
+  /// `MonthStore` on open/close/reopen. Drives the locked badge; edit
+  /// rejection is enforced by the coordinator gateway (`MonthStore.edit`),
+  /// so the single-month layer keeps its existing behavior.
+  public private(set) var isClosed: Bool = false
+
+  func setClosedFlag(_ closed: Bool) {
+    guard isClosed != closed else { return }
+    isClosed = closed
+    persistSnapshot()
+  }
+
+  /// Replace month structure wholesale (rollover draft creation): groups
+  /// (ids preserved for merge-by-id convergence), planned income, zero
+  /// actuals handled by the caller (fresh spent). Persists; the caller
+  /// enqueues sync envelopes.
+  func coordinatorReplaceStructure(groups: [CategoryGroup], plannedIncome: Int) {
+    month.groups = groups
+    month.plannedIncome = plannedIncome
+    expectations = []
+    fundStates = []
+    fundAssignments = []
+    persistSnapshot()
+  }
+
+  /// Append month-scoped rows without envelopes (rollover cloning): the
+  /// caller enqueues the matching `income-expectation` writes.
+  func coordinatorAppendExpectations(_ rows: [IncomeExpectation]) {
+    expectations.append(contentsOf: rows)
+    reconcileDerivedIncome()
+    persistSnapshot()
+  }
+
+  /// Append fund flag rows without envelopes (rollover cloning): the caller
+  /// enqueues the matching `fund` writes. Assignments never clone
+  /// (locations are month-local).
+  func coordinatorAppendFundStates(_ rows: [FundState]) {
+    fundStates.append(contentsOf: rows)
+    persistSnapshot()
+  }
+
+  /// Persist for the coordinator (draft creation writes outside any single
+  /// mutation helper).
+  func saveSnapshotForCoordinator() {
+    persistSnapshot()
   }
 
   // MARK: - Persistence
@@ -2614,7 +2668,7 @@ public final class BudgetStore: ObservableObject {
         month: month, transactions: transactions, tombstones: tombstones,
         expungedUnassignedCents: expungedUnassignedCents,
         expectations: expectations, fundStates: fundStates,
-        fundAssignments: fundAssignments))
+        fundAssignments: fundAssignments, closed: isClosed))
     try data.write(to: fileURL, options: .atomic)
   }
 
@@ -2631,12 +2685,15 @@ public final class BudgetStore: ObservableObject {
     var fundStates: [FundState]
     /// Added in plan 06; missing in older files → [] (all funds unassigned).
     var fundAssignments: [FundAssignment]
+    /// Added in plan 10; missing in older files → false (open).
+    var closed: Bool
 
     init(
       month: BudgetMonth, transactions: [BudgetTransaction],
       tombstones: [UUID: Date] = [:], expungedUnassignedCents: Int = 0,
       expectations: [IncomeExpectation] = [],
-      fundStates: [FundState] = [], fundAssignments: [FundAssignment] = []
+      fundStates: [FundState] = [], fundAssignments: [FundAssignment] = [],
+      closed: Bool = false
     ) {
       self.month = month
       self.transactions = transactions
@@ -2645,11 +2702,12 @@ public final class BudgetStore: ObservableObject {
       self.expectations = expectations
       self.fundStates = fundStates
       self.fundAssignments = fundAssignments
+      self.closed = closed
     }
 
     private enum CodingKeys: String, CodingKey {
       case month, transactions, tombstones, expungedUnassignedCents, expectations,
-        fundStates, fundAssignments
+        fundStates, fundAssignments, closed
     }
 
     init(from decoder: Decoder) throws {
@@ -2665,6 +2723,7 @@ public final class BudgetStore: ObservableObject {
         try c.decodeIfPresent([FundState].self, forKey: .fundStates) ?? []
       fundAssignments =
         try c.decodeIfPresent([FundAssignment].self, forKey: .fundAssignments) ?? []
+      closed = try c.decodeIfPresent(Bool.self, forKey: .closed) ?? false
     }
   }
 
@@ -2687,6 +2746,7 @@ public final class BudgetStore: ObservableObject {
       expectations = snapshot.expectations
       fundStates = snapshot.fundStates
       fundAssignments = snapshot.fundAssignments
+      isClosed = snapshot.closed
     } catch {
       // Preserve the corrupt file for forensics; the next successful save
       // replaces only the live file, never the `.corrupt-*` copy.
@@ -2733,6 +2793,9 @@ public enum SyncEntity {
   public static let fund = "fund"
   /// Fund→account map rows (plan 06). Month-scoped like transactions.
   public static let fundAssignment = "fund-assignment"
+  /// Month descriptors (plan 10). Household-scoped (monthKey nil): the
+  /// registry route only (unregistered peers preserve without applying).
+  public static let month = "month"
 
   /// Month-scoped entities (plan 07 + plan 05 + plan 06): default to the
   /// current-month store routing (and the off-month deferred queue) with no
@@ -2764,6 +2827,8 @@ public enum SyncEntity {
       return fund
     case .fundAssignment:
       return fundAssignment
+    case .month:
+      return month
     }
   }
 }
@@ -2925,6 +2990,11 @@ public enum OutboxChange: Codable, Equatable {
   /// plan's `setFundState / assignFund / unassignFund` trio — same pattern
   /// as 03/04/05: fewer envelopes, same semantics.)
   case fundAssignment(FundAssignment)
+  /// Month descriptor upsert (plan 10): draft/open/closed transitions,
+  /// LWW on the row's `updatedAt` with closed-wins-on-tie (closes are
+  /// never lost). Household-scoped (monthKey nil): descriptors are
+  /// household state, not month-file state.
+  case month(MonthDescriptor)
 }
 
 /// V1 outbox file shape (pre-plan-07): month scope + change + optional stable
