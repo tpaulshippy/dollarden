@@ -330,6 +330,13 @@ final class SyncEngineV2Tests: XCTestCase {
     // v1 migration: entity derived, scope kept, stable id minted at load.
     XCTAssertEqual(legacy.entries.map(\.entity), [SyncEntity.budget])
     XCTAssertEqual(legacy.monthKeys, ["2026-12"])
+    // Minted ids persist across restart (no reseal dupes after relaunch).
+    let minted = legacy.envelopeIds
+    let reloaded = OutboxStore(directory: legacyDir)
+    XCTAssertNil(reloaded.lastLoadError)
+    XCTAssertEqual(reloaded.envelopeIds, minted)
+    let diskData = try Data(contentsOf: legacyDir.appendingPathComponent("outbox.json"))
+    XCTAssertNoThrow(try JSONDecoder().decode([OutboxEntry].self, from: diskData))
     let legacyEngine = await SyncEngine(client: client, outbox: legacy)
     let a = try await legacyEngine.sealPendingEnvelopes(hash: hash, householdId: hid, kid: kid)
     let b = try await legacyEngine.sealPendingEnvelopes(hash: hash, householdId: hid, kid: kid)

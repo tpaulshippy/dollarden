@@ -515,6 +515,9 @@ public final class OutboxStore: ObservableObject {
     do {
       // Current shape first; v1 `[EnvelopedChange]` rows map in (ids minted
       // for rows missing them, entities derived, `""` scope → household).
+      // Migrated rows persist immediately: minted ids must survive a
+      // restart before the first sync, or a reseal would mint fresh ids and
+      // create duplicate relay entries.
       if let current = try? JSONDecoder().decode([OutboxEntry].self, from: data) {
         stored = current
         return
@@ -528,6 +531,7 @@ public final class OutboxStore: ObservableObject {
           change: row.change,
           updatedAt: .distantPast)
       }
+      if v1.contains(where: { $0.envelopeId == nil }) { persist() }
     } catch {
       // Legacy `[OutboxChange]` files also land here; acceptable for the
       // skeleton — start empty and preserve the file for forensics.

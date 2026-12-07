@@ -163,6 +163,7 @@ final class EntitySyncTests: XCTestCase {
     let dir = try makeTempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     let txID = UUID()
+    let explicitID = UUID()
     // NOTE: synthesized enum coding wraps each associated value in a
     // `{"_0": …}` container — this is the exact on-disk v1 shape.
     let v1JSON = """
@@ -171,7 +172,7 @@ final class EntitySyncTests: XCTestCase {
       {"id":"\(txID.uuidString)","date":789000000,"payee":"V1",\
       "amountCents":50,"note":""}}}},\
       {"monthKey":"2026-11","change":{"income":{"_0":1}},\
-      "envelopeId":"\(UUID().uuidString)"}]
+      "envelopeId":"\(explicitID.uuidString)"}]
       """.data(using: .utf8)!
     try v1JSON.write(to: dir.appendingPathComponent("outbox.json"), options: .atomic)
     let outbox = OutboxStore(directory: dir)
@@ -182,9 +183,10 @@ final class EntitySyncTests: XCTestCase {
       [SyncEntity.budget, SyncEntity.transaction, SyncEntity.budget])
     // "" scope (unscoped legacy append) maps to household nil.
     XCTAssertEqual(outbox.monthKeys, ["2026-12", nil, "2026-11"])
-    // Missing ids minted (first two), explicit id kept (third).
+    // Missing ids minted (first two); the explicit v1 id survives byte-identical.
     XCTAssertEqual(outbox.envelopeIds.count, 3)
     XCTAssertEqual(Set(outbox.envelopeIds).count, 3)
+    XCTAssertEqual(outbox.envelopeIds[2], explicitID)
     // The legacy transaction (no cleared/deletedAt/updatedAt keys) decodes
     // with plan-01/02 defaults.
     if case .transaction(let tx) = outbox.pending[1] {
@@ -381,6 +383,172 @@ final class EntitySyncTests: XCTestCase {
     XCTAssertEqual(appliedStale, 1, "envelope processed (version recorded)")
     let txs2 = await store.transactions
     XCTAssertTrue(txs2.isEmpty, "tombstone suppresses the stale live version")
+  }
+
+  // MARK: - Applier idempotency (at-least-once contract)
+
+  func testSameRowRedeliveredUnderNewEnvelopeIdAppliesOnce() async throws {
+    // Retry replays envelopes the version map never recorded (e.g. a crash
+    // between group flushes, or a relay redelivery under a new id). The
+    // store batch must absorb the duplicate: one row, spent counted once.
+    try requiresKeychain()
+    let (savedID, savedSeed) = stashDevice()
+    defer { restoreDevice(id: savedID, seed: savedSeed) }
+    _ = try DeviceAuth.ensureCredentials()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (hid, _, hash, kid, saved) = try makeHousehold()
+    defer { cleanupHousehold(id: hid, hash: hash, saved: saved, dir: nil) }
+
+    let foodID = UUID()
+    struct Snap: Codable { var month: BudgetMonth; var transactions: [BudgetTransaction] }
+    let month = BudgetMonth(
+      monthKey: "2026-12",
+      groups: [CategoryGroup(
+        name: "G", categories: [BudgetCategory(id: foodID, name: "Food", planned: 10_000)])])
+    try JSONEncoder().encode(Snap(month: month, transactions: [])).write(
+      to: dir.appendingPathComponent("budget-2026-12.json"), options: .atomic)
+    let outbox = OutboxStore(directory: dir)
+    let store = await BudgetStore(monthKey: "2026-12", directory: dir, outbox: outbox)
+    let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
+    let engine = await SyncEngine(client: client, outbox: outbox)
+
+    let tx = BudgetTransaction(
+      payee: "Dup", categoryID: foodID, amountCents: 400,
+      updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+    let first = try await sealPayload(
+      engine: engine,
+      payload: SyncEngine.V2Payload(monthKey: "2026-12", change: .transaction(tx)),
+      id: UUID(), updatedAt: iso(1_700_000_010),
+      hash: hash, householdId: hid, kid: kid)
+    let second = try await sealPayload(
+      engine: engine,
+      payload: SyncEngine.V2Payload(monthKey: "2026-12", change: .transaction(tx)),
+      id: UUID(), updatedAt: iso(1_700_000_020),
+      hash: hash, householdId: hid, kid: kid)
+    let applied = try await engine.applyRemoteEnvelopes(
+      [first, second], hash: hash, householdId: hid, store: store)
+    XCTAssertEqual(applied, 2, "both envelopes are version-new")
+    let txs = await store.transactions
+    XCTAssertEqual(txs.count, 1, "LWW tie skips the duplicate row")
+    let spent = await store.month.groups.flatMap(\.categories).first?.spent
+    XCTAssertEqual(spent, 400, "spent counted exactly once")
+  }
+
+  // MARK: - Deferred tombstones + nil-scope preserve + replay routing
+
+  func testOffMonthTombstoneDefersConvertedDelete() async throws {
+    // A foreign deleted=true envelope for another month must defer the
+    // CONVERTED tombstone — replaying a live row would resurrect it.
+    try requiresKeychain()
+    let (savedID, savedSeed) = stashDevice()
+    defer { restoreDevice(id: savedID, seed: savedSeed) }
+    _ = try DeviceAuth.ensureCredentials()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (hid, _, hash, kid, saved) = try makeHousehold()
+    defer { cleanupHousehold(id: hid, hash: hash, saved: saved, dir: nil) }
+
+    let (store, outbox) = try await seedStore(dir: dir)
+    let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
+    let engine = await SyncEngine(client: client, outbox: outbox)
+    let tx = BudgetTransaction(
+      payee: "OffMonth", amountCents: 60,
+      updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+    let tomb = try await sealPayload(
+      engine: engine,
+      payload: SyncEngine.V2Payload(monthKey: "2026-11", change: .transaction(tx)),
+      id: UUID(), updatedAt: iso(1_700_000_100), deleted: true,
+      hash: hash, householdId: hid, kid: kid)
+    let applied = try await engine.applyRemoteEnvelopes(
+      [tomb], hash: hash, householdId: hid, store: store)
+    XCTAssertEqual(applied, 1)
+    let queued = await MainActor.run {
+      engine.loadDeferredPayloads(monthKey: "2026-11", directory: dir)
+    }
+    XCTAssertEqual(queued.count, 1)
+    if case .deleteTransaction(let id, _) = queued.first?.change {
+      XCTAssertEqual(id, tx.id, "deferred as the converted tombstone, not the live row")
+    } else {
+      XCTFail("expected deferred .deleteTransaction, got \(String(describing: queued.first?.change))")
+    }
+
+    // Replay into the other month drops the row (no resurrect).
+    let store11 = await BudgetStore(monthKey: "2026-11", directory: dir, outbox: outbox)
+    await store11.applyRemoteChange(monthKey: "2026-11", change: .transaction(tx))
+    let replayed = try await engine.replayDeferred(monthKey: "2026-11", store: store11)
+    XCTAssertEqual(replayed, 1)
+    let txs11 = await store11.transactions
+    XCTAssertTrue(txs11.isEmpty)
+  }
+
+  func testNilScopePreservedWithoutApplying() async throws {
+    // Household (`""`) scopes never coerce onto the open month: recorded +
+    // counted, never applied.
+    try requiresKeychain()
+    let (savedID, savedSeed) = stashDevice()
+    defer { restoreDevice(id: savedID, seed: savedSeed) }
+    _ = try DeviceAuth.ensureCredentials()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (hid, _, hash, kid, saved) = try makeHousehold()
+    defer { cleanupHousehold(id: hid, hash: hash, saved: saved, dir: nil) }
+
+    let (store, outbox) = try await seedStore(dir: dir)
+    let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
+    let engine = await SyncEngine(client: client, outbox: outbox)
+    let env = try await sealPayload(
+      engine: engine,
+      payload: SyncEngine.V2Payload(monthKey: "", change: .income(999)),
+      id: UUID(), updatedAt: iso(1_700_000_000),
+      hash: hash, householdId: hid, kid: kid)
+    let applied = try await engine.applyRemoteEnvelopes(
+      [env], hash: hash, householdId: hid, store: store)
+    XCTAssertEqual(applied, 1, "preserved + counted")
+    let income = await store.month.plannedIncome
+    XCTAssertEqual(income, 0, "nil scope never touches the open month")
+    let again = try await engine.applyRemoteEnvelopes(
+      [env], hash: hash, householdId: hid, store: store)
+    XCTAssertEqual(again, 0)
+  }
+
+  func testReplayDeferredDispatchesThroughRegistry() async throws {
+    // Deferred replay uses the same registry: a registered applier receives
+    // the replayed batch instead of the store.
+    try requiresKeychain()
+    let (savedID, savedSeed) = stashDevice()
+    defer { restoreDevice(id: savedID, seed: savedSeed) }
+    _ = try DeviceAuth.ensureCredentials()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (hid, _, hash, kid, saved) = try makeHousehold()
+    defer { cleanupHousehold(id: hid, hash: hash, saved: saved, dir: nil) }
+
+    let (_, outbox) = try await seedStore(dir: dir)
+    let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
+    let engine = await SyncEngine(client: client, outbox: outbox)
+
+    // Seed a deferred queue for 2026-11 directly.
+    let tx = BudgetTransaction(
+      payee: "Replay", amountCents: 75,
+      updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
+    let payload = SyncEngine.V2Payload(monthKey: "2026-11", change: .transaction(tx))
+    await MainActor.run {
+      engine.storeDeferredPayloads([payload], monthKey: "2026-11", directory: dir)
+    }
+    var received: [[(monthKey: String?, change: OutboxChange)]] = []
+    await MainActor.run {
+      engine.registerEntityApplier(SyncEntity.transaction) { items in
+        received.append(items)
+      }
+    }
+    let store11 = await BudgetStore(monthKey: "2026-11", directory: dir, outbox: outbox)
+    let replayed = try await engine.replayDeferred(monthKey: "2026-11", store: store11)
+    XCTAssertEqual(replayed, 1)
+    XCTAssertEqual(received.count, 1, "replay dispatches through the registry")
+    XCTAssertEqual(received.first?.count, 1)
+    let txs11 = await store11.transactions
+    XCTAssertTrue(txs11.isEmpty, "store routing bypassed by the override")
   }
 
   // MARK: - Convergence on the generic path
