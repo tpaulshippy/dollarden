@@ -1,0 +1,56 @@
+api/README.md
+  h_6bbd00fe0a456a 90-94,156,238-255
+api/migrations/0003_e2e.sql
+  h_6bbd00fe0a456a 1-29
+api/src/deviceAuth.js
+  h_6bbd00fe0a456a 1-105
+api/src/devices.js
+  h_6bbd00fe0a456a 1-95
+api/src/e2e.js
+  h_6bbd00fe0a456a 1-103
+api/src/worker.js
+  h_6bbd00fe0a456a 27-29,913-1015,1062-1064,1079,1127-1168
+api/test/e2e-v2.test.js
+  h_6bbd00fe0a456a 1-369
+api/test/helpers.js
+  h_6bbd00fe0a456a 23-29
+apps/ios/DollarDen.xcodeproj/project.pbxproj
+  h_6bbd00fe0a456a 23,26,33,40,80,128,237,241
+apps/ios/Sources/DollarDen/Auth/HouseholdIdentity.swift
+  h_6bbd00fe0a456a 1-205
+apps/ios/Sources/DollarDen/Crypto/E2EKeyManager.swift
+  h_6bbd00fe0a456a 14-16,31-36,118,120-128,130-144,146-154,156-212,215-265,267
+apps/ios/Sources/DollarDen/Store/BudgetStore.swift
+  h_6bbd00fe0a456a 64-105,108-117
+apps/ios/Sources/DollarDen/Sync/DeviceAuth.swift
+  h_6bbd00fe0a456a 1-214
+apps/ios/Sources/DollarDen/Sync/SyncClient.swift
+  h_6bbd00fe0a456a 57,139-290
+apps/ios/Sources/DollarDen/Sync/SyncEngine.swift
+  h_6bbd00fe0a456a 1,149-345
+apps/ios/Sources/DollarDen/Views/DeviceEnrollmentView.swift
+  h_6bbd00fe0a456a 2-3,13-21,23-31,33,35,40-44,46-50,55,60-61,63-64,72-75,78,80-83,85,89,103,125,128-134,138-175,179-186,188-193,195-236,240
+apps/ios/Sources/DollarDen/Views/SettingsView.swift
+  h_6bbd00fe0a456a 35-49,70-96,109-121,127-144,152-202
+apps/ios/Sources/DollarDenApp/DollarDenApp.swift
+  h_6bbd00fe0a456a 13-34,46-47,54-117,121-126,138,230-231,233,237-244,251-261,264-267,270-272
+apps/ios/Tests/DollarDenTests/HouseholdIdentityTests.swift
+  h_6bbd00fe0a456a 1-369
+apps/ios/Tests/DollarDenTests/V2SyncTests.swift
+  h_6bbd00fe0a456a 1-298
+plan.md
+  h_6bbd00fe0a456a 105
+upcoming-release-notes/dollar-den-no-login.md
+  h_6bbd00fe0a456a 1-6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d72d34811b3f9ee768d3ffd193bc1c5c93d53a92",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
