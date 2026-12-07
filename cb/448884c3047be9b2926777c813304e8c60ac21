@@ -1,0 +1,18 @@
+api/README.md
+  h_6bbd00fe0a456a 160,251-254
+api/src/worker.js
+  h_6bbd00fe0a456a 47,49-50,1071,1229
+api/test/e2e-v2.test.js
+  h_6bbd00fe0a456a 287,289,294-295,301-306,308,315-316,318-323,627-652
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "cb448884c3047be9b2926777c813304e8c60ac21",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
