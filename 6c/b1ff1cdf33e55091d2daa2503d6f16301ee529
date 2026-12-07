@@ -1,0 +1,38 @@
+plans/01-check-number.md
+  h_6bbd00fe0a456a 78,80-81
+plans/02-pending-and-trash.md
+  h_6bbd00fe0a456a 95,97-98
+plans/03-payees.md
+  h_6bbd00fe0a456a 114,116-117
+plans/04-manual-accounts.md
+  h_6bbd00fe0a456a 122,124-125
+plans/05-planned-income.md
+  h_6bbd00fe0a456a 132,136
+plans/06-assignment-ledger.md
+  h_6bbd00fe0a456a 174,176,178
+plans/07-generic-entity-sync.md
+  h_6bbd00fe0a456a 114,116-119
+plans/08-transaction-lifecycle.md
+  h_6bbd00fe0a456a 107,109-111
+plans/09-query-engine.md
+  h_6bbd00fe0a456a 108,110-112
+plans/10-month-history.md
+  h_6bbd00fe0a456a 109,111-114
+plans/11-budget-tab.md
+  h_6bbd00fe0a456a 90,92-94
+plans/12-transactions-tab.md
+  h_6bbd00fe0a456a 85,87-88
+plans/13-accounts-tab.md
+  h_6bbd00fe0a456a 88,90-91
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6cb1ff1cdf33e55091d2daa2503d6f16301ee529",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
