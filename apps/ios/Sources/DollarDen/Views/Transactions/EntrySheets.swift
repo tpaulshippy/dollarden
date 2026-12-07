@@ -295,7 +295,7 @@ public struct TransactionEntrySheet: View {
           }
         }
       }
-      .navigationTitle(isEdit ? "Edit transaction" : (type == .transfer ? "Move money" : "Add transaction"))
+      .navigationTitle(isEdit ? "Edit transaction" : (type == .transfer ? "Transfer" : "Add transaction"))
       .onAppear(perform: seed)
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
