@@ -259,7 +259,6 @@ public final class SyncEngine: ObservableObject {
   }
 
   nonisolated static let v2AppliedCap = 2000
-  nonisolated static let v2DeferredCap = 500
   nonisolated static let v2PageLimit = 500
 
   // MARK: - Nonisolated crypto/JSON/file helpers (off-main work)
@@ -605,7 +604,7 @@ public final class SyncEngine: ObservableObject {
   ///   `deleted=false`; the tombstone bit rides inside the sealed change so
   ///   the relay learns nothing new.)
   /// - Month routing: payloads whose `monthKey != store.month` go to the
-  ///   persisted deferred queue (`deferred-<monthKey>.json`, cap 500) for
+  ///   persisted deferred queue (`deferred-<monthKey>.json`, uncapped) for
   ///   later `replayDeferred` — carrying the CONVERTED change, so a foreign
   ///   tombstone replays as a tombstone, never as a live row. `nil`
   ///   (household) scopes are preserved without applying, never coerced
@@ -702,9 +701,8 @@ public final class SyncEngine: ObservableObject {
             ?? loadDeferredPayloads(monthKey: scope, directory: directory)
           queued.append(
             V2Payload(monthKey: payload.monthKey, change: change, entity: payload.entity))
-          if queued.count > Self.v2DeferredCap {
-            queued = Array(queued.suffix(Self.v2DeferredCap))
-          }
+          // No cap: evicting here while recording the version below would
+          // drop user changes the server will never resend (cursor passed).
           deferredByMonth[scope] = queued
           // Record the id immediately (one bad envelope never blocks rest).
           record(envelope.id, envelope.updatedAt)

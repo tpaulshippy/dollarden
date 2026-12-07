@@ -463,8 +463,8 @@ final class EntitySyncTests: XCTestCase {
     let applied = try await engine.applyRemoteEnvelopes(
       [tomb], hash: hash, householdId: hid, store: store)
     XCTAssertEqual(applied, 1)
-    let queued = await MainActor.run {
-      engine.loadDeferredPayloads(monthKey: "2026-11", directory: dir)
+    let queued = try await MainActor.run {
+      try engine.loadDeferredPayloads(monthKey: "2026-11", directory: dir)
     }
     XCTAssertEqual(queued.count, 1)
     if case .deleteTransaction(let id, _) = queued.first?.change {
@@ -533,8 +533,8 @@ final class EntitySyncTests: XCTestCase {
       payee: "Replay", amountCents: 75,
       updatedAt: Date(timeIntervalSince1970: 1_700_000_000))
     let payload = SyncEngine.V2Payload(monthKey: "2026-11", change: .transaction(tx))
-    await MainActor.run {
-      engine.storeDeferredPayloads([payload], monthKey: "2026-11", directory: dir)
+    try await MainActor.run {
+      try engine.storeDeferredPayloads([payload], monthKey: "2026-11", directory: dir)
     }
     var received: [[(monthKey: String?, change: OutboxChange)]] = []
     await MainActor.run {
