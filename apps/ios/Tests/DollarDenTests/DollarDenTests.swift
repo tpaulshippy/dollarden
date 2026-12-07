@@ -366,15 +366,18 @@ final class CorruptFileTests: XCTestCase {
     XCTAssertEqual(outbox.monthKeys, ["2026-12"])
     XCTAssertEqual(outbox.envelopeIds.count, 1)
     let data = try Data(contentsOf: dir.appendingPathComponent("outbox.json"))
-    let decoded = try JSONDecoder().decode([EnvelopedChange].self, from: data)
+    // Generic shape: stable id, derived entity, scope preserved.
+    let decoded = try JSONDecoder().decode([OutboxEntry].self, from: data)
     XCTAssertEqual(decoded.map(\.monthKey), ["2026-12"])
     XCTAssertEqual(decoded.map(\.change), [.income(100)])
-    XCTAssertNotNil(decoded.first?.envelopeId, "append must assign a stable id")
+    XCTAssertEqual(decoded.map(\.entity), [SyncEntity.budget])
+    XCTAssertNotNil(decoded.first?.id, "append must assign a stable id")
 
-    // Reload preserves both change and scope.
+    // Reload preserves entries, scopes, and ids.
     let reloaded = OutboxStore(directory: dir)
     XCTAssertEqual(reloaded.pending, [.income(100)])
     XCTAssertEqual(reloaded.monthKeys, ["2026-12"])
+    XCTAssertEqual(reloaded.envelopeIds, outbox.envelopeIds)
     XCTAssertNil(reloaded.lastLoadError)
   }
 }

@@ -412,28 +412,55 @@ public final class BudgetStore: ObservableObject {
   }
 }
 
-/// Durable FIFO of changes not yet acknowledged by the shim.
+/// Canonical entity names for the generic blind sync (plan 07).
 ///
-/// Entries are month-scoped envelopes (`EnvelopedChange`); `pending` derives
-/// the plain changes so `SyncEngine` (which drains `[OutboxChange]`) is
-/// unaffected.
+/// Entities ride INSIDE the sealed payload — the plaintext envelope always
+/// says `legacyOutbox`, so the relay learns nothing new (blindness
+/// preserved). The store derives an entry's entity from its change at
+/// `append`; the engine dispatches sealed payloads through its applier
+/// registry by that same name.
+public enum SyncEntity {
+  /// One row per transaction id; tombstones included.
+  public static let transaction = "transaction"
+  /// Month-plan singletons (income/plan/cover share one snapshot).
+  public static let budget = "budget"
+  /// Legacy marker: v1 payloads predate entities, so the engine derives the
+  /// entity from the change instead (see `entity(for:)`).
+  public static let legacyOutbox = "outbox"
+
+  public static func entity(for change: OutboxChange) -> String {
+    switch change {
+    case .transaction, .deleteTransaction:
+      return transaction
+    case .income, .plan, .cover:
+      return budget
+    }
+  }
+}
+
+/// Durable FIFO of changes not yet acknowledged by the shim (plan 07).
+///
+/// Generic entries: stable envelope `id` (assigned at `append`, so a retry
+/// re-sends identical ids instead of minting dupes), `entity` for applier
+/// dispatch, optional `monthKey` (`nil` = household-scoped; every current
+/// entity is month-scoped), and the opaque `change`. `pending` derives the
+/// plain changes so callers that drain `[OutboxChange]` are unaffected.
 public final class OutboxStore: ObservableObject {
-  @Published private var enveloped: [EnvelopedChange] = []
+  @Published private var stored: [OutboxEntry] = []
   /// Set when persisting the outbox fails; the mutation stays in memory.
   @Published public private(set) var lastPersistError: String?
   /// Set when the on-disk outbox fails to decode (file moved aside, see `load()`).
   @Published public private(set) var lastLoadError: String?
 
-  /// Plain changes in FIFO order (derived from the stored envelopes).
-  public var pending: [OutboxChange] { enveloped.map(\.change) }
-  /// Month scope parallel to `pending` (same indices).
-  public var monthKeys: [String] { enveloped.map(\.monthKey) }
-  /// Stable envelope ids parallel to `pending` (same indices). Assigned at
-  /// `append` (and backfilled for legacy entries); `SyncEngine.seal` reuses
-  /// them so a retry re-sends identical ids instead of minting dupes.
-  public var envelopeIds: [UUID] { enveloped.map(\.envelopeIdValue) }
-  /// Full envelopes (month scope + change + stable id) in FIFO order.
-  public var envelopes: [EnvelopedChange] { enveloped }
+  /// Plain changes in FIFO order (derived from the stored entries).
+  public var pending: [OutboxChange] { stored.map(\.change) }
+  /// Month scope parallel to `pending` (same indices; `nil` = household).
+  public var monthKeys: [String?] { stored.map(\.monthKey) }
+  /// Stable envelope ids parallel to `pending` (same indices).
+  /// `SyncEngine.seal` reuses them so a retry is idempotent (no server dupes).
+  public var envelopeIds: [UUID] { stored.map(\.id) }
+  /// Full generic entries in FIFO order.
+  public var entries: [OutboxEntry] { stored }
 
   private let fileURL: URL
 
@@ -447,8 +474,11 @@ public final class OutboxStore: ObservableObject {
   }
 
   public func append(_ change: OutboxChange, monthKey: String) {
-    enveloped.append(
-      EnvelopedChange(monthKey: monthKey, change: change, envelopeId: UUID()))
+    stored.append(
+      OutboxEntry(
+        entity: SyncEntity.entity(for: change),
+        monthKey: monthKey.isEmpty ? nil : monthKey,
+        change: change))
     persist()
   }
 
@@ -456,32 +486,23 @@ public final class OutboxStore: ObservableObject {
   /// trash enqueues one tombstone per trashed row without N rewrites).
   public func append(contentsOf batch: [(change: OutboxChange, monthKey: String)]) {
     for item in batch {
-      enveloped.append(
-        EnvelopedChange(monthKey: item.monthKey, change: item.change, envelopeId: UUID()))
+      stored.append(
+        OutboxEntry(
+          entity: SyncEntity.entity(for: item.change),
+          monthKey: item.monthKey.isEmpty ? nil : item.monthKey,
+          change: item.change))
     }
     persist()
   }
 
-  /// Backfill stable ids for legacy entries decoded without one (pre-id
-  /// outbox files). Persists only when something changed. `seal` calls this
-  /// first so retries reuse identical ids (no server dupes).
-  public func assignEnvelopeIdsIfMissing() {
-    var changed = false
-    for i in enveloped.indices where enveloped[i].envelopeId == nil {
-      enveloped[i].envelopeId = UUID()
-      changed = true
-    }
-    if changed { persist() }
-  }
-
   public func removeFirst(_ count: Int) {
-    enveloped.removeFirst(min(count, enveloped.count))
+    stored.removeFirst(min(count, stored.count))
     persist()
   }
 
   private func persist() {
     do {
-      let data = try JSONEncoder().encode(enveloped)
+      let data = try JSONEncoder().encode(stored)
       try data.write(to: fileURL, options: .atomic)
       lastPersistError = nil
     } catch {
@@ -492,14 +513,51 @@ public final class OutboxStore: ObservableObject {
   private func load() {
     guard let data = try? Data(contentsOf: fileURL) else { return }
     do {
-      enveloped = try JSONDecoder().decode([EnvelopedChange].self, from: data)
+      // Current shape first; v1 `[EnvelopedChange]` rows map in (ids minted
+      // for rows missing them, entities derived, `""` scope → household).
+      if let current = try? JSONDecoder().decode([OutboxEntry].self, from: data) {
+        stored = current
+        return
+      }
+      let v1 = try JSONDecoder().decode([EnvelopedChange].self, from: data)
+      stored = v1.map { row in
+        OutboxEntry(
+          id: row.envelopeId ?? UUID(),
+          entity: SyncEntity.entity(for: row.change),
+          monthKey: row.monthKey.isEmpty ? nil : row.monthKey,
+          change: row.change,
+          updatedAt: .distantPast)
+      }
     } catch {
       // Legacy `[OutboxChange]` files also land here; acceptable for the
       // skeleton — start empty and preserve the file for forensics.
       lastLoadError = "Could not read \(fileURL.lastPathComponent): \(error.localizedDescription)"
-      enveloped = []
+      stored = []
       moveAside(fileURL)
     }
+  }
+}
+
+/// One generic outbox entry (plan 07 §3): stable envelope `id`, dispatch
+/// `entity`, optional `monthKey` (`nil` = household-scoped), opaque change,
+/// and local mutation time. Monotonic `Codable`: decoders tolerate the shape
+/// they know; the engine derives anything older.
+public struct OutboxEntry: Codable, Equatable, Identifiable {
+  public let id: UUID
+  public var entity: String
+  public var monthKey: String?
+  public var change: OutboxChange
+  public var updatedAt: Date
+
+  public init(
+    id: UUID = UUID(), entity: String, monthKey: String? = nil,
+    change: OutboxChange, updatedAt: Date = Date()
+  ) {
+    self.id = id
+    self.entity = entity
+    self.monthKey = monthKey
+    self.change = change
+    self.updatedAt = updatedAt
   }
 }
 
@@ -513,11 +571,9 @@ public enum OutboxChange: Codable, Equatable {
   case deleteTransaction(id: UUID, at: Date)
 }
 
-/// Month/file scope for an outbox entry: which budget file the change belongs
-/// to. Persisted as the envelope around the opaque `OutboxChange`.
-/// `envelopeId` is the stable blind-sync id: assigned at `append`,
-/// backfilled for legacy entries, reused by `seal` so retries are idempotent
-/// (optional for back-compat decode of pre-id files).
+/// V1 outbox file shape (pre-plan-07): month scope + change + optional stable
+/// id. `OutboxStore.load` maps these into generic `OutboxEntry` rows; the
+/// type stays so old files keep decoding.
 public struct EnvelopedChange: Codable, Equatable {
   public var monthKey: String
   public var change: OutboxChange
@@ -529,8 +585,8 @@ public struct EnvelopedChange: Codable, Equatable {
     self.envelopeId = envelopeId
   }
 
-  /// Stable id, defaulting to a fresh UUID only for in-memory legacy rows
-  /// that somehow bypassed `assignEnvelopeIdsIfMissing` (never persisted).
+  /// Stable id, defaulting to a fresh UUID only for in-memory v1 rows
+  /// decoded without one (migration mints a replacement at load instead).
   var envelopeIdValue: UUID {
     envelopeId ?? UUID()
   }

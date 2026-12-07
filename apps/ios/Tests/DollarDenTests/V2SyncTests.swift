@@ -269,7 +269,9 @@ final class V2SyncTests: XCTestCase {
         "updatedAt must be canonical millis-Z, got \(env.updatedAt)")
     }
     let first = try await engine.openEnvelope(envelopes[0], householdId: householdId)
-    XCTAssertEqual(first, SyncEngine.V2Payload(monthKey: "2026-12", change: .income(12345)))
+    XCTAssertEqual(
+      first,
+      SyncEngine.V2Payload(monthKey: "2026-12", change: .income(12345), entity: "budget"))
     let second = try await engine.openEnvelope(envelopes[1], householdId: householdId)
     XCTAssertEqual(second.monthKey, "2026-12")
     XCTAssertEqual(second.change, .transaction(tx))
