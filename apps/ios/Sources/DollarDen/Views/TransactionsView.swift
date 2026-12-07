@@ -9,17 +9,25 @@ public struct TransactionsView: View {
   @State private var editingTransaction: BudgetTransaction?
   @State private var pendingOnly: Bool
 
-  public init(store: BudgetStore, pendingOnly: Bool = false) {
+  public init(store: BudgetStore, pendingOnly: Bool = false, searchText: String = "") {
     self.store = store
     _pendingOnly = State(initialValue: pendingOnly)
+    _searchText = State(initialValue: searchText)
+  }
+
+  /// Register query (plan 09): the search field + All/Pending scope run
+  /// through the shared query engine (day sections, per-day totals), so the
+  /// list and the engine can never disagree. Unfiltered, this reproduces
+  /// the old linear scan exactly.
+  private var searchResult: TransactionQueryResult {
+    store.runQuery(
+      TransactionQuery(
+        text: searchText,
+        scope: pendingOnly ? .pendingOnly : .alive))
   }
 
   private var visibleTransactions: [BudgetTransaction] {
-    var txs = store.aliveTransactions
-    if pendingOnly { txs = txs.filter(\.isPending) }
-    let q = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !q.isEmpty else { return txs }
-    return txs.filter { $0.matchesSearch(q) }
+    searchResult.allItems
   }
 
   private var days: [(date: Date, items: [BudgetTransaction])] {
@@ -34,6 +42,16 @@ public struct TransactionsView: View {
 
   private var isSearching: Bool {
     !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+  }
+
+  /// Empty-state detail (plan 09 phase 2): base copy plus the exclusion
+  /// reason the engine reported (which filter emptied the scope).
+  private var noMatchDetail: String {
+    let base =
+      "No transactions match “\(searchText)” — payee, notes, and check numbers are searched."
+    let reasons = searchResult.exclusionReasons.map(\.copy)
+    guard !reasons.isEmpty else { return base }
+    return base + " " + reasons.joined(separator: " ")
   }
 
   func categoryName(for tx: BudgetTransaction) -> String {
@@ -83,7 +101,7 @@ public struct TransactionsView: View {
                       .foregroundStyle(.secondary)
                     Text("No matches")
                       .font(.headline)
-                    Text("No transactions match “\(searchText)” — payee, notes, and check numbers are searched.")
+                    Text(noMatchDetail)
                       .font(.footnote)
                       .foregroundStyle(.secondary)
                       .multilineTextAlignment(.center)
