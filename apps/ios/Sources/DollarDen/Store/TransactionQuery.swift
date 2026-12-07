@@ -937,24 +937,47 @@ public enum TransactionQueryEngine {
 /// (ids are stable); call `prune(keeping:)` after a page apply to drop ids
 /// whose rows are gone.
 public struct BulkSelection: Equatable {
+  /// Bulk selection cap (plan 12 §6): never more than 200 rows, matching
+  /// the store's chunked writes — a select-all can never build a giant
+  /// batch. `toggle`/`select` refuse past the cap; `selectAll` truncates.
+  public static let cap = 200
   public private(set) var ids: Set<UUID>
 
-  public init(ids: Set<UUID> = []) { self.ids = ids }
+  public init(ids: Set<UUID> = []) { self.ids = Set(ids.prefix(Self.cap)) }
 
   public var count: Int { ids.count }
   public var isEmpty: Bool { ids.isEmpty }
+  public var isFull: Bool { ids.count >= Self.cap }
 
-  public mutating func select(_ id: UUID) { ids.insert(id) }
+  @discardableResult
+  public mutating func select(_ id: UUID) -> Bool {
+    if ids.contains(id) { return true }
+    guard !isFull else { return false }
+    ids.insert(id)
+    return true
+  }
+
   public mutating func unselect(_ id: UUID) { ids.remove(id) }
-  public mutating func toggle(_ id: UUID) {
-    if ids.contains(id) { ids.remove(id) } else { ids.insert(id) }
+
+  @discardableResult
+  public mutating func toggle(_ id: UUID) -> Bool {
+    if ids.contains(id) {
+      ids.remove(id)
+      return true
+    }
+    return select(id)
   }
 
   public mutating func selectAll(in result: TransactionQueryResult) {
-    ids.formUnion(result.allItems.map(\.id))
+    ids.formUnion(result.allItems.prefix(Self.cap - ids.count).map(\.id))
   }
 
+  public mutating func removeAll() { ids.removeAll() }
+
+  /// Back-compat alias (plan 09 call sites).
   public mutating func clear() { ids.removeAll() }
+
+  public mutating func remove(_ id: UUID) { ids.remove(id) }
 
   /// Drop ids with no live row left (post-sync hygiene). Selection NEVER
   /// shrinks on requery — only this explicit call prunes.

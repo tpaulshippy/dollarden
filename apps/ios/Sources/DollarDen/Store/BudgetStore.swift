@@ -675,6 +675,17 @@ public final class BudgetStore: ObservableObject {
     aliveTransactions.filter { !$0.cleared }.reduce(0) { $0 + $1.amountCents }
   }
 
+  /// Transactions with an unsent `.transaction` envelope in the outbox
+  /// (plan 12 §3.1): per-row pending-upload dots surface sync state without
+  /// blocking. Tombstone-only rows (`.deleteTransaction`) are not included.
+  public var pendingUploadTransactionIDs: Set<UUID> {
+    Set(
+      outbox.pending.compactMap { change in
+        if case .transaction(let tx) = change { return tx.id }
+        return nil
+      })
+  }
+
   /// Mark a transaction cleared/uncleared. Unknown ids are a no-op. The
   /// stamp is monotonic (never ties or steps back — see `updateTransaction`).
   public func setCleared(id: UUID, cleared: Bool) {
