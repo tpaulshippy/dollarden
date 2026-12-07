@@ -27,8 +27,9 @@ Related: `plans/00-cloudflare-backend.md` §§4, 7, 12 (thin shim, blind E2E,
   (±7.5%), `Automatically add transaction`, upcoming-length, match/link. A
   schedule posts the *actual* transaction; the plan side is just the budget
   amount.
-- Deferral is `buffered`/`buffered-auto` + `Hold for next month` / auto-hold
-  per income category (`packages/docs/docs/budgeting/index.md:42-65,107-123`).
+- Deferral is `buffered`/`buffered-auto` + Actual's `Hold for next month` /
+  auto-hold per income category (ours reads `Set aside for next month`)
+  (`packages/docs/docs/budgeting/index.md:42-65,107-123`).
 
 ## 2. Target behavior
 
@@ -40,7 +41,7 @@ Related: `plans/00-cloudflare-backend.md` §§4, 7, 12 (thin shim, blind E2E,
   `Dec 1 Planned This Month $10,000.00`) with a remaining footer.
 - Schedule row: pay-date scheduling + month cash-flow projection +
   overspending-risk warnings. Everything here ships free.
-- Planned / Spent / Remaining lens applies to income items too.
+- Budgeted / Spent / On hand lens applies to income items too.
 - Missing a paycheck is visible (expected ≠ received); holding income for
   next month is explicit.
 
@@ -111,8 +112,8 @@ linked income category (reuse existing `sum-amount` semantics);
    expectation so math is unchanged), unit tests for derived sums.
 2. Sync: outbox cases + `income-expectation` envelopes + version-map apply +
    tombstone handling + `syncNowV2` round-trip tests.
-3. UI: income line items, `Add Income` sheet, hold toggle, Planned/Spent/
-   Remaining lens for income, paycheck detail (activity + remaining footer).
+3. UI: income line items, `Add Income` sheet, set-aside toggle, Budgeted/Spent/
+   On hand lens for income, paycheck detail (activity + remaining footer).
 4. Schedule linkage + cash-flow projection + overspending-risk warnings,
    all free: expected date drives pay-date scheduling and the month
    projection. Reuses existing schedule machinery (recurring rule,

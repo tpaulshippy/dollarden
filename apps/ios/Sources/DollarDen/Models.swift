@@ -521,11 +521,11 @@ public struct Account: Codable, Equatable, Identifiable {
 /// absence means ordinary envelope (`isFund = false`).
 ///
 /// `Current Balance` is derived (category leftover incl. rollover), never
-/// stored — `Target Amount` is the only new money value (soft progress
+/// stored — `Goal Amount` is the only new money value (soft progress
 /// display; envelope math stays authoritative). Making an item a fund forces
 /// the category's carryover marker on (leftover carries month-to-month);
-/// unmaking keeps history (target/due/favorite preserved) and hides the
-/// row from Assign Funds.
+/// unmaking keeps history (goal/due/favorite preserved) and hides the
+/// row from Place funds.
 ///
 /// Sync: month-scoped `fund` envelopes, LWW on `updatedAt`, soft delete
 /// rides in-row. Month-local like expectations (categories live in the month

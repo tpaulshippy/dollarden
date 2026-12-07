@@ -417,7 +417,7 @@ private struct AccountDetailSheet: View {
           if account.closedAt == nil, !store.liveFunds.isEmpty {
             Section("Funds") {
               Button { showingAssign = true } label: {
-                Label("Assign Funds", systemImage: "tray.and.arrow.down")
+                Label("Place funds", systemImage: "tray.and.arrow.down")
               }
               .accessibilityHint("Choose which funds live in this account")
             }

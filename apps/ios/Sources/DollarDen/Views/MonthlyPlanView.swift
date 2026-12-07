@@ -24,11 +24,11 @@ extension View {
 }
 
 /// EveryDollar-style zero-based monthly plan:
-/// income → assign every dollar → track → cover overspending.
+/// income → place every dollar → track → cover overspending.
 ///
 /// The tab bar stays small: Budget (hero home) / Track / Settings.
 /// Covering overspending happens inline on the Budget tab via a
-/// "Move money" sheet instead of a separate tab.
+/// "Cover the gap" sheet instead of a separate tab.
 public struct MonthlyPlanView: View {
   @ObservedObject var store: BudgetStore
   @ObservedObject var outbox: OutboxStore
@@ -54,7 +54,7 @@ public struct MonthlyPlanView: View {
 
 // MARK: - Budget home (EveryDollar hero)
 
-/// Budget home tab: month title + "Left to Budget" banner, Planned / Spent /
+/// Budget home tab: month title + "Ready to place" banner, Budgeted / Spent /
 /// Remaining summary, paycheck income row, then collapsible category groups
 /// with per-category assign + track rows. Also surfaces snapshot/outbox
 /// load + persist failures (read-only: the stores expose them, this view only
@@ -149,19 +149,19 @@ public struct BudgetHomeView: View {
         } else {
           VStack(alignment: .leading, spacing: 4) {
             Label(
-              "\(unassigned.count) fund\(unassigned.count == 1 ? "" : "s") left to assign",
+              "\(unassigned.count) fund\(unassigned.count == 1 ? "" : "s") still need a home",
               systemImage: "tray.and.arrow.down"
             )
             .font(.subheadline.bold())
             .foregroundStyle(.orange)
             Text(
-              "Each fund should represent real money saved in bank accounts — assign each fund to the account where it's located! (\(unassigned.map(\.category.name).joined(separator: ", ")))"
+              "Funds work best when each one lives in a real account — pick where this money actually sits. (\(unassigned.map(\.category.name).joined(separator: ", ")))"
             )
             .font(.footnote)
             .foregroundStyle(.secondary)
           }
           .accessibilityLabel(
-            "\(unassigned.count) funds left to assign: \(unassigned.map(\.category.name).joined(separator: ", "))"
+            "\(unassigned.count) funds still need a home: \(unassigned.map(\.category.name).joined(separator: ", "))"
           )
         }
         ForEach(accounts) { account in
@@ -216,10 +216,10 @@ public struct BudgetHomeView: View {
         "\(account.nickname) difference, \(Money.string(cents: difference))")
       Text(
         difference == 0
-          ? "This account holds exactly its assigned funds."
+          ? "This account holds exactly what its funds need."
           : difference > 0
-            ? "\(Money.string(cents: difference)) in this account isn't assigned to a fund yet."
-            : "\(Money.string(cents: -difference)) over-assigned — the funds expect more than this account holds."
+            ? "\(Money.string(cents: difference)) in this account isn't tucked into a fund yet."
+            : "The funds here expect \(Money.string(cents: -difference)) more than this account holds."
       )
       .font(.caption)
       .foregroundStyle(.secondary)
@@ -253,7 +253,7 @@ public struct BudgetHomeView: View {
         }
       }
       Button { assignFundsAccount = account } label: {
-        Label("Assign Funds", systemImage: "tray.and.arrow.down")
+        Label("Place funds", systemImage: "tray.and.arrow.down")
           .font(.footnote.bold())
       }
       .buttonStyle(.plain)
@@ -296,14 +296,14 @@ public struct BudgetHomeView: View {
   private var leftToBudgetBanner: some View {
     let left = EnvelopeMath.leftToAssign(store.month)
     return VStack(spacing: 4) {
-      Text("Left to Budget")
+      Text("Ready to place")
         .font(.subheadline)
         .foregroundStyle(.secondary)
       Text(Money.string(cents: left))
         .font(.largeTitle.bold())
         .monospacedDigit()
         .foregroundStyle(bannerColor(left))
-        .accessibilityLabel("Left to budget, \(Money.string(cents: left))")
+        .accessibilityLabel("Ready to place, \(Money.string(cents: left))")
       Text(bannerMessage(left))
         .font(.footnote)
         .foregroundStyle(.secondary)
@@ -324,9 +324,9 @@ public struct BudgetHomeView: View {
   }
 
   private func bannerMessage(_ left: Int) -> String {
-    if left == 0 { return "Every dollar has a job 🎉" }
-    if left > 0 { return "\(Money.string(cents: left)) still needs a job" }
-    return "Over-assigned by \(Money.string(cents: -left)) — move money to cover it"
+    if left == 0 { return "Every dollar's spoken for 🎉" }
+    if left > 0 { return "\(Money.string(cents: left)) still looking for a home" }
+    return "Over by \(Money.string(cents: -left)) — trim a plan or cover the gap"
   }
 
   // MARK: Planned / Spent / Remaining + overall progress.
@@ -343,15 +343,15 @@ public struct BudgetHomeView: View {
     let progress = planned > 0 ? Double(spent) / Double(planned) : 0
     return VStack(alignment: .leading, spacing: 8) {
       HStack {
-        summaryStat(label: "Planned", cents: planned)
+        summaryStat(label: "Budgeted", cents: planned)
         Spacer()
         summaryStat(label: "Spent", cents: spent)
         Spacer()
-        summaryStat(label: "Remaining", cents: remaining, tintRedWhenNegative: true)
+        summaryStat(label: "On hand", cents: remaining, tintRedWhenNegative: true)
       }
       ProgressView(value: min(max(progress, 0), 1))
         .tint(.green)
-        .accessibilityLabel("Spent \(Money.string(cents: spent)) of \(Money.string(cents: planned)) planned")
+        .accessibilityLabel("Spent \(Money.string(cents: spent)) of \(Money.string(cents: planned)) budgeted")
     }
     .padding()
     .background(
@@ -535,7 +535,7 @@ public struct BudgetHomeView: View {
   private var overspentCard: some View {
     let overspent = EnvelopeMath.overspentCategories(store.month)
     if overspent.isEmpty {
-      Label("Nothing overspent — every dollar has a job.", systemImage: "checkmark.circle")
+      Label("Nothing overspent — every dollar's spoken for.", systemImage: "checkmark.circle")
         .font(.footnote)
         .foregroundStyle(.green)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -546,7 +546,7 @@ public struct BudgetHomeView: View {
         )
     } else {
       VStack(alignment: .leading, spacing: 8) {
-        Label("Overspent — move money to cover", systemImage: "exclamationmark.circle")
+        Label("Overspent — cover the gap", systemImage: "exclamationmark.circle")
           .font(.subheadline.bold())
           .foregroundStyle(.red)
         ForEach(overspent) { category in
@@ -558,7 +558,7 @@ public struct BudgetHomeView: View {
                 .foregroundStyle(.red)
             }
             Spacer()
-            Button("Move money") { coveringCategory = category }
+            Button("Cover") { coveringCategory = category }
               .font(.footnote.bold())
           }
           Divider()
@@ -685,7 +685,7 @@ public struct BudgetHomeView: View {
               )
           }
           .buttonStyle(.plain)
-          .accessibilityHint(category.isOverspent ? "Move money to cover \(category.name)" : "Edit planned amount for \(category.name)")
+          .accessibilityHint(category.isOverspent ? "Cover the gap in \(category.name)" : "Edit planned amount for \(category.name)")
         }
       }
       ProgressView(value: min(max(income && category.planned == 0 && category.spent > 0 ? 1 : progress, 0), 1))
@@ -722,9 +722,9 @@ public struct BudgetHomeView: View {
       Image(systemName: "list.bullet.rectangle")
         .font(.largeTitle)
         .foregroundStyle(.secondary)
-      Text("Assign your first dollar")
+      Text("Set up your first plan")
         .font(.headline)
-      Text("Set your planned income above, then add categories in the web app and give every dollar a job.")
+      Text("Set your planned income above, then add categories and put every dollar somewhere.")
         .font(.footnote)
         .foregroundStyle(.secondary)
         .multilineTextAlignment(.center)
@@ -891,7 +891,7 @@ private struct EditIncomeSheet: View {
             .decimalKeyboard()
         }
         Section {
-          Text("Left to Budget updates as soon as you save — assign every dollar until it reaches zero.")
+          Text("Ready to place updates as soon as you save — keep placing dollars until it reaches zero.")
             .font(.footnote)
             .foregroundStyle(.secondary)
         }
@@ -1136,7 +1136,7 @@ struct IncomeDetailSheet: View {
           )
           .foregroundStyle(.secondary)
         }
-        Toggle("Hold for next month", isOn: Binding(
+        Toggle("Set aside for next month", isOn: Binding(
           get: { row.heldForNextMonth },
           set: { store.setHeldForNextMonth(id: row.id, held: $0) }
         ))
@@ -1194,7 +1194,7 @@ struct IncomeDetailSheet: View {
   }
 }
 
-/// Fund Details sheet (plan 06 §2.3): Current Balance (derived), Target
+/// Fund Details sheet (plan 06 §2.3): Current Balance (derived), Goal
 /// Amount, Due Date, Favorite toggle, fund explainer with the make-a-fund
 /// CTA. Save writes one `fund` row; unmaking keeps history.
 struct FundDetailsSheet: View {
@@ -1267,7 +1267,7 @@ struct FundDetailsSheet: View {
         Toggle("Fund", isOn: $isFund)
         if !isFund {
           Text(
-            "Funds are for saving toward expenses — a bill due in three months, plan a little each month, have the full amount by then. Leftover carries month-to-month. Turn this on to track Current vs Target here and assign its money to an account in the balancer."
+            "Funds are for saving toward expenses — a bill due in three months, plan a little each month, have the full amount by then. Leftover carries month-to-month. Turn this on to track Current vs Goal here and place its money into an account in the balancer."
           )
           .font(.footnote)
           .foregroundStyle(.secondary)
@@ -1285,8 +1285,8 @@ struct FundDetailsSheet: View {
         .accessibilityLabel(
           "Current balance, \(Money.string(cents: balance))")
       }
-      Section("Target Amount") {
-        TextField("No target", text: $target)
+      Section("Goal Amount") {
+        TextField("No goal", text: $target)
           .decimalKeyboard()
         Text("The total to save (soft progress display — envelope math stays authoritative).")
           .font(.footnote)
@@ -1305,7 +1305,7 @@ struct FundDetailsSheet: View {
   }
 }
 
-/// Assign Funds sheet (plan 06 §2.4): account header with balance,
+/// Place funds sheet (plan 06 §2.4): account header with balance,
 /// multi-select checkboxes over the fund list + Select All (checks every
 /// unassigned fund). Save disabled until ≥1 selected; one atomic write.
 struct AssignFundsSheet: View {
@@ -1332,7 +1332,7 @@ struct AssignFundsSheet: View {
             .foregroundStyle(.secondary)
         }
       }
-      .navigationTitle("Assign Funds")
+      .navigationTitle("Place Funds")
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button("Cancel") { dismiss() }
@@ -1364,7 +1364,7 @@ struct AssignFundsSheet: View {
           VStack(alignment: .leading, spacing: 2) {
             Text(account.nickname)
               .font(.headline)
-            Text("Assign Funds to")
+            Text("Place funds in")
               .font(.caption)
               .foregroundStyle(.secondary)
           }
@@ -1374,7 +1374,7 @@ struct AssignFundsSheet: View {
             .monospacedDigit()
         }
         .accessibilityLabel(
-          "Assign funds to \(account.nickname), balance \(Money.string(cents: balance))")
+          "Place funds in \(account.nickname), balance \(Money.string(cents: balance))")
       }
       Section {
         HStack {
@@ -1456,7 +1456,7 @@ private struct EditPlannedSheet: View {
             .foregroundStyle(.secondary)
         }
       }
-      .navigationTitle("Assign dollars")
+      .navigationTitle("Place dollars")
       .onAppear {
         draft = dollarsText(cents: category.planned)
       }
@@ -1525,7 +1525,7 @@ public struct MoveMoneySheet: View {
     NavigationStack {
       Form {
         Section("Cover \(target.name)") {
-          Text("Over by \(Money.string(cents: max(needed, 0))) — move planned money from a category with room.")
+          Text("Over by \(Money.string(cents: max(needed, 0))) — pull budgeted money from a category with room to cover it.")
             .font(.footnote)
             .foregroundStyle(.secondary)
         }
@@ -1565,7 +1565,7 @@ public struct MoveMoneySheet: View {
           }
         }
       }
-      .navigationTitle("Move money")
+      .navigationTitle("Cover the gap")
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button("Cancel") { dismiss() }
