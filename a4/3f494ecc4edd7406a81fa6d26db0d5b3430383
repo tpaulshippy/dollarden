@@ -1,0 +1,22 @@
+apps/ios/Sources/DollarDen/Store/BudgetStore.swift
+  h_6bbd00fe0a456a 518-520,534
+apps/ios/Sources/DollarDen/Sync/SyncEngine.swift
+  h_6bbd00fe0a456a 182-188,415-421,430-441,447-455,560-568,578,580-582,628-638,642-643,674-680,686
+apps/ios/Tests/DollarDenTests/EntitySyncTests.swift
+  h_6bbd00fe0a456a 166,175,186,189,388-553
+apps/ios/Tests/DollarDenTests/SyncEngineV2Tests.swift
+  h_6bbd00fe0a456a 333-339
+upcoming-release-notes/dollar-den-entity-sync.md
+  h_6bbd00fe0a456a 6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "a43f494ecc4edd7406a81fa6d26db0d5b3430383",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
