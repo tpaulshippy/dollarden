@@ -21,6 +21,7 @@ import { handleRequest } from '../src/worker.js';
 import { makeEnv, url } from './helpers.js';
 
 const HASH_A = 'ab'.repeat(32);
+const HASH_B = 'cd'.repeat(32);
 const HASH_BAD = 'not-a-hash';
 
 function b64UrlToB64(s) {
@@ -121,6 +122,7 @@ async function enroll(env, device, extra = {}) {
         deviceId: device.deviceId,
         publicKey: device.publicKey,
         displayName: device.displayName,
+        householdHash: HASH_A,
         ...extra,
       }),
     }),
@@ -192,7 +194,9 @@ describe('v2 blind E2E sync + device enrollment', () => {
     const a = makeDevice('a');
     const b = makeDevice('b');
     assert.equal((await enroll(env, a)).status, 201);
-    assert.equal((await enroll(env, b)).status, 201);
+    // Separate household: cross-device revoke is about signer != target,
+    // not shared membership.
+    assert.equal((await enroll(env, b, { householdHash: HASH_B })).status, 201);
 
     // Unknown target 404s even with a valid signature.
     const unknown = await signedRequest(
@@ -255,16 +259,25 @@ describe('v2 blind E2E sync + device enrollment', () => {
 
     // Far past / far future (well beyond the 300s window -- a 100s margin
     // so test/server clock elapsed time can never flip the boundary) ...
+    // All three devices share HASH_A, so the 2nd/3rd join via invites minted
+    // by the first (households are invite-gated once occupied).
     const pastDevice = makeDevice();
     assert.equal((await enroll(env, pastDevice)).status, 201);
+    async function inviteJoin(device) {
+      const minted = await signedRequest(env, 'POST', `/v2/sync/${HASH_A}/invites`, pastDevice);
+      assert.equal(minted.status, 201);
+      const { code } = (await minted.json()).data;
+      const res = await enroll(env, device, { inviteCode: code });
+      assert.equal(res.status, 201);
+    }
     assert.equal((await putOne(pastDevice, String(Date.now() - 400_000))).status, 401);
     const futureDevice = makeDevice();
-    assert.equal((await enroll(env, futureDevice)).status, 201);
+    await inviteJoin(futureDevice);
     assert.equal((await putOne(futureDevice, String(Date.now() + 400_000))).status, 401);
     // ... as is the legacy seconds form (10 digits: ~1e9, far outside the
     // millis window around ~1.7e12).
     const secondsDevice = makeDevice();
-    assert.equal((await enroll(env, secondsDevice)).status, 201);
+    await inviteJoin(secondsDevice);
     assert.equal(
       (await putOne(secondsDevice, String(Math.floor(Date.now() / 1000)))).status,
       401,
@@ -638,7 +651,10 @@ describe('v2 blind E2E sync + device enrollment', () => {
     const device = makeDevice();
     const other = makeDevice();
     assert.equal((await enroll(env, device)).status, 201);
-    assert.equal((await enroll(env, other)).status, 201);
+    // Second device lives in another household: with household-bound
+    // enrollment it joins there openly, and its signed cross-household
+    // DELETE below proves the 410 holds for strangers too.
+    assert.equal((await enroll(env, other, { householdHash: HASH_B })).status, 201);
     const bodyText = JSON.stringify([makeEnvelope()]);
     assert.equal(
       (await signedRequest(env, 'PUT', `/v2/sync/${HASH_A}`, device, bodyText)).status,

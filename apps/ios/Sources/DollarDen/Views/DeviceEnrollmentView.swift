@@ -36,8 +36,17 @@ public struct DeviceEnrollmentView: View {
   @State private var qrImage: PlatformImage?
   @State private var error: String?
   @State private var joinCode = ""
+  /// Optional server invite code (from the host's "Show server code"):
+  /// required when the household already has an enrolled device.
+  @State private var serverJoinCode = ""
   @State private var joinMessage: String?
   @State private var joinSucceeded = false
+  /// Minted single-use server code shown by the host (NOT the kc3 file-key
+  /// invite above — this one authorizes server enrollment only).
+  @State private var serverCode: String?
+  @State private var serverExpiry: String?
+  @State private var serverBusy = false
+  @State private var serverError: String?
   /// First-tap kc3 text for a *different* household: the Join button flips
   /// to the explicit erase-and-switch gate until the code is edited (which
   /// clears it) or tapped a second time (which proceeds).
@@ -63,6 +72,32 @@ public struct DeviceEnrollmentView: View {
         if let text = inviteText {
           qrSection(text: text)
         }
+        Button("Show server code") {
+          Task { await generateServerCode() }
+        }
+        .disabled(serverBusy)
+        if serverBusy {
+          ProgressView()
+        }
+        if let code = serverCode {
+          Text(code)
+            .font(.caption.monospaced())
+            .foregroundStyle(.secondary)
+            #if os(iOS)
+              .textSelection(.enabled)
+            #endif
+            .accessibilityLabel("Server invite code text")
+          Text(
+            "Single use — expires \(serverExpiry ?? "in 24 hours"). Read it to the joining device; it types it below alongside the invite code."
+          )
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+        }
+        if let serverError {
+          Text(serverError)
+            .font(.footnote)
+            .foregroundStyle(.red)
+        }
       }
       Section("Join with a code") {
         TextField("Paste invite code", text: $joinCode)
@@ -71,6 +106,14 @@ public struct DeviceEnrollmentView: View {
           .onChange(of: joinCode) { _, _ in
             // Clear on ANY edit so stale messages disappear while typing
             // and an armed household-switch gate disarms for retry.
+            pendingSwitchCode = nil
+            joinSucceeded = false
+            joinMessage = nil
+          }
+        TextField("Server code from host (if asked)", text: $serverJoinCode)
+          .neverAutocapitalize()
+          .autocorrectionDisabled()
+          .onChange(of: serverJoinCode) { _, _ in
             pendingSwitchCode = nil
             joinSucceeded = false
             joinMessage = nil
@@ -175,49 +218,84 @@ public struct DeviceEnrollmentView: View {
       }
       return
     }
-    do {
-      let current = HouseholdIdentity.storedHouseholdId ?? ""
-      if !current.isEmpty, parsed.householdId != current, pendingSwitchCode != candidate {
-        // First tap for a different household: arm the explicit gate and
-        // stop before touching anything destructive. Show fingerprints so
-        // the user can compare out-of-band before the erase-and-switch tap.
-        let (invite, local) = fingerprints(
-          inviteHouseholdId: parsed.householdId, inviteCode: parsed.syncCode)
-        pendingSwitchCode = candidate
+    let current = HouseholdIdentity.storedHouseholdId ?? ""
+    if !current.isEmpty, parsed.householdId != current, pendingSwitchCode != candidate {
+      // First tap for a different household: arm the explicit gate and
+      // stop before touching anything destructive. Show fingerprints so
+      // the user can compare out-of-band before the erase-and-switch tap.
+      let (invite, local) = fingerprints(
+        inviteHouseholdId: parsed.householdId, inviteCode: parsed.syncCode)
+      pendingSwitchCode = candidate
+      joinSucceeded = false
+      joinMessage =
+        "This code is for a different household. Compare out-of-band — invite \(invite) vs this device \(local) — then tap Join again to erase this device's local budget data and switch."
+      return
+    }
+    // joinNow never throws: the parse/gate above return early, and server +
+    // Keychain failures are reported through joinMessage inside the Task.
+    let oldID = HouseholdIdentity.storedHouseholdId
+    joinNow(parsed: parsed, candidate: candidate, oldID: oldID)
+  }
+
+  /// Server enrollment first, local adoption second: the enroll needs only
+  /// the parsed hash (no local state), so a bad server code fails BEFORE
+  /// anything local is touched. Enrolling first also covers the household
+  /// switch — the binding rebounds to the new household on success.
+  @MainActor
+  private func joinNow(
+    parsed: (householdId: String, syncCode: Data, hint: String?),
+    candidate: String, oldID: String?
+  ) {
+    Task {
+      let hash = HouseholdIdentity.householdHash(
+        syncCode: parsed.syncCode, householdId: parsed.householdId)
+      let trimmed = serverJoinCode.trimmingCharacters(in: .whitespacesAndNewlines)
+      do {
+        try await DeviceAuth.enrollIfNeeded(
+          baseURL: Config.shimBaseURL, householdHash: hash,
+          inviteCode: trimmed.isEmpty ? nil : trimmed)
+      } catch let authError as DeviceAuth.AuthError where authError == .http(403) {
+        // Occupied household and the code is missing/invalid/used: nothing
+        // local changed — the host mints a fresh one (single-use, 24h).
+        pendingSwitchCode = nil
         joinSucceeded = false
         joinMessage =
-          "This code is for a different household. Compare out-of-band — invite \(invite) vs this device \(local) — then tap Join again to erase this device's local budget data and switch."
+          "The server needs a fresh code from the host: Devices → Show server code (each code works once, then ask for a new one)."
+        return
+      } catch {
+        pendingSwitchCode = nil
+        joinSucceeded = false
+        joinMessage = "Could not reach the server — check the connection and try again."
         return
       }
-      let oldID = HouseholdIdentity.storedHouseholdId
-      let newID = try HouseholdIdentity.acceptInvite(candidate)
-      if let old = oldID, old != newID {
-        wipeLocalData(forHousehold: old)
+      do {
+        let newID = try HouseholdIdentity.acceptInvite(candidate)
+        if let old = oldID, old != newID {
+          wipeLocalData(forHousehold: old)
+        }
+        UserDefaults.standard.set(newID, forKey: "den.dollar.householdID")
+        NotificationCenter.default.post(
+          name: Self.didJoinNotification,
+          object: nil,
+          userInfo: ["householdID": newID])
+        onJoin?(newID)
+        pendingSwitchCode = nil
+        joinSucceeded = true
+        // A successful switch invalidates any displayed host invite.
+        inviteText = nil
+        qrImage = nil
+        error = nil
+        joinMessage =
+          "Device joined! This device now shares the household budget. If the budget looks empty, pull to refresh or tap Sync now — then restart the app."
+      } catch let keyError as E2EKeyManager.KeyError where keyError == .invalidInvite {
+        pendingSwitchCode = nil
+        joinSucceeded = false
+        joinMessage = "Code does not match — it was mistyped or tampered with."
+      } catch {
+        pendingSwitchCode = nil
+        joinSucceeded = false
+        joinMessage = "Could not save the new household on this device. Try again."
       }
-      UserDefaults.standard.set(newID, forKey: "den.dollar.householdID")
-      NotificationCenter.default.post(
-        name: Self.didJoinNotification,
-        object: nil,
-        userInfo: ["householdID": newID])
-      onJoin?(newID)
-      pendingSwitchCode = nil
-      joinSucceeded = true
-      // A successful switch invalidates any displayed host invite.
-      inviteText = nil
-      qrImage = nil
-      error = nil
-      joinMessage =
-        "Device joined! This device now shares the household budget. If the budget looks empty, pull to refresh or tap Sync now — then restart the app."
-    } catch let keyError as E2EKeyManager.KeyError where keyError == .invalidInvite {
-      pendingSwitchCode = nil
-      joinSucceeded = false
-      joinMessage = "Code does not match — it was mistyped or tampered with."
-    } catch {
-      // Keychain/storage failure (locked Keychain, I/O): distinct from a
-      // parse failure — the code may be fine, the save failed.
-      pendingSwitchCode = nil
-      joinSucceeded = false
-      joinMessage = "Could not save the new household on this device. Try again."
     }
   }
 
@@ -259,6 +337,36 @@ public struct DeviceEnrollmentView: View {
       UserDefaults.standard.removeObject(forKey: SyncEngine.v2SinceKey(for: oldHash))
       UserDefaults.standard.removeObject(forKey: SyncEngine.v2SeqKey(for: oldHash))
       UserDefaults.standard.removeObject(forKey: SyncEngine.v2AppliedKey(for: oldHash))
+    }
+  }
+
+  /// Mint a single-use server invite for a joining device: enroll first
+  /// (binds this host if it enrolled before the binding migration), then
+  /// mint. The code authorizes *server enrollment* only — the file key still
+  /// travels via the kc3 invite above. Failures surface as text; a stale code
+  /// is never left on screen.
+  @MainActor
+  private func generateServerCode() async {
+    serverBusy = true
+    serverError = nil
+    serverCode = nil
+    serverExpiry = nil
+    defer { serverBusy = false }
+    do {
+      let householdId = try HouseholdIdentity.ensureIdentity()
+      let syncCode = try HouseholdIdentity.loadSyncCode(householdId: householdId)
+      let hash = HouseholdIdentity.householdHash(
+        syncCode: syncCode, householdId: householdId)
+      try await DeviceAuth.enrollIfNeeded(baseURL: Config.shimBaseURL, householdHash: hash)
+      let invite = try await DeviceAuth.mintInviteCode(
+        baseURL: Config.shimBaseURL, householdHash: hash)
+      serverCode = invite.code
+      serverExpiry = invite.expiresAt
+    } catch let authError as DeviceAuth.AuthError where authError == .http(403) {
+      serverError =
+        "This device is not enrolled for the household — join it with a server code first."
+    } catch {
+      serverError = "Could not mint a server code — check the connection and try again."
     }
   }
 

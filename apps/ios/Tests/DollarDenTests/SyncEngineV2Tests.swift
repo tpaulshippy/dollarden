@@ -635,6 +635,24 @@ private final class MockURLProtocol: URLProtocol {
 }
 
 final class DeviceAuthRotationTests: XCTestCase {
+  private let testHash = String(repeating: "a", count: 64)
+
+  /// URLSession moves `httpBody` into `httpBodyStream` when the task runs,
+  /// so the mock protocol must read both.
+  private func requestBody(of request: URLRequest) -> Data? {
+    if let direct = request.httpBody { return direct }
+    guard let stream = request.httpBodyStream else { return nil }
+    stream.open()
+    defer { stream.close() }
+    var data = Data()
+    var buffer = [UInt8](repeating: 0, count: 4096)
+    while stream.hasBytesAvailable {
+      let n = stream.read(&buffer, maxLength: buffer.count)
+      if n <= 0 { break }
+      data.append(buffer, count: n)
+    }
+    return data
+  }
   private func keychainAvailable() -> Bool {
     let probeID = "probe-\(UUID().uuidString)"
     do {
@@ -681,13 +699,19 @@ final class DeviceAuthRotationTests: XCTestCase {
     UserDefaults.standard.removeObject(forKey: DeviceAuth.deviceIDKey)
     let before = try DeviceAuth.ensureCredentials().deviceId
 
-    let session = mockSession { _ in (201, Data("{}".utf8)) }
+    // Capture the request body: the binding hash must ride along, and no
+    // invite key is sent when none was given.
+    var seenBody: Data?
+    let session = mockSession {
+      seenBody = self.requestBody(of: $0)
+      return (201, Data("{}".utf8))
+    }
     XCTAssertNoThrow(
       try _ = {
         let exp = expectation(description: "enroll")
         var caught: Error?
         Task {
-          do { try await DeviceAuth.enrollIfNeeded(baseURL: URL(string: "http://localhost:5006")!, session: session) }
+          do { try await DeviceAuth.enrollIfNeeded(baseURL: URL(string: "http://localhost:5006")!, householdHash: testHash, session: session) }
           catch { caught = error }
           exp.fulfill()
         }
@@ -695,6 +719,9 @@ final class DeviceAuthRotationTests: XCTestCase {
         if let caught { throw caught }
       }())
     XCTAssertEqual(DeviceAuth.currentDeviceId, before, "201 must not rotate")
+    let payload = try XCTUnwrap(seenBody.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] })
+    XCTAssertEqual(payload["householdHash"] as? String, testHash)
+    XCTAssertNil(payload["inviteCode"])
   }
 
   func testEnroll200Returns() throws {
@@ -711,7 +738,7 @@ final class DeviceAuthRotationTests: XCTestCase {
     let exp = expectation(description: "enroll200")
     var caught: Error?
     Task {
-      do { try await DeviceAuth.enrollIfNeeded(baseURL: URL(string: "http://localhost:5006")!, session: session) }
+      do { try await DeviceAuth.enrollIfNeeded(baseURL: URL(string: "http://localhost:5006")!, householdHash: testHash, session: session) }
       catch { caught = error }
       exp.fulfill()
     }
@@ -738,7 +765,7 @@ final class DeviceAuthRotationTests: XCTestCase {
     let exp = expectation(description: "rotate")
     var caught: Error?
     Task {
-      do { try await DeviceAuth.enrollIfNeeded(baseURL: URL(string: "http://localhost:5006")!, session: session) }
+      do { try await DeviceAuth.enrollIfNeeded(baseURL: URL(string: "http://localhost:5006")!, householdHash: testHash, session: session) }
       catch { caught = error }
       exp.fulfill()
     }
@@ -767,7 +794,7 @@ final class DeviceAuthRotationTests: XCTestCase {
       let exp = expectation(description: "reject-\(retry)")
       var caught: Error?
       Task {
-        do { try await DeviceAuth.enrollIfNeeded(baseURL: URL(string: "http://localhost:5006")!, session: session) }
+        do { try await DeviceAuth.enrollIfNeeded(baseURL: URL(string: "http://localhost:5006")!, householdHash: testHash, session: session) }
         catch { caught = error }
         exp.fulfill()
       }
@@ -779,4 +806,84 @@ final class DeviceAuthRotationTests: XCTestCase {
     }
   }
 
+  func testEnroll403ThrowsWithoutRotate() throws {
+    guard keychainAvailable() else {
+      throw XCTSkip("Keychain unavailable on this runner.")
+    }
+    let (sid, seed) = stashDevice()
+    defer { restoreDevice(id: sid, seed: seed) }
+    DeviceAuth.deletePrivateSeed()
+    UserDefaults.standard.removeObject(forKey: DeviceAuth.deviceIDKey)
+    let before = try DeviceAuth.ensureCredentials().deviceId
+
+    // Occupied household without an invite: 403 must surface immediately —
+    // rotating the deviceId cannot fix a missing invite.
+    var calls = 0
+    let session = mockSession { _ in
+      calls += 1
+      return (403, Data())
+    }
+    let exp = expectation(description: "enroll403")
+    var caught: Error?
+    Task {
+      do {
+        try await DeviceAuth.enrollIfNeeded(
+          baseURL: URL(string: "http://localhost:5006")!, householdHash: testHash, session: session)
+      } catch { caught = error }
+      exp.fulfill()
+    }
+    wait(for: [exp], timeout: 5)
+    XCTAssertEqual(calls, 1, "403 must not trigger a rotate-and-retry")
+    guard let auth = caught as? DeviceAuth.AuthError else {
+      return XCTFail("403 must throw .http(403), got \(String(describing: caught))")
+    }
+    XCTAssertEqual(auth, .http(403))
+    XCTAssertEqual(DeviceAuth.currentDeviceId, before)
+  }
+
+  func testMintInviteCodeRoundTrip() throws {
+    guard keychainAvailable() else {
+      throw XCTSkip("Keychain unavailable on this runner.")
+    }
+    let (sid, seed) = stashDevice()
+    defer { restoreDevice(id: sid, seed: seed) }
+    DeviceAuth.deletePrivateSeed()
+    UserDefaults.standard.removeObject(forKey: DeviceAuth.deviceIDKey)
+    _ = try DeviceAuth.ensureCredentials()
+
+    let code = String(repeating: "0", count: 32)
+    var seenPath = ""
+    let session = mockSession {
+      seenPath = $0.url?.path ?? ""
+      let json = #"{"status":"ok","data":{"code":"\#(code)","expiresAt":"2026-01-02T00:00:00.000Z"}}"#
+      return (201, Data(json.utf8))
+    }
+    let exp = expectation(description: "mint")
+    var invite: DeviceAuth.ServerInvite?
+    var caught: Error?
+    Task {
+      do {
+        invite = try await DeviceAuth.mintInviteCode(
+          baseURL: URL(string: "http://localhost:5006")!, householdHash: testHash, session: session)
+      } catch { caught = error }
+      exp.fulfill()
+    }
+    wait(for: [exp], timeout: 5)
+    XCTAssertNil(caught)
+    XCTAssertEqual(invite?.code, code)
+    XCTAssertTrue(seenPath.hasSuffix("/v2/sync/\(testHash)/invites"), "mint hits the bucket invites route, got \(seenPath)")
+
+    let denied = mockSession { _ in (403, Data()) }
+    let exp2 = expectation(description: "mint403")
+    var caught2: Error?
+    Task {
+      do {
+        _ = try await DeviceAuth.mintInviteCode(
+          baseURL: URL(string: "http://localhost:5006")!, householdHash: testHash, session: denied)
+      } catch { caught2 = error }
+      exp2.fulfill()
+    }
+    wait(for: [exp2], timeout: 5)
+    XCTAssertEqual(caught2 as? DeviceAuth.AuthError, .http(403))
+  }
 }

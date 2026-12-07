@@ -73,12 +73,23 @@ public struct SettingsView: View {
               // any other v2 failure surfaces as today.
               if let v2 = Self.v2Identity() {
                 do {
-                  try await DeviceAuth.enrollIfNeeded(baseURL: Config.shimBaseURL)
+                  try await DeviceAuth.enrollIfNeeded(
+                    baseURL: Config.shimBaseURL, householdHash: v2.hash)
                   let applied = try await engine.syncNowV2(
                     hash: v2.hash, householdId: v2.householdId, kid: v2.kid,
                     store: store)
                   syncMessage = "Synced (\(applied) remote change(s))."
                   syncFailed = false
+                } catch let authError as DeviceAuth.AuthError
+                  where authError == .http(403)
+                {
+                  // Occupied household, this device not enrolled: the host
+                  // must mint a fresh server code (Devices → Host a new
+                  // device → Show server code) and this device must re-join
+                  // with it. Rotating or retrying cannot fix a 403.
+                  syncMessage =
+                    "Sync not enrolled for this household — open Devices and join with a fresh server code from the host."
+                  syncFailed = true
                 } catch let engineError as SyncEngine.SyncEngineError
                   where engineError == .alreadySyncing
                 {
