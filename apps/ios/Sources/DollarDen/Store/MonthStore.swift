@@ -159,7 +159,7 @@ public final class MonthStore: ObservableObject {
   /// Max live snapshots in memory (plan 10 §3: ~6).
   public static let cacheCap = 6
 
-  public private(set) var descriptors: [MonthDescriptor] = []
+  @Published public private(set) var descriptors: [MonthDescriptor] = []
   /// Per-month activity: last successful apply/replay wall time + total
   /// applied envelopes. Independent per month — a page for month A never
   /// touches month B's entry ("never block" observability).
@@ -456,9 +456,12 @@ public final class MonthStore: ObservableObject {
   // MARK: - Month entity sync (blind `month` envelope)
 
   /// Register the `month` applier on the shared engine (household-scoped;
-  /// month scope is empty — descriptors are household state).
+  /// month scope is empty — descriptors are household state). Weak capture:
+  /// the engine also lives in the coordinator, so a strong capture would
+  /// cycle (engine → appliers → coordinator → engine).
   public func registerSyncEntities(on engine: SyncEngine) {
-    engine.registerEntityApplier(SyncEntity.month) { [self] items in
+    engine.registerEntityApplier(SyncEntity.month) { [weak self] items in
+      guard let self else { return }
       try self.applyMonthBatch(items)
     }
   }
