@@ -81,7 +81,10 @@ public final class BudgetStore: ObservableObject {
       mutateCategory(id: oldCategory) { $0.spent -= old.amountCents }
     }
     var next = tx
-    next.updatedAt = Date()
+    // Monotonic local clock: wall-clock time can tie (or, on clock
+    // adjustments, precede) the stored stamp, which would lose the strict
+    // LWW comparison downstream and discard a valid edit. Always advance.
+    next.updatedAt = max(Date(), old.updatedAt.addingTimeInterval(0.001))
     transactions[idx] = next
     if let newCategory = next.categoryID, findCategory(id: newCategory) != nil {
       mutateCategory(id: newCategory) { $0.spent += next.amountCents }

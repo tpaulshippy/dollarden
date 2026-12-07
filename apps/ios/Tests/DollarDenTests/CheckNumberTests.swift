@@ -115,6 +115,18 @@ final class CheckNumberTests: XCTestCase {
     XCTAssertNil(BudgetTransaction(payee: "P", amountCents: 100).checkNumber)
   }
 
+  func testCheckNumberMutationNormalizesViaDidSet() {
+    var tx = BudgetTransaction(payee: "P", amountCents: 100, checkNumber: "1")
+    tx.checkNumber = "  00042  "
+    XCTAssertEqual(tx.checkNumber, "00042")
+    // A cap landing mid-whitespace keeps no trailing spaces…
+    tx.checkNumber = "ab" + String(repeating: " ", count: 40) + "cd"
+    XCTAssertEqual(tx.checkNumber, "ab")
+    // …and whitespace-only still normalizes to nil.
+    tx.checkNumber = "   "
+    XCTAssertNil(tx.checkNumber)
+  }
+
   // MARK: - Snapshot back-compat
 
   /// Pre-01 snapshot JSON (no `checkNumber`/`updatedAt` keys) loads with
@@ -240,6 +252,25 @@ final class CheckNumberTests: XCTestCase {
     XCTAssertEqual(outbox.pending.count, pendingBefore)
     let fun3 = await store.month.groups.flatMap(\.categories).first { $0.id == funID }?.spent
     XCTAssertEqual(fun3, 2_500)
+  }
+
+  func testUpdateBumpIsMonotonicAgainstFutureStamp() async throws {
+    // A stored row stamped in the future (clock skew, seeded fixture) must
+    // still advance on edit — never tie or step back and lose LWW.
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    struct Snap: Codable { var month: BudgetMonth; var transactions: [BudgetTransaction] }
+    try JSONEncoder().encode(Snap(month: BudgetMonth(monthKey: "2026-12"), transactions: [])).write(
+      to: dir.appendingPathComponent("budget-2026-12.json"), options: .atomic)
+    let outbox = OutboxStore(directory: dir)
+    let store = await BudgetStore(monthKey: "2026-12", directory: dir, outbox: outbox)
+    let future = Date().addingTimeInterval(3600)
+    await store.addTransaction(BudgetTransaction(payee: "F", amountCents: 100, updatedAt: future))
+    var edited = await store.transactions.first!
+    edited.amountCents = 200
+    await store.updateTransaction(edited)
+    let bumped = await store.transactions.first!.updatedAt
+    XCTAssertGreaterThan(bumped, future)
   }
 
   // MARK: - Sync: LWW convergence + back-compat round-trips

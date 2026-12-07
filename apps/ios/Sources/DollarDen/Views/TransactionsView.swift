@@ -109,9 +109,11 @@ public struct TransactionsView: View {
               }
             }
           }
-          .searchable(text: $searchText, prompt: "Payee, note, or check number")
         }
       }
+      // Search stays attached at the top level (not on the List branch), so
+      // the field remains editable on the "No matches" screen too.
+      .searchable(text: $searchText, prompt: "Payee, note, or check number")
       .navigationTitle("Track")
       .toolbar {
         ToolbarItem(placement: .primaryAction) {

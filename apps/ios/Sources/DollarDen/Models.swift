@@ -62,10 +62,16 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
   public var note: String
   /// Optional check number (plan 01). Free text, trimmed, max 32 chars —
   /// never coerced to a number so leading zeros survive. `nil` = not a check.
-  public var checkNumber: String?
-  /// Last local mutation time. Bumped by `BudgetStore` on every local
-  /// add/edit; remote apply resolves same-id races last-writer-wins on this
-  /// clock (ties keep the stored row, so re-delivery is a no-op).
+  /// Normalization runs in `didSet`, so every mutation path (store edits,
+  /// sync merges, tests) funnels through `normalizeCheckNumber`; `init` and
+  /// `init(from:)` normalize explicitly (observers don't fire in inits).
+  public var checkNumber: String? {
+    didSet { checkNumber = Self.normalizeCheckNumber(checkNumber) }
+  }
+  /// Last local mutation time. Set at construction for adds, bumped by
+  /// `BudgetStore` on every local edit; remote apply resolves same-id races
+  /// last-writer-wins on this clock (ties keep the stored row, so
+  /// re-delivery is a no-op).
   public var updatedAt: Date
 
   public init(
@@ -115,13 +121,15 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     try c.encode(updatedAt, forKey: .updatedAt)
   }
 
-  /// Normalize a raw check-number string: trim, empty → nil, cap 32 chars.
-  /// Leading zeros are preserved (never numeric).
+  /// Normalize a raw check-number string: trim, empty → nil, cap 32 chars,
+  /// then trim again (a cap landing mid-whitespace must not keep trailing
+  /// spaces). Leading zeros are preserved (never numeric).
   public static func normalizeCheckNumber(_ raw: String?) -> String? {
     guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
       !trimmed.isEmpty
     else { return nil }
-    return String(trimmed.prefix(32))
+    let capped = String(trimmed.prefix(32)).trimmingCharacters(in: .whitespacesAndNewlines)
+    return capped.isEmpty ? nil : capped
   }
 
   /// List search (plan 01 §2): payee and notes match case-insensitive
