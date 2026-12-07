@@ -426,6 +426,94 @@ final class SyncEngineV2Tests: XCTestCase {
     }
     XCTAssertEqual(queuedAgain.count, 1, "retry must not duplicate deferred payloads")
   }
+
+  // MARK: - Deferred queue never drops (review finding #4)
+
+  func testDeferredQueueNeverDrops() async throws {
+    try requiresKeychain()
+    let (savedID, savedSeed) = stashDevice()
+    defer { restoreDevice(id: savedID, seed: savedSeed) }
+    _ = try DeviceAuth.ensureCredentials()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (hid, _, hash, kid, saved) = try makeHousehold()
+    defer { cleanupHousehold(id: hid, hash: hash, saved: saved, dir: nil) }
+
+    let (store12, outbox) = try await seedStore(monthKey: "2026-12", dir: dir)
+    let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
+    let engine = await SyncEngine(client: client, outbox: outbox)
+
+    // 505 out-of-month changes: over the old 500 cap, which used to evict
+    // the oldest payloads while still marking their ids applied (silent
+    // loss the server would never resend).
+    let senderOutbox = OutboxStore(directory: dir)
+    for i in 0..<505 { senderOutbox.append(.income(i), monthKey: "2026-11") }
+    let sender = await SyncEngine(
+      client: client, outbox: senderOutbox, accountID: "sender-\(UUID().uuidString)")
+    let envs = try await sender.sealPendingEnvelopes(hash: hash, householdId: hid, kid: kid)
+    XCTAssertEqual(envs.count, 505)
+
+    let applied = try await engine.applyRemoteEnvelopes(
+      envs, hash: hash, householdId: hid, store: store12)
+    XCTAssertEqual(applied, 505)
+    let queued = SyncEngine.readDeferredFile(monthKey: "2026-11", directory: dir)
+    XCTAssertEqual(queued.count, 505, "deferred queue must never evict")
+
+    // All of them replay into the other month (one-shot, file cleared).
+    let store11 = await BudgetStore(monthKey: "2026-11", directory: dir, outbox: outbox)
+    let replayed = try await engine.replayDeferred(monthKey: "2026-11", store: store11)
+    XCTAssertEqual(replayed, 505)
+    XCTAssertFalse(FileManager.default.fileExists(
+      atPath: SyncEngine.deferredFileURL(monthKey: "2026-11", directory: dir).path))
+  }
+
+  // MARK: - Skipped count survives a clean page (review finding #5)
+
+  func testSkippedCountSurvivesCleanPage() async throws {
+    try requiresKeychain()
+    let (savedID, savedSeed) = stashDevice()
+    defer { restoreDevice(id: savedID, seed: savedSeed) }
+    _ = try DeviceAuth.ensureCredentials()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (hid, _, hash, kid, saved) = try makeHousehold()
+    defer { cleanupHousehold(id: hid, hash: hash, saved: saved, dir: dir) }
+
+    let (store, outbox) = try await seedStore(monthKey: "2026-12", dir: dir)
+    let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
+    let engine = await SyncEngine(client: client, outbox: outbox)
+
+    var good1 = try await sealOne(
+      change: .income(50), scope: "2026-12", hash: hash, householdId: hid, kid: kid,
+      client: client)
+    good1.updatedAt = "2026-12-06T00:00:00.000Z"
+    var bad = good1
+    bad.id = UUID().uuidString
+    bad.nonce = "!!!not-base64!!!"
+    bad.updatedAt = "2026-12-06T00:00:01.000Z"
+    var good2 = try await sealOne(
+      change: .income(51), scope: "2026-12", hash: hash, householdId: hid, kid: kid,
+      client: client)
+    good2.updatedAt = "2026-12-06T00:00:02.000Z"
+
+    var calls = 0
+    let stub: (String, String?, Int64?, Int?) async throws -> SyncClient.E2EListResult = { _, _, _, _ in
+      calls += 1
+      if calls == 1 {
+        return SyncClient.E2EListResult(envelopes: [bad, good1], lastSeq: 5, hasMore: true)
+      }
+      return SyncClient.E2EListResult(envelopes: [good2], lastSeq: 9, hasMore: false)
+    }
+    await MainActor.run { engine.e2eListStub = stub }
+    let applied = try await engine.syncNowV2(
+      hash: hash, householdId: hid, kid: kid, store: store)
+    XCTAssertEqual(applied, 2)
+    // The clean second page must not clear the first page's skip.
+    let __skipped = await engine.lastSkippedCount
+    XCTAssertEqual(__skipped, 1)
+    let __warn = await engine.lastSyncWarning
+    XCTAssertNotNil(__warn)
+  }
 }
 
 // MARK: - Device enrollment rotation (mock URLSession, live Keychain for creds)
@@ -589,4 +677,5 @@ final class DeviceAuthRotationTests: XCTestCase {
       XCTAssertEqual(auth, .http(retry), "retry 409/410 must throw, never silently succeed")
     }
   }
+
 }

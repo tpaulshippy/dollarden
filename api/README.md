@@ -157,7 +157,7 @@ wrangler secret put JWT_SECRET
 ```bash
 cd api
 
-# Unit + round-trip tests (zero deps, node >= 22): 147 tests, exit 0
+# Unit + round-trip tests (zero deps, node >= 22): 148 tests, exit 0
 node --test test/*.test.js
 
 # Wire-compat against the real @actual-app/crdt protobuf implementation
@@ -261,7 +261,7 @@ with `PUT [{...deleted:true}]` instead. All
 |---|---|---|
 | `POST /v2/devices` | open | Enroll `{deviceId UUIDv4, publicKey b64-32B, displayName? ≤64}` → 201 / 200 idempotent / 409 key-mismatch / 410 revoked / 400 |
 | `POST /v2/devices/:id/revoke` | device sig | Self-revoke → 404 unknown / 401 bad sig / 403 cross-device / 200 |
-| `GET /v2/sync/:hash[?since=ISO][?afterSeq=N&limit=M]` | open | Envelopes (`ORDER BY rowid`, `limit` default 500 cap 1000): `since` and `afterSeq` are alternatives — `afterSeq` wins and `since` is ignored when `afterSeq` is present. `hasMore` continuation is only usable via `afterSeq` (resume with the returned `lastSeq`; a `since` scan has no stable cursor). An empty page returns `lastSeq` equal to the requested `afterSeq` (not 0) so the client keeps its cursor → `ok({envelopes, lastSeq, hasMore})` |
+| `GET /v2/sync/:hash[?since=ISO][?afterSeq=N&limit=M]` | open | Envelopes (`ORDER BY rowid`, `limit` default 500 cap 1000): `since` and `afterSeq` are alternatives — `afterSeq` wins and `since` is ignored when `afterSeq` is present. Every effective write mints a fresh rowid, so edits to already-seen envelopes re-appear (no stale reads). `hasMore` continuation is only usable via `afterSeq` (resume with the returned `lastSeq`; a `since` scan has no stable cursor). An empty page returns `lastSeq` equal to the requested `afterSeq` (not 0) so the client keeps its cursor → `ok({envelopes, lastSeq, hasMore})` |
 | `PUT /v2/sync/:hash` | device sig | Batch ≤500, 1 MiB body cap, validate-first, atomic LWW per id (canonical millis `updatedAt`) → `ok({stored:[ids]})` |
 | `DELETE /v2/sync/:hash` | — | Gone (`410 gone-tombstone-via-put`): no one-call wipe; delete per envelope via `PUT [{...deleted:true}]` |
 

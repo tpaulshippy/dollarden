@@ -211,7 +211,6 @@ public final class SyncEngine: ObservableObject {
   }
 
   nonisolated static let v2AppliedCap = 2000
-  nonisolated static let v2DeferredCap = 500
   nonisolated static let v2PageLimit = 500
 
   // MARK: - Nonisolated crypto/JSON/file helpers (off-main work)
@@ -268,14 +267,16 @@ public final class SyncEngine: ObservableObject {
     return (try? JSONDecoder().decode([V2Payload].self, from: data)) ?? []
   }
 
-  /// Write deferred payloads to disk (cap 500, atomic). Pure file I/O,
+  /// Write deferred payloads to disk (uncapped, atomic). The queue must
+  /// never evict: every entry decrypted with the household key, so nothing
+  /// untrusted can flood it, and dropping entries while their ids stay
+  /// marked applied would lose user changes silently. Pure file I/O,
   /// nonisolated. Best-effort at call sites that must not throw mid-batch.
   nonisolated static func writeDeferredFile(
     _ payloads: [V2Payload], monthKey: String, directory: URL
   ) {
-    let capped = Array(payloads.suffix(v2DeferredCap))
     let url = deferredFileURL(monthKey: monthKey, directory: directory)
-    try? JSONEncoder().encode(capped).write(to: url, options: .atomic)
+    try? JSONEncoder().encode(payloads).write(to: url, options: .atomic)
   }
 
   func v2LoadSince(hash: String) -> String? {
@@ -477,7 +478,7 @@ public final class SyncEngine: ObservableObject {
   /// - Decode/decrypt failures: skip + count, publish `lastSyncWarning`,
   ///   continue with the next envelope (never throw mid-batch).
   /// - Month routing: payloads whose `monthKey != store.month` go to the
-  ///   persisted deferred queue (`deferred-<monthKey>.json`, cap 500) for
+  ///   persisted deferred queue (`deferred-<monthKey>.json`, uncapped) for
   ///   later `replayDeferred`; only current-month payloads hit the store
   ///   (as ONE `applyRemoteBatch` — single snapshot write). Deferred files
   ///   persist only AFTER that batch write succeeds, so a throw leaves no
@@ -515,9 +516,8 @@ public final class SyncEngine: ObservableObject {
         var queued = deferredByMonth[payload.monthKey]
           ?? loadDeferredPayloads(monthKey: payload.monthKey, directory: directory)
         queued.append(payload)
-        if queued.count > Self.v2DeferredCap {
-          queued = Array(queued.suffix(Self.v2DeferredCap))
-        }
+        // No cap: evicting here while recording the version below would drop
+        // user changes the server will never resend (cursor already passed).
         deferredByMonth[payload.monthKey] = queued
         // Record the id immediately (one bad envelope never blocks rest).
         versions[envelope.id] = envelope.updatedAt
@@ -640,7 +640,15 @@ public final class SyncEngine: ObservableObject {
       if page.envelopes.isEmpty && !firstPage { break }
       firstPage = false
     }
-    _ = totalSkipped
+    // Report across all pages: per-page applyRemoteEnvelopes overwrites the
+    // warning, so a clean later page would otherwise hide earlier skips.
+    lastSkippedCount = totalSkipped
+    if totalSkipped > 0 {
+      lastSyncWarning =
+        "Skipped \(totalSkipped) undecryptable remote change(s); kept the rest."
+    } else {
+      lastSyncWarning = nil
+    }
     return totalApplied
   }
 }

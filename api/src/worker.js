@@ -1026,6 +1026,11 @@ async function handleE2EPut(req, env, hash) {
   // strictly older write from clobbering a newer stored row even when two
   // PUTs interleave (no read-then-write race). Guard-blocked statements
   // report meta.changes === 0 and their ids are NOT stored (stale, lost).
+  // The upsert also reassigns rowid to MAX(rowid)+1 on every effective
+  // write: without this, an in-place update keeps its old rowid and stays
+  // hidden past an `afterSeq` cursor that already paged past it, so a
+  // device would keep the stale version forever. (A plain DELETE+INSERT
+  // cannot guarantee this: SQLite reuses rowid 1 when the table is empty.)
   const stmts = batch.map(item => {
     const header = JSON.stringify({
       v: item.v,
@@ -1043,6 +1048,7 @@ async function handleE2EPut(req, env, hash) {
          (household_hash, id, updated_at, device_id, deleted, header, nonce, ciphertext)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (household_hash, id) DO UPDATE SET
+         rowid = (SELECT COALESCE(MAX(rowid), 0) + 1 FROM e2e_envelopes),
          updated_at = excluded.updated_at, device_id = excluded.device_id,
          deleted = excluded.deleted, header = excluded.header,
          nonce = excluded.nonce, ciphertext = excluded.ciphertext

@@ -590,6 +590,49 @@ describe('v2 blind E2E sync + device enrollment', () => {
     assert.equal(envelopes[0].ciphertext, newer.ciphertext);
   });
 
+  it('PUT update mints a fresh rowid so afterSeq refetches it', async () => {
+    const env = makeEnv();
+    const device = makeDevice();
+    assert.equal((await enroll(env, device)).status, 201);
+    const id = crypto.randomUUID();
+    const first = makeEnvelope({ id, updatedAt: '2026-01-01T00:00:00.000Z' });
+    assert.equal(
+      (await signedRequest(env, 'PUT', `/v2/sync/${HASH_A}`, device, JSON.stringify([first]))).status,
+      200,
+    );
+    const page1 = await (
+      await handleRequest(new Request(url(`/v2/sync/${HASH_A}?afterSeq=0`)), env)
+    ).json();
+    assert.equal(page1.data.envelopes.length, 1);
+    const seq1 = page1.data.lastSeq;
+    assert.ok(seq1 > 0);
+
+    // Same id, newer timestamp, new bytes: an in-place upsert would keep the
+    // old rowid and hide past this cursor; the conditional replace mints a
+    // fresh rowid so the update re-appears.
+    const updated = {
+      ...makeEnvelope({ id, updatedAt: '2026-02-01T00:00:00.000Z' }),
+      ciphertext: Buffer.alloc(32, 3).toString('base64'),
+    };
+    assert.equal(
+      (await signedRequest(env, 'PUT', `/v2/sync/${HASH_A}`, device, JSON.stringify([updated]))).status,
+      200,
+    );
+    const page2 = await (
+      await handleRequest(new Request(url(`/v2/sync/${HASH_A}?afterSeq=${seq1}`)), env)
+    ).json();
+    assert.equal(page2.data.envelopes.length, 1);
+    assert.equal(page2.data.envelopes[0].id, id);
+    assert.equal(page2.data.envelopes[0].ciphertext, updated.ciphertext);
+    assert.ok(page2.data.lastSeq > seq1);
+
+    // No duplicates on a full resync: one row per id.
+    const all = await (
+      await handleRequest(new Request(url(`/v2/sync/${HASH_A}?afterSeq=0`)), env)
+    ).json();
+    assert.deepEqual(all.data.envelopes.map(e => e.id), [id]);
+  });
+
   it('DELETE is gone: no one-call bucket wipe (tombstone via PUT)', async () => {
     const env = makeEnv();
     const device = makeDevice();
