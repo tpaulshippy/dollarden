@@ -1,0 +1,24 @@
+apps/ios/Sources/DollarDen/Models.swift
+  h_6bbd00fe0a456a 54-61,66,71-86,519-585
+apps/ios/Sources/DollarDen/Store/BudgetStore.swift
+  h_6bbd00fe0a456a 52-53,1436-1608,1776-1796,1816-1817,1830-1833,1838-1839,1846-1847,1851-1852,1864-1867,1888-1889,1932-1940,1943,1963-1966,2118-2127
+apps/ios/Sources/DollarDen/Views/MonthlyPlanView.swift
+  h_6bbd00fe0a456a 72-73,103,118-260,262-266,629-630,636-647,661-663,698-717,1197-1439
+apps/ios/Sources/DollarDen/Views/SettingsView.swift
+  h_6bbd00fe0a456a 377,395-402,446-448
+apps/ios/Tests/DollarDenTests/FundsTests.swift
+  h_6bbd00fe0a456a 1-637
+upcoming-release-notes/dollar-den-funds-balancer.md
+  h_6bbd00fe0a456a 1-6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c7bb842969804e40af30f0106c07edfc33063fc0",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
