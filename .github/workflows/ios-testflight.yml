@@ -35,14 +35,14 @@ jobs:
     steps:
       - name: Generate App Store Connect token
         id: asc
-        uses: yuki0n0/action-appstoreconnect-token@v1.0
+        uses: yuki0n0/action-appstoreconnect-token@f72b55376ca945b2c1049163f6a1e0116bbe7029 # v1.0
         with:
           issuer id: ${{ secrets.ASC_ISSUER_ID }}
           key id: ${{ secrets.ASC_KEY_ID }}
           key: ${{ secrets.ASC_PRIVATE_KEY }}
 
       - name: Dispatch Xcode Cloud workflow
-        uses: yorifuji/actions-xcode-cloud-dispatcher@v1
+        uses: yorifuji/actions-xcode-cloud-dispatcher@dcf4ab200b9fb89a20c903bae840f2e2ce96422d # v1
         with:
           appstore-connect-token: ${{ steps.asc.outputs.token }}
           xcode-cloud-workflow-id: ${{ secrets.XCODE_CLOUD_WORKFLOW_ID }}

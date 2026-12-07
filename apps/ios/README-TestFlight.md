@@ -18,7 +18,11 @@ Do NOT hand-write `.xcodeproj`. From `apps/ios`:
 xcodegen generate   # produces DollarDen.xcodeproj
 ```
 
-(`xcodegen` not run yet — may not be installed. Install via `brew install xcodegen`.)
+(`xcodegen` 2.48.0 — `DollarDen.xcodeproj` IS committed, generated from
+`project.yml` via `xcodegen generate`. Unsigned Debug validation build
+passed: `xcodebuild -project DollarDen.xcodeproj -scheme DollarDen
+-configuration Debug -destination 'generic/platform=iOS'
+CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO build` → BUILD SUCCEEDED.)
 
 WARNING: `xcodegen generate` rewrites `Config/Info-App.plist` from scratch.
 Custom keys (`DollarDenShimURL`, `UILaunchScreen`) are mirrored in
@@ -54,7 +58,7 @@ Connect UI:
 |---|---|
 | `project.yml` | XcodeGen spec (single `DollarDen` target, iOS 17, automatic signing) |
 | `Config/Info-App.plist` | Bundle metadata + `DollarDenShimURL` (`$(DOLLAR_DEN_SHIM_URL)`) seam |
-| `Config/PrivacyInfo.xcprivacy` | Privacy manifest (no tracking, no collected data) |
+| `Config/PrivacyInfo.xcprivacy` | Privacy manifest (no tracking; declares User ID + financial info synced to the user's shim) |
 | `ExportOptions.plist` | App Store export (automatic, team `KRF39C6NC9`) |
 | `ci_scripts/ci_pre_xcodebuild.sh` | Build-number stamp (executable, Xcode Cloud hook) |
 

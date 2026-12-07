@@ -17,7 +17,7 @@ echo "Stamping build number ${CI_BUILD_NUMBER}"
 # Primary mechanism: project-level CURRENT_PROJECT_VERSION (project.yml
 # `settings:`) lands in the pbxproj after `xcodegen generate`. One global
 # sed covers the single DollarDen target.
-ROOT="${CI_PRIMARY_REPOSITORY_PATH:-$(cd "$(dirname "$0")/../.." && pwd)}"
+ROOT="${CI_PRIMARY_REPOSITORY_PATH:-$(cd "$(dirname "$0")/../../.." && pwd)}"
 PBX=""
 for candidate in "$ROOT/apps/ios/DollarDen.xcodeproj/project.pbxproj" \
                  "$ROOT/DollarDen.xcodeproj/project.pbxproj"; do
@@ -50,6 +50,7 @@ if [ "$STAMPED" -eq 0 ]; then
       || /usr/libexec/PlistBuddy -c "Add :CFBundleVersion string ${CI_BUILD_NUMBER}" "$plist"
     echo "Stamped CFBundleVersion=${CI_BUILD_NUMBER} in $plist"
   else
-    echo "WARNING: plist not found: $plist"
+    echo "ERROR: plist not found: $plist — cannot stamp build number." >&2
+    exit 1
   fi
 fi

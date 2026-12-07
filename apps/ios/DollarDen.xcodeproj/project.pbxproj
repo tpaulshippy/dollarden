@@ -10,6 +10,7 @@
 		07A6AA9F082B0AD6A1FD5014 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = DE220AF1A76F236CCE840CCE /* PrivacyInfo.xcprivacy */; };
 		213002EAC72F5FA093FB89E7 /* Config.swift in Sources */ = {isa = PBXBuildFile; fileRef = C863ECC049DEDAB1A5687DE3 /* Config.swift */; };
 		3D1E56D7C594ECDF3A09B0CC /* DollarDenApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B92148A30F468FBBDB19BD3C /* DollarDenApp.swift */; };
+		4B79C1D70E447C4A1892DF65 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F20BDF7369901C184775AB48 /* Assets.xcassets */; };
 		4D99F838BAD6014658A7E116 /* SessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30BDED4DA297D89BDF5138DA /* SessionManager.swift */; };
 		4E29559B487E6A5CE7868F42 /* SignInView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3264E603B4644B0940800680 /* SignInView.swift */; };
 		53868118ECDF9AAB301477D3 /* MonthlyPlanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECA5B58EDF9AE74AB29F0936 /* MonthlyPlanView.swift */; };
@@ -37,6 +38,7 @@
 		DE220AF1A76F236CCE840CCE /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
 		DF0E60D8D5D9ED0A63274391 /* TransactionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransactionsView.swift; sourceTree = "<group>"; };
 		ECA5B58EDF9AE74AB29F0936 /* MonthlyPlanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MonthlyPlanView.swift; sourceTree = "<group>"; };
+		F20BDF7369901C184775AB48 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		F59854105274734B8D83C89A /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
 		FB951EC97AD7A39912A0B1C1 /* E2EKeyManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = E2EKeyManager.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
@@ -54,6 +56,7 @@
 			isa = PBXGroup;
 			children = (
 				A5C84806AABC8D8B7F1967FB /* Config */,
+				77EF282BB72784FF46B7E139 /* DollarDen */,
 				F9AFE0B29B33E2DB97C870D8 /* Sources */,
 				CFC2578A6739D5B4BE9B5FA4 /* Products */,
 			);
@@ -82,6 +85,14 @@
 				FB951EC97AD7A39912A0B1C1 /* E2EKeyManager.swift */,
 			);
 			path = Crypto;
+			sourceTree = "<group>";
+		};
+		77EF282BB72784FF46B7E139 /* DollarDen */ = {
+			isa = PBXGroup;
+			children = (
+				F20BDF7369901C184775AB48 /* Assets.xcassets */,
+			);
+			path = DollarDen;
 			sourceTree = "<group>";
 		};
 		8F84EA0167FF9A05E4004C21 /* DollarDen */ = {
@@ -203,6 +214,7 @@
 			isa = PBXResourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				4B79C1D70E447C4A1892DF65 /* Assets.xcassets in Resources */,
 				07A6AA9F082B0AD6A1FD5014 /* PrivacyInfo.xcprivacy in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

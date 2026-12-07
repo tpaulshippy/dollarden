@@ -56,6 +56,9 @@ targets:
       # Privacy manifest → bundle root.
       - path: Config/PrivacyInfo.xcprivacy
         buildPhase: resources
+      # App icon + asset catalog. NOTE: the 1024px PNG is a solid
+      # deep-green placeholder — the designer replaces it with final art.
+      - path: DollarDen/Assets.xcassets
     info:
       path: Config/Info-App.plist
       # Generation-safety: XcodeGen rewrites Config/Info-App.plist from
