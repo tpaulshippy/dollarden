@@ -1,0 +1,423 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		07A6AA9F082B0AD6A1FD5014 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = DE220AF1A76F236CCE840CCE /* PrivacyInfo.xcprivacy */; };
+		213002EAC72F5FA093FB89E7 /* Config.swift in Sources */ = {isa = PBXBuildFile; fileRef = C863ECC049DEDAB1A5687DE3 /* Config.swift */; };
+		3D1E56D7C594ECDF3A09B0CC /* DollarDenApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B92148A30F468FBBDB19BD3C /* DollarDenApp.swift */; };
+		4D99F838BAD6014658A7E116 /* SessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30BDED4DA297D89BDF5138DA /* SessionManager.swift */; };
+		4E29559B487E6A5CE7868F42 /* SignInView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3264E603B4644B0940800680 /* SignInView.swift */; };
+		53868118ECDF9AAB301477D3 /* MonthlyPlanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECA5B58EDF9AE74AB29F0936 /* MonthlyPlanView.swift */; };
+		60114C162622C4978910AABF /* SyncClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA47408FEE31FD516C06AB69 /* SyncClient.swift */; };
+		6340592E9C8454CCA18CD4A9 /* E2EKeyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB951EC97AD7A39912A0B1C1 /* E2EKeyManager.swift */; };
+		7ED4CBE584B7BEC4CA69B389 /* SyncEngine.swift in Sources */ = {isa = PBXBuildFile; fileRef = ADBD14567A1BC0C9DB8FF36B /* SyncEngine.swift */; };
+		ACA74596A07FBB146CA68392 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 7221616EB29F1F300D48962A /* SettingsView.swift */; };
+		B0A22418068677031836EA2A /* DeviceEnrollmentView.swift in Sources */ = {isa = PBXBuildFile; fileRef = D341FAADC8608AB57CACE4AD /* DeviceEnrollmentView.swift */; };
+		CF6A553078730EC12E96643B /* TransactionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF0E60D8D5D9ED0A63274391 /* TransactionsView.swift */; };
+		EE130D46F1C37E30E167F5F9 /* Models.swift in Sources */ = {isa = PBXBuildFile; fileRef = F59854105274734B8D83C89A /* Models.swift */; };
+		EFDCB685AA2BEC49E134DF2A /* BudgetStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 15A0210BE547681A9C6193E5 /* BudgetStore.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		15A0210BE547681A9C6193E5 /* BudgetStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BudgetStore.swift; sourceTree = "<group>"; };
+		30BDED4DA297D89BDF5138DA /* SessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionManager.swift; sourceTree = "<group>"; };
+		3264E603B4644B0940800680 /* SignInView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SignInView.swift; sourceTree = "<group>"; };
+		7221616EB29F1F300D48962A /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
+		88227F82192F8EA69543A441 /* DollarDen.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = DollarDen.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		ADBD14567A1BC0C9DB8FF36B /* SyncEngine.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncEngine.swift; sourceTree = "<group>"; };
+		B92148A30F468FBBDB19BD3C /* DollarDenApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DollarDenApp.swift; sourceTree = "<group>"; };
+		C863ECC049DEDAB1A5687DE3 /* Config.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Config.swift; sourceTree = "<group>"; };
+		CA47408FEE31FD516C06AB69 /* SyncClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SyncClient.swift; sourceTree = "<group>"; };
+		D341FAADC8608AB57CACE4AD /* DeviceEnrollmentView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeviceEnrollmentView.swift; sourceTree = "<group>"; };
+		DE220AF1A76F236CCE840CCE /* PrivacyInfo.xcprivacy */ = {isa = PBXFileReference; path = PrivacyInfo.xcprivacy; sourceTree = "<group>"; };
+		DF0E60D8D5D9ED0A63274391 /* TransactionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TransactionsView.swift; sourceTree = "<group>"; };
+		ECA5B58EDF9AE74AB29F0936 /* MonthlyPlanView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MonthlyPlanView.swift; sourceTree = "<group>"; };
+		F59854105274734B8D83C89A /* Models.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Models.swift; sourceTree = "<group>"; };
+		FB951EC97AD7A39912A0B1C1 /* E2EKeyManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = E2EKeyManager.swift; sourceTree = "<group>"; };
+/* End PBXFileReference section */
+
+/* Begin PBXGroup section */
+		2C6893A9E456B741C0B7F111 /* DollarDenApp */ = {
+			isa = PBXGroup;
+			children = (
+				B92148A30F468FBBDB19BD3C /* DollarDenApp.swift */,
+			);
+			path = DollarDenApp;
+			sourceTree = "<group>";
+		};
+		61D5A4197ABF79B80333A611 = {
+			isa = PBXGroup;
+			children = (
+				A5C84806AABC8D8B7F1967FB /* Config */,
+				F9AFE0B29B33E2DB97C870D8 /* Sources */,
+				CFC2578A6739D5B4BE9B5FA4 /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		62F4317D65023C328CEA891C /* Store */ = {
+			isa = PBXGroup;
+			children = (
+				15A0210BE547681A9C6193E5 /* BudgetStore.swift */,
+			);
+			path = Store;
+			sourceTree = "<group>";
+		};
+		6591B585F1CA4EC2539342C3 /* Sync */ = {
+			isa = PBXGroup;
+			children = (
+				CA47408FEE31FD516C06AB69 /* SyncClient.swift */,
+				ADBD14567A1BC0C9DB8FF36B /* SyncEngine.swift */,
+			);
+			path = Sync;
+			sourceTree = "<group>";
+		};
+		7304A0E63D47DDDFE9EB013E /* Crypto */ = {
+			isa = PBXGroup;
+			children = (
+				FB951EC97AD7A39912A0B1C1 /* E2EKeyManager.swift */,
+			);
+			path = Crypto;
+			sourceTree = "<group>";
+		};
+		8F84EA0167FF9A05E4004C21 /* DollarDen */ = {
+			isa = PBXGroup;
+			children = (
+				C863ECC049DEDAB1A5687DE3 /* Config.swift */,
+				F59854105274734B8D83C89A /* Models.swift */,
+				AA4586DABC25B7856456A36A /* Auth */,
+				7304A0E63D47DDDFE9EB013E /* Crypto */,
+				62F4317D65023C328CEA891C /* Store */,
+				6591B585F1CA4EC2539342C3 /* Sync */,
+				B4D190BABB67298AF3A90B5D /* Views */,
+			);
+			path = DollarDen;
+			sourceTree = "<group>";
+		};
+		A5C84806AABC8D8B7F1967FB /* Config */ = {
+			isa = PBXGroup;
+			children = (
+				DE220AF1A76F236CCE840CCE /* PrivacyInfo.xcprivacy */,
+			);
+			path = Config;
+			sourceTree = "<group>";
+		};
+		AA4586DABC25B7856456A36A /* Auth */ = {
+			isa = PBXGroup;
+			children = (
+				30BDED4DA297D89BDF5138DA /* SessionManager.swift */,
+			);
+			path = Auth;
+			sourceTree = "<group>";
+		};
+		B4D190BABB67298AF3A90B5D /* Views */ = {
+			isa = PBXGroup;
+			children = (
+				D341FAADC8608AB57CACE4AD /* DeviceEnrollmentView.swift */,
+				ECA5B58EDF9AE74AB29F0936 /* MonthlyPlanView.swift */,
+				7221616EB29F1F300D48962A /* SettingsView.swift */,
+				3264E603B4644B0940800680 /* SignInView.swift */,
+				DF0E60D8D5D9ED0A63274391 /* TransactionsView.swift */,
+			);
+			path = Views;
+			sourceTree = "<group>";
+		};
+		CFC2578A6739D5B4BE9B5FA4 /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				88227F82192F8EA69543A441 /* DollarDen.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		F9AFE0B29B33E2DB97C870D8 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				8F84EA0167FF9A05E4004C21 /* DollarDen */,
+				2C6893A9E456B741C0B7F111 /* DollarDenApp */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		212B3A31F9E350370C1A23E4 /* DollarDen */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 78A8186111856F781E750705 /* Build configuration list for PBXNativeTarget "DollarDen" */;
+			buildPhases = (
+				3AE747FC65406603B9945B4F /* Sources */,
+				50A530C6BB6B2BE66B9E2CD7 /* Resources */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = DollarDen;
+			packageProductDependencies = (
+			);
+			productName = DollarDen;
+			productReference = 88227F82192F8EA69543A441 /* DollarDen.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		917FCB71E67CB82188D513DA /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					212B3A31F9E350370C1A23E4 = {
+						DevelopmentTeam = KRF39C6NC9;
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = EE7B2AEF94FD7899C31EC83A /* Build configuration list for PBXProject "DollarDen" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 61D5A4197ABF79B80333A611;
+			minimizedProjectReferenceProxies = 1;
+			preferredProjectObjectVersion = 77;
+			productRefGroup = CFC2578A6739D5B4BE9B5FA4 /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				212B3A31F9E350370C1A23E4 /* DollarDen */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXResourcesBuildPhase section */
+		50A530C6BB6B2BE66B9E2CD7 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				07A6AA9F082B0AD6A1FD5014 /* PrivacyInfo.xcprivacy in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
+/* Begin PBXSourcesBuildPhase section */
+		3AE747FC65406603B9945B4F /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				EFDCB685AA2BEC49E134DF2A /* BudgetStore.swift in Sources */,
+				213002EAC72F5FA093FB89E7 /* Config.swift in Sources */,
+				B0A22418068677031836EA2A /* DeviceEnrollmentView.swift in Sources */,
+				3D1E56D7C594ECDF3A09B0CC /* DollarDenApp.swift in Sources */,
+				6340592E9C8454CCA18CD4A9 /* E2EKeyManager.swift in Sources */,
+				EE130D46F1C37E30E167F5F9 /* Models.swift in Sources */,
+				53868118ECDF9AAB301477D3 /* MonthlyPlanView.swift in Sources */,
+				4D99F838BAD6014658A7E116 /* SessionManager.swift in Sources */,
+				ACA74596A07FBB146CA68392 /* SettingsView.swift in Sources */,
+				4E29559B487E6A5CE7868F42 /* SignInView.swift in Sources */,
+				60114C162622C4978910AABF /* SyncClient.swift in Sources */,
+				7ED4CBE584B7BEC4CA69B389 /* SyncEngine.swift in Sources */,
+				CF6A553078730EC12E96643B /* TransactionsView.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		A2EB51F526B71BDFE329BA83 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				DEVELOPMENT_TEAM = KRF39C6NC9;
+				DOLLAR_DEN_SHIM_URL = "https://dollarden.app/api/shim";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 1.0.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+		A68FB9F219728BDCE034FAC3 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = "Config/Info-App.plist";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = app.dollarden;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		C5DF5CBE4446567FDA7C8AC8 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				INFOPLIST_FILE = "Config/Info-App.plist";
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = app.dollarden;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		F885CA90F47690079D9C8033 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				CODE_SIGN_STYLE = Automatic;
+				COPY_PHASE_STRIP = NO;
+				CURRENT_PROJECT_VERSION = 1;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				DEVELOPMENT_TEAM = KRF39C6NC9;
+				DOLLAR_DEN_SHIM_URL = "https://dollarden.app/api/shim";
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 17.0;
+				MARKETING_VERSION = 1.0.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		78A8186111856F781E750705 /* Build configuration list for PBXNativeTarget "DollarDen" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				C5DF5CBE4446567FDA7C8AC8 /* Debug */,
+				A68FB9F219728BDCE034FAC3 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		EE7B2AEF94FD7899C31EC83A /* Build configuration list for PBXProject "DollarDen" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				F885CA90F47690079D9C8033 /* Debug */,
+				A2EB51F526B71BDFE329BA83 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+	};
+	rootObject = 917FCB71E67CB82188D513DA /* Project object */;
+}
