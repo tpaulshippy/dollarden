@@ -11,10 +11,17 @@ import Foundation
 public struct SyncClient {
   public var baseURL: URL
   public var tokenProvider: () -> String?
+  /// Network transport. `URLSession.shared` in production; tests inject an
+  /// ephemeral session with a stub `URLProtocol`.
+  public var session: URLSession
 
-  public init(baseURL: URL, tokenProvider: @escaping () -> String? = { nil }) {
+  public init(
+    baseURL: URL, tokenProvider: @escaping () -> String? = { nil },
+    session: URLSession = .shared
+  ) {
     self.baseURL = baseURL
     self.tokenProvider = tokenProvider
+    self.session = session
   }
 
   public struct SyncResponse: Decodable {
@@ -57,6 +64,11 @@ public struct SyncClient {
     case missingIdentity
     case http(Int)
     case clockDrift
+    /// A signed v2 write was rejected twice with fresh strictly-increasing
+    /// timestamps. Most likely the device clock is behind the server's
+    /// stored mark (fast-clock stranding clears within 5 minutes — retry
+    /// later); if it persists, the device may be revoked (re-enroll).
+    case replayStranded
     /// A `messages` entry was not valid base64. The offending string is kept
     /// for diagnostics (it is an opaque blob, never plaintext).
     case malformedMessage(String)
@@ -289,7 +301,7 @@ public struct SyncClient {
     }
     var request = URLRequest(url: url)
     request.httpMethod = "GET"
-    let (data, response) = try await URLSession.shared.data(for: request)
+    let (data, response) = try await session.data(for: request)
     guard let http = response as? HTTPURLResponse else {
       throw SyncError.decode(URLError(.badServerResponse))
     }
@@ -299,6 +311,11 @@ public struct SyncClient {
 
   /// PUT `{baseURL}/v2/sync/:hash` with JSON-array body (<=500 envelopes).
   /// Returns the server-acknowledged `stored` ids from the `ok()` wrapper.
+  /// A 401 retries ONCE with a strictly greater `ts`: the server's replay
+  /// guard consumes every presented ts, so same-ms chunked batches and
+  /// concurrent-device races 401 the loser and the retry succeeds. A second
+  /// 401 surfaces as `.replayStranded` (fast-clock stranding or revocation).
+  /// Other failures (400s, decode) throw immediately without retrying.
   @discardableResult
   public func e2ePush(
     hash: String, envelopes: [E2EEnvelope], device: DeviceAuth.Credentials? = nil
@@ -306,7 +323,33 @@ public struct SyncClient {
     let creds = try resolveDevice(device)
     let url = baseURL.appendingPathComponent("v2/sync/\(hash)")
     let body = try JSONEncoder().encode(envelopes)
-    let ts = String(Int(Date().timeIntervalSince1970 * 1000))
+    let ts = Self.deviceTs()
+    do {
+      return try await e2ePushOnce(url: url, body: body, ts: ts, creds: creds)
+    } catch SyncError.http(401) {
+      do {
+        return try await e2ePushOnce(
+          url: url, body: body, ts: Self.retryTs(after: ts), creds: creds)
+      } catch SyncError.http(401) {
+        throw SyncError.replayStranded
+      }
+    }
+  }
+
+  /// Wall-clock unix millis for device signatures.
+  static func deviceTs() -> String {
+    String(Int64(Date().timeIntervalSince1970 * 1000))
+  }
+
+  /// Retry ts strictly greater than a consumed ts.
+  static func retryTs(after ts: String) -> String {
+    let prev = Int64(ts) ?? 0
+    return String(max(Int64(Date().timeIntervalSince1970 * 1000), prev + 1))
+  }
+
+  private func e2ePushOnce(
+    url: URL, body: Data, ts: String, creds: DeviceAuth.Credentials
+  ) async throws -> [String] {
     let (_, signature) = try deviceHeaders(
       method: "PUT", url: url, ts: ts, body: body, device: creds)
     var request = URLRequest(url: url)
@@ -316,7 +359,7 @@ public struct SyncClient {
     request.setValue(ts, forHTTPHeaderField: "x-device-ts")
     request.setValue(signature, forHTTPHeaderField: "x-device-sig")
     request.httpBody = body
-    let (data, response) = try await URLSession.shared.data(for: request)
+    let (data, response) = try await session.data(for: request)
     guard let http = response as? HTTPURLResponse else {
       throw SyncError.decode(URLError(.badServerResponse))
     }
@@ -324,25 +367,66 @@ public struct SyncClient {
     return try Self.decodePushResponse(from: data)
   }
 
-  /// DELETE `{baseURL}/v2/sync/:hash` with device headers. The signed body
-  /// hash is over the empty body.
-  public func e2eWipe(
+  /// Tombstone every envelope in `{baseURL}/v2/sync/:hash` — the replacement
+  /// for the removed one-call `DELETE` wipe (which always 410s). Pages
+  /// `e2eList` and re-PUTs each live envelope with `deleted:true` and
+  /// `updatedAt` bumped to at least now, so the relay LWW keeps the
+  /// tombstone; already-deleted envelopes are skipped. Returns all stored
+  /// ids. Pushes go through `e2ePush`, so the 401-retry applies per batch.
+  @discardableResult
+  public func e2eTombstoneAll(
     hash: String, device: DeviceAuth.Credentials? = nil
-  ) async throws {
+  ) async throws -> [String] {
     let creds = try resolveDevice(device)
-    let url = baseURL.appendingPathComponent("v2/sync/\(hash)")
-    let body = Data()
-    let ts = String(Int(Date().timeIntervalSince1970 * 1000))
-    let (_, sig) = try deviceHeaders(method: "DELETE", url: url, ts: ts, body: body, device: creds)
-    var request = URLRequest(url: url)
-    request.httpMethod = "DELETE"
-    request.setValue(creds.deviceId.uuidString, forHTTPHeaderField: "x-device-id")
-    request.setValue(ts, forHTTPHeaderField: "x-device-ts")
-    request.setValue(sig, forHTTPHeaderField: "x-device-sig")
-    let (_, response) = try await URLSession.shared.data(for: request)
-    guard let http = response as? HTTPURLResponse else {
-      throw SyncError.decode(URLError(.badServerResponse))
+    var afterSeq: Int64? = nil
+    var stored: [String] = []
+    while true {
+      let page = try await e2eList(
+        hash: hash, afterSeq: afterSeq, limit: Self.e2eTombstonePageLimit)
+      if page.lastSeq > 0 { afterSeq = page.lastSeq }
+      let tombs = page.envelopes.filter { !$0.deleted }.map {
+        Self.tombstone($0, nowMs: Int64(Date().timeIntervalSince1970 * 1000))
+      }
+      for start in stride(from: 0, to: tombs.count, by: Self.e2eTombstoneBatchSize) {
+        let batch = Array(tombs[start..<min(start + Self.e2eTombstoneBatchSize, tombs.count)])
+        stored += try await e2ePush(hash: hash, envelopes: batch, device: creds)
+      }
+      // Safety mirroring SyncEngine.syncNowV2: a server that returns hasMore
+      // with no progress must not loop forever.
+      if !page.hasMore || page.envelopes.isEmpty { break }
     }
-    guard 200..<300 ~= http.statusCode else { throw SyncError.http(http.statusCode) }
+    return stored
+  }
+
+  static let e2eTombstonePageLimit = 500
+  static let e2eTombstoneBatchSize = 500
+
+  /// Flip one envelope to `deleted:true`, bumping `updatedAt` to at least
+  /// now so it wins the relay LWW (`>=` keeps ties). The bump can never
+  /// exceed the server's now+1h future bound: a stored `updatedAt` was
+  /// itself within now+1h when accepted.
+  static func tombstone(_ env: E2EEnvelope, nowMs: Int64) -> E2EEnvelope {
+    var tomb = env
+    tomb.deleted = true
+    tomb.updatedAt = Self.isoString(max(nowMs, Self.isoMs(env.updatedAt) ?? 0))
+    return tomb
+  }
+
+  /// Canonical millis-Z formatter (matches the relay's required envelope
+  /// shape; separate from SyncEngine.v2ISO to keep the transport standalone).
+  private static let e2eISO: ISO8601DateFormatter = {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    f.timeZone = TimeZone(secondsFromGMT: 0)
+    return f
+  }()
+
+  static func isoString(_ ms: Int64) -> String {
+    e2eISO.string(from: Date(timeIntervalSince1970: Double(ms) / 1000.0))
+  }
+
+  static func isoMs(_ s: String) -> Int64? {
+    guard let d = e2eISO.date(from: s) else { return nil }
+    return Int64(d.timeIntervalSince1970 * 1000)
   }
 }
