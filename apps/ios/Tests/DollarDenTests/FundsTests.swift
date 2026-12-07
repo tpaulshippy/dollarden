@@ -554,8 +554,8 @@ final class FundsTests: XCTestCase {
     XCTAssertEqual(applied, 1)
     let v17 = await store.liveFunds
     XCTAssertTrue(v17.isEmpty)
-    let queued = await MainActor.run {
-      engine.loadDeferredPayloads(monthKey: "2026-11", directory: dir)
+    let queued = try await MainActor.run {
+      try engine.loadDeferredPayloads(monthKey: "2026-11", directory: dir)
     }
     XCTAssertEqual(queued.count, 1)
 
