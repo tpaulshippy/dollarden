@@ -1069,17 +1069,17 @@ async function handleE2EPut(req, env, hash) {
 }
 
 async function handleE2EDelete(req, env, hash) {
-  if (e2eDeclaredTooLarge(req)) return err('body-too-large', 413);
-  const auth = await authenticateDevice(req, env);
-  if (!auth) return err('unauthorized', 401);
-  const buf = new Uint8Array(await req.arrayBuffer());
-  if (buf.length > E2E_MAX_BODY_BYTES) return err('body-too-large', 413);
-  const result = await env.DB.prepare(
-    'DELETE FROM e2e_envelopes WHERE household_hash = ?',
-  )
-    .bind(hash)
-    .run();
-  return ok({ wiped: Number(result.meta?.changes ?? 0) });
+  void req;
+  void env;
+  void hash;
+  // Removed: a one-call bucket wipe authenticated only as "any enrolled
+  // device" let any enrolled device (enrollment is open) wipe any household
+  // whose 64-hex hash it knew. Wipe via per-envelope tombstones instead:
+  // PUT [{...deleted:true}] with a newer updatedAt, which the LWW guard
+  // scopes per id and keeps auditable. Kept as an explicit 410 (not 404) so
+  // old clients fail closed with a searchable reason instead of silently
+  // assuming the bucket was wiped.
+  return err('gone-tombstone-via-put', 410);
 }
 
 // --- health / metrics ---

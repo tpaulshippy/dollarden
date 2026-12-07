@@ -4,7 +4,8 @@
 // filtering + ?afterSeq/?limit pagination ({envelopes, lastSeq, hasMore}),
 // LWW (older ignored, newer wins, stale writes unstored), canonical
 // updatedAt enforcement (offset/no-millis/far-future/pre-2000 rejected),
-// millis skew accept/reject, same-ts replay 401, DELETE wipe, batch cap 413,
+// millis skew accept/reject, same-ts and future-ts replay 401, DELETE gone
+// 410 (no one-call wipe; tombstone via PUT), batch cap 413,
 // oversized body 413, malformed envelope 400, revoke ordering
 // (404 -> 401 -> 403 -> 200).
 // Requests are signed in-test with node:crypto Ed25519 over the same
@@ -275,7 +276,7 @@ describe('v2 blind E2E sync + device enrollment', () => {
     assert.equal(fresh.status, 200);
   });
 
-  it('fast device clock is accepted but stored capped at server now', async () => {
+  it('fast device clock advances the high-water mark (no cap, no replay)', async () => {
     const env = makeEnv();
     const device = makeDevice();
     assert.equal((await enroll(env, device)).status, 201);
@@ -288,24 +289,32 @@ describe('v2 blind E2E sync + device enrollment', () => {
     );
     assert.equal(first.status, 200);
 
-    // ... but the stored high-water mark never exceeds the server's now.
+    // ... and the stored high-water mark IS the presented ts (uncapped), so
+    // the exact same signed request cannot be replayed.
     const row = env.DB.prepare(
       'SELECT last_seen_ts FROM devices WHERE device_id = ?',
     ).bind(device.deviceId).first();
-    assert.ok(row.last_seen_ts <= Date.now());
-    assert.ok(row.last_seen_ts < Number(futureTs));
+    assert.equal(row.last_seen_ts, Number(futureTs));
 
-    // After the clock corrects backward, a fresh true-time ts still verifies
-    // (without the cap it would 401 as a replay below the stored future mark).
-    // Step past the stored high-water mark: same-ms equality is still a
-    // replay under the strict ts > last_seen_ts guard.
-    let correctedTs = Date.now();
-    while (correctedTs <= row.last_seen_ts) correctedTs = Date.now();
-    const corrected = await signedRequestWithTs(
-      env, 'PUT', `/v2/sync/${HASH_A}`, device,
-      String(correctedTs), JSON.stringify([makeEnvelope()]),
+    const replayBody = JSON.stringify([makeEnvelope()]);
+    const replay = await signedRequestWithTs(
+      env, 'PUT', `/v2/sync/${HASH_A}`, device, futureTs, replayBody,
     );
-    assert.equal(corrected.status, 200);
+    assert.equal(replay.status, 401);
+
+    // After the clock corrects backward, a fresh true-time ts falls below the
+    // stored future mark and 401s (stranded at most the skew window until the
+    // clock passes the mark). The client retries with a fresh increasing ts.
+    const correctedTs = String(Date.now());
+    // Guard against a flaky boundary when the test clock ticked past the
+    // stored mark: only assert stranded when still below it.
+    if (Number(correctedTs) <= row.last_seen_ts) {
+      const corrected = await signedRequestWithTs(
+        env, 'PUT', `/v2/sync/${HASH_A}`, device,
+        correctedTs, JSON.stringify([makeEnvelope()]),
+      );
+      assert.equal(corrected.status, 401);
+    }
   });
 
   it('same-ts replay: second write gets 401, fresh ts succeeds', async () => {
@@ -575,10 +584,12 @@ describe('v2 blind E2E sync + device enrollment', () => {
     assert.equal(envelopes[0].ciphertext, newer.ciphertext);
   });
 
-  it('DELETE wipes the bucket', async () => {
+  it('DELETE is gone: no one-call bucket wipe (tombstone via PUT)', async () => {
     const env = makeEnv();
     const device = makeDevice();
+    const other = makeDevice();
     assert.equal((await enroll(env, device)).status, 201);
+    assert.equal((await enroll(env, other)).status, 201);
     const bodyText = JSON.stringify([makeEnvelope()]);
     assert.equal(
       (await signedRequest(env, 'PUT', `/v2/sync/${HASH_A}`, device, bodyText)).status,
@@ -588,16 +599,23 @@ describe('v2 blind E2E sync + device enrollment', () => {
       (await handleRequest(new Request(url(`/v2/sync/${HASH_A}`)), env)).status,
       200,
     );
+    // Unsigned and signed DELETEs both fail closed without wiping: a
+    // wipe authenticated only as "any enrolled device" let any enrolled
+    // device (enrollment is open) wipe any household whose hash it knew.
     const unsigned = await handleRequest(
       new Request(url(`/v2/sync/${HASH_A}`), { method: 'DELETE' }),
       env,
     );
-    assert.equal(unsigned.status, 401);
+    assert.equal(unsigned.status, 410);
     const del = await signedRequest(env, 'DELETE', `/v2/sync/${HASH_A}`, device);
-    assert.equal(del.status, 200);
-    assert.equal((await del.json()).data.wiped, 1);
+    assert.equal(del.status, 410);
+    assert.equal((await del.json()).reason, 'gone-tombstone-via-put');
+    const crossHousehold = await signedRequest(env, 'DELETE', `/v2/sync/${HASH_A}`, other);
+    assert.equal(crossHousehold.status, 410);
+    // Bucket intact: wipe via per-envelope tombstones (PUT deleted:true),
+    // which the LWW guard scopes per id and keeps auditable.
     const after = await handleRequest(new Request(url(`/v2/sync/${HASH_A}`)), env);
-    assert.deepEqual((await after.json()).data.envelopes, []);
+    assert.equal((await after.json()).data.envelopes.length, 1);
   });
 
   it('oversized v2 body is 413 before auth reads it', async () => {
@@ -607,7 +625,7 @@ describe('v2 blind E2E sync + device enrollment', () => {
     const big = 'x'.repeat(1_048_577);
     const res = await signedRequest(env, 'PUT', `/v2/sync/${HASH_A}`, device, big);
     assert.equal(res.status, 413);
-    // Declared-length path on DELETE too (unsigned body still rejected first).
+    // DELETE is gone regardless of body size (no body is read).
     const del = await handleRequest(
       new Request(url(`/v2/sync/${HASH_A}`), {
         method: 'DELETE',
@@ -615,7 +633,7 @@ describe('v2 blind E2E sync + device enrollment', () => {
       }),
       env,
     );
-    assert.equal(del.status, 413);
+    assert.equal(del.status, 410);
   });
 
   it('batch cap 413; malformed envelope and hash mismatch 400', async () => {

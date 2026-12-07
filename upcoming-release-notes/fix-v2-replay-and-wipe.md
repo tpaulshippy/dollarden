@@ -1,0 +1,6 @@
+---
+category: Bugfix
+authors: [tpaulshippy]
+---
+
+Fix two blind-sync security issues: close a device-timestamp replay window (the server no longer caps the stored timestamp, so a consumed timestamp can't be reused) and remove the one-call household wipe (deleting now requires per-item tombstones instead of letting any enrolled device clear any household it knows).
