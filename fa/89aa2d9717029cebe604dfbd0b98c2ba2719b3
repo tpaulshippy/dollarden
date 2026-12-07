@@ -1,0 +1,28 @@
+apps/ios/Sources/DollarDen/Store/Insights.swift
+  h_6bbd00fe0a456a 1-324
+apps/ios/Sources/DollarDen/Views/DenRouter.swift
+  h_6bbd00fe0a456a 1-50
+apps/ios/Sources/DollarDen/Views/Insights/InsightsView.swift
+  h_6bbd00fe0a456a 1-584
+apps/ios/Sources/DollarDen/Views/MonthlyPlanView.swift
+  h_6bbd00fe0a456a 41,55-58,64-65,67,70-73,76-85
+apps/ios/Sources/DollarDen/Views/Today/TodayView.swift
+  h_6bbd00fe0a456a 1-366
+apps/ios/Sources/DollarDen/Views/TransactionsView.swift
+  h_6bbd00fe0a456a 8-10,20-23,25,30-40,46,119,268-269,396-460
+apps/ios/Tests/DollarDenTests/InsightsTests.swift
+  h_6bbd00fe0a456a 1-304
+upcoming-release-notes/dollar-den-today-insights.md
+  h_6bbd00fe0a456a 1
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "fa89aa2d9717029cebe604dfbd0b98c2ba2719b3",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
