@@ -67,6 +67,8 @@ public struct BudgetHomeView: View {
   @State private var coveringCategory: BudgetCategory?
   @State private var collapsedGroups = Set<UUID>()
   @State private var errorBannerDismissed = false
+  @State private var showingAddIncome = false
+  @State private var selectedExpectation: IncomeExpectation?
 
   public init(store: BudgetStore, outbox: OutboxStore) {
     self.store = store
@@ -221,28 +223,159 @@ public struct BudgetHomeView: View {
 
   // MARK: Paycheck planning — income row at the top.
 
+  /// Income card (plan 05): legacy scalar row while no line items exist;
+  /// per-expectation line items (planned / received / remaining + progress,
+  /// hold state) with Add once the month graduates to paychecks.
+  @ViewBuilder
   private var incomeCard: some View {
-    Button { editingIncome = true } label: {
-      HStack {
-        Label("Planned income", systemImage: "dollarsign.circle")
-          .foregroundStyle(.primary)
-        Spacer()
-        Text(Money.string(cents: store.month.plannedIncome))
-          .font(.headline)
-          .monospacedDigit()
-          .foregroundStyle(.primary)
-        Image(systemName: "chevron.right")
-          .font(.footnote)
-          .foregroundStyle(.secondary)
+    if store.liveExpectations.isEmpty {
+      // Scalar path (legacy months): edit the scalar, or add the first
+      // line item (cubic PR #12 — without this, the new-category fallback
+      // in AddIncomeSheet is unreachable for new budgets).
+      VStack(alignment: .leading, spacing: 0) {
+        Button { editingIncome = true } label: {
+          HStack {
+            Label("Planned income", systemImage: "dollarsign.circle")
+              .foregroundStyle(.primary)
+            Spacer()
+            Text(Money.string(cents: store.month.plannedIncome))
+              .font(.headline)
+              .monospacedDigit()
+              .foregroundStyle(.primary)
+            Image(systemName: "chevron.right")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          }
+          .padding()
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Edit planned income")
+        Divider().padding(.horizontal)
+        Button { showingAddIncome = true } label: {
+          HStack {
+            Label("Add Income", systemImage: "plus.circle")
+              .foregroundStyle(.green)
+            Spacer()
+          }
+          .padding()
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint("Add the first expected paycheck")
       }
-      .padding()
       .background(
         RoundedRectangle(cornerRadius: 12)
           .fill(Color.secondary.opacity(0.12))
       )
+    } else {
+      incomeLineItemsCard
+    }
+  }
+
+  /// Per-paycheck line items (plan 05 §3.3): each row shows the Planned /
+  /// Received / Remaining lens with progress; tapping opens the paycheck
+  /// detail. Held items badge explicitly (excluded from this month).
+  private var incomeLineItemsCard: some View {
+    VStack(alignment: .leading, spacing: 0) {
+      HStack {
+        Label("Income", systemImage: "dollarsign.circle")
+          .font(.headline)
+          .foregroundStyle(.primary)
+        Spacer()
+        Text(Money.string(cents: store.effectivePlannedIncome))
+          .font(.headline)
+          .monospacedDigit()
+          .foregroundStyle(.primary)
+          .accessibilityLabel(
+            "Planned income, \(Money.string(cents: store.effectivePlannedIncome))")
+        Button { showingAddIncome = true } label: {
+          Image(systemName: "plus.circle.fill")
+            .font(.title3)
+            .foregroundStyle(.green)
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel("Add income")
+      }
+      .padding()
+      ForEach(store.liveExpectations) { expectation in
+        Divider().padding(.horizontal)
+        incomeRow(expectation)
+      }
+      if store.heldForNextMonthTotal > 0 {
+        Divider().padding(.horizontal)
+        Text(
+          "\(Money.string(cents: store.heldForNextMonthTotal)) held for next month"
+        )
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(.horizontal)
+        .padding(.vertical, 8)
+      }
+    }
+    .background(
+      RoundedRectangle(cornerRadius: 12)
+        .fill(Color.secondary.opacity(0.12))
+    )
+    .sheet(isPresented: $showingAddIncome) {
+      AddIncomeSheet(store: store)
+    }
+    .sheet(item: $selectedExpectation) { expectation in
+      IncomeDetailSheet(store: store, expectationID: expectation.id)
+    }
+  }
+
+  private func incomeRow(_ expectation: IncomeExpectation) -> some View {
+    let received = store.receivedAmount(for: expectation)
+    let remaining = expectation.expectedAmount - received
+    let progress =
+      expectation.expectedAmount > 0
+      ? Double(received) / Double(expectation.expectedAmount) : 0
+    return Button { selectedExpectation = expectation } label: {
+      VStack(alignment: .leading, spacing: 6) {
+        HStack {
+          VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+              Text(expectation.name)
+                .font(.subheadline)
+                .foregroundStyle(.primary)
+              if expectation.heldForNextMonth {
+                Text("Held")
+                  .font(.caption2.bold())
+                  .padding(.horizontal, 6)
+                  .padding(.vertical, 2)
+                  .background(
+                    RoundedRectangle(cornerRadius: 6)
+                      .fill(Color.orange.opacity(0.2)))
+                  .foregroundStyle(.orange)
+              }
+            }
+            Text("received \(Money.string(cents: received)) of \(Money.string(cents: expectation.expectedAmount))")
+              .font(.caption)
+              .monospacedDigit()
+              .foregroundStyle(.secondary)
+          }
+          Spacer()
+          VStack(alignment: .trailing, spacing: 2) {
+            Text(Money.string(cents: remaining))
+              .font(.subheadline.bold())
+              .monospacedDigit()
+              .foregroundStyle(remaining < 0 ? .red : .primary)
+            Text("left")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+          }
+        }
+        ProgressView(value: min(max(progress, 0), 1))
+          .tint(.green)
+      }
+      .padding(.horizontal)
+      .padding(.vertical, 8)
+      .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
-    .accessibilityHint("Edit planned income")
+    .accessibilityLabel(
+      "\(expectation.name), received \(Money.string(cents: received)) of \(Money.string(cents: expectation.expectedAmount)), \(Money.string(cents: remaining)) left"
+    )
+    .accessibilityHint("Show paycheck detail")
   }
 
   // MARK: Overspent summary — calm when clear, actionable when not.
@@ -312,7 +445,7 @@ public struct BudgetHomeView: View {
               .font(.subheadline.bold())
               .monospacedDigit()
               .foregroundStyle(.primary)
-            Text("spent \(Money.string(cents: spent))")
+            Text(group.isIncomeGroup ? "received \(Money.string(cents: spent))" : "spent \(Money.string(cents: spent))")
               .font(.caption)
               .monospacedDigit()
               .foregroundStyle(.secondary)
@@ -327,7 +460,7 @@ public struct BudgetHomeView: View {
       if !collapsed {
         Divider().padding(.horizontal)
         ForEach(group.categories) { category in
-          categoryRow(category)
+          categoryRow(category, income: group.isIncomeGroup)
           if category.id != group.categories.last?.id {
             Divider().padding(.leading)
           }
@@ -340,38 +473,58 @@ public struct BudgetHomeView: View {
     )
   }
 
-  private func categoryRow(_ category: BudgetCategory) -> some View {
+  /// Income rows (plan 05) show received wording and no assign affordance
+  /// (income planned lives on expectations); expense rows keep the
+  /// spent/remaining lens with inline assign/cover.
+  private func categoryRow(_ category: BudgetCategory, income: Bool = false) -> some View {
     let progress = category.planned > 0 ? Double(category.spent) / Double(category.planned) : 0
     return VStack(alignment: .leading, spacing: 6) {
       HStack {
         VStack(alignment: .leading, spacing: 2) {
           Text(category.name)
             .font(.subheadline)
-          Text("spent \(Money.string(cents: category.spent)) · \(Money.string(cents: category.remaining)) left")
-            .font(.caption)
-            .monospacedDigit()
-            .foregroundStyle(category.isOverspent ? .red : .secondary)
+          if income {
+            Text("received \(Money.string(cents: category.spent))")
+              .font(.caption)
+              .monospacedDigit()
+              .foregroundStyle(.secondary)
+          } else {
+            Text("spent \(Money.string(cents: category.spent)) · \(Money.string(cents: category.remaining)) left")
+              .font(.caption)
+              .monospacedDigit()
+              .foregroundStyle(category.isOverspent ? .red : .secondary)
+          }
         }
         Spacer()
-        Button {
-          if category.isOverspent { coveringCategory = category } else { editingCategory = category }
-        } label: {
-          Text(Money.string(cents: category.planned))
+        if income {
+          Text(Money.string(cents: category.spent))
             .font(.subheadline.bold())
             .monospacedDigit()
-            .foregroundStyle(category.isOverspent ? .red : .primary)
+            .foregroundStyle(.green)
             .padding(.horizontal, 10)
             .padding(.vertical, 6)
-            .background(
-              RoundedRectangle(cornerRadius: 8)
-                .fill(Color.secondary.opacity(0.15))
-            )
+            .accessibilityLabel("\(category.name), received \(Money.string(cents: category.spent))")
+        } else {
+          Button {
+            if category.isOverspent { coveringCategory = category } else { editingCategory = category }
+          } label: {
+            Text(Money.string(cents: category.planned))
+              .font(.subheadline.bold())
+              .monospacedDigit()
+              .foregroundStyle(category.isOverspent ? .red : .primary)
+              .padding(.horizontal, 10)
+              .padding(.vertical, 6)
+              .background(
+                RoundedRectangle(cornerRadius: 8)
+                  .fill(Color.secondary.opacity(0.15))
+              )
+          }
+          .buttonStyle(.plain)
+          .accessibilityHint(category.isOverspent ? "Move money to cover \(category.name)" : "Edit planned amount for \(category.name)")
         }
-        .buttonStyle(.plain)
-        .accessibilityHint(category.isOverspent ? "Move money to cover \(category.name)" : "Edit planned amount for \(category.name)")
       }
-      ProgressView(value: min(max(progress, 0), 1))
-        .tint(category.isOverspent ? .red : .green)
+      ProgressView(value: min(max(income && category.planned == 0 && category.spent > 0 ? 1 : progress, 0), 1))
+        .tint(income ? .green : (category.isOverspent ? .red : .green))
     }
     .padding(.horizontal)
     .padding(.vertical, 8)
@@ -575,6 +728,282 @@ private struct EditIncomeSheet: View {
           }
           .disabled(centsFromDollars(draft) == nil)
         }
+      }
+    }
+  }
+}
+
+/// Add Income sheet (plan 05 §3.3): creates an EXPECTATION (name + amount +
+/// optional date), not just a scalar bump. The category picker lists every
+/// known category (income-group first); months with no categories at all
+/// take a new income-category name and create it on save.
+struct AddIncomeSheet: View {
+  @ObservedObject var store: BudgetStore
+  @Environment(\.dismiss) private var dismiss
+  @State private var name = ""
+  @State private var amount = ""
+  @State private var hasDate = false
+  @State private var date = Date()
+  @State private var categoryID: UUID?
+  @State private var newCategoryName = ""
+
+  private var incomeCategories: [BudgetCategory] {
+    store.month.groups.filter {
+      CategoryGroup.isIncomeGroupName($0.name)
+    }.flatMap(\.categories)
+  }
+
+  private var amountCents: Int? {
+    guard let cents = centsFromDollars(amount), cents > 0 else { return nil }
+    return cents
+  }
+
+  private var resolvedCategoryName: String {
+    newCategoryName.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  /// The picked category already backs another live paycheck (cubic PR #12:
+  /// one category per row) — Save stays off with a hint.
+  private var pickedOccupied: Bool {
+    guard resolvedCategoryName.isEmpty, let picked = categoryID else { return false }
+    return store.expectationExists(forCategory: picked)
+  }
+
+  private var monthRange: ClosedRange<Date>? {
+    let parts = store.month.monthKey.split(separator: "-").compactMap { Int($0) }
+    guard parts.count == 2 else { return nil }
+    var comps = DateComponents()
+    comps.year = parts[0]
+    comps.month = parts[1]
+    comps.day = 1
+    let calendar = Calendar.current
+    guard let start = calendar.date(from: comps),
+      let next = calendar.date(byAdding: .month, value: 1, to: start)
+    else { return nil }
+    return start...(next.addingTimeInterval(-1))
+  }
+
+  private var isValid: Bool {
+    !name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && amountCents != nil
+      && !pickedOccupied
+      && (categoryID != nil || !resolvedCategoryName.isEmpty)
+  }
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        Section("Paycheck") {
+          TextField("Name (e.g. Paycheck)", text: $name)
+          TextField("Expected amount", text: $amount)
+            .decimalKeyboard()
+        }
+        Section("Category") {
+          // Income-group categories only (cubic PR #12): binding an expense
+          // category would count its spending as income received. One
+          // category backs one live row, so a fresh name is usually right.
+          if !incomeCategories.isEmpty {
+            Picker("Income category", selection: $categoryID) {
+              ForEach(incomeCategories) { category in
+                Text(category.name).tag(category.id as UUID?)
+              }
+            }
+            if pickedOccupied {
+              Text("That category already backs a live paycheck — pick another or enter a new name below.")
+                .font(.footnote)
+                .foregroundStyle(.orange)
+            }
+          }
+          TextField("Or new income category", text: $newCategoryName)
+          if incomeCategories.isEmpty {
+            Text("No income categories yet — this creates one in a new Income group.")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          }
+        }
+        Section("Expected date") {
+          Toggle("Specific date", isOn: $hasDate)
+          if hasDate {
+            // Month-scoped rows (cubic PR #12): the picker cannot leave
+            // the month (the store clamps API misuse to nil the same way).
+            if let range = monthRange {
+              DatePicker("Pay date", selection: $date, in: range, displayedComponents: .date)
+            } else {
+              DatePicker("Pay date", selection: $date, displayedComponents: .date)
+            }
+          } else {
+            Text("Any time this month.")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          }
+        }
+      }
+      .navigationTitle("Add income")
+      .onAppear {
+        if categoryID == nil {
+          // Prefer an untracked income category so Save is valid immediately.
+          categoryID = incomeCategories.first(where: { cat in
+            !store.expectationExists(forCategory: cat.id)
+          })?.id ?? incomeCategories.first?.id
+        }
+        if let range = monthRange {
+          date = min(max(date, range.lowerBound), range.upperBound)
+        }
+      }
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Cancel") { dismiss() }
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Save") {
+            guard let cents = amountCents else { return }
+            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedName.isEmpty else { return }
+            let catID: UUID?
+            if !resolvedCategoryName.isEmpty {
+              catID = store.ensureIncomeCategory(named: resolvedCategoryName)
+            } else {
+              catID = categoryID
+            }
+            guard let catID else { return }
+            if store.addIncomeExpectation(
+              name: trimmedName, incomeCategoryID: catID,
+              expectedAmount: cents, expectedDate: hasDate ? date : nil) != nil
+            {
+              dismiss()
+            }
+          }
+          .disabled(!isValid)
+        }
+      }
+    }
+  }
+}
+
+/// Paycheck detail (plan 05 §2): Remaining hero, received-of-expected
+/// subtitle, expected-date row, hold toggle, Activity This Month (actuals +
+/// the plan row) with a remaining footer.
+struct IncomeDetailSheet: View {
+  @ObservedObject var store: BudgetStore
+  let expectationID: UUID
+  @Environment(\.dismiss) private var dismiss
+
+  private var expectation: IncomeExpectation? {
+    store.liveExpectations.first(where: { $0.id == expectationID })
+  }
+
+  var body: some View {
+    NavigationStack {
+      Group {
+        if let row = expectation {
+          detailForm(row)
+        } else {
+          Text("This paycheck was deleted.")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+      }
+      .navigationTitle(expectation?.name ?? "Paycheck")
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Done") { dismiss() }
+        }
+      }
+    }
+  }
+
+  private func detailForm(_ row: IncomeExpectation) -> some View {
+    let received = store.receivedAmount(for: row)
+    let remaining = row.expectedAmount - received
+    let progress =
+      row.expectedAmount > 0 ? Double(received) / Double(row.expectedAmount) : 0
+    return Form {
+      Section {
+        VStack(alignment: .leading, spacing: 4) {
+          Text("Remaining")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+          Text(Money.string(cents: remaining))
+            .font(.largeTitle.bold())
+            .monospacedDigit()
+            .foregroundStyle(remaining < 0 ? .red : .primary)
+          Text("\(Money.string(cents: received)) received of \(Money.string(cents: row.expectedAmount)) expected")
+            .font(.footnote)
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+          ProgressView(value: min(max(progress, 0), 1))
+            .tint(.green)
+            .accessibilityLabel(
+              "Received \(Money.string(cents: received)) of \(Money.string(cents: row.expectedAmount)) expected")
+        }
+        .padding(.vertical, 4)
+      }
+      Section("Schedule") {
+        HStack {
+          Label("Expected", systemImage: "calendar")
+          Spacer()
+          // No fallback date (cubic PR #12): nil means any time this
+          // month — showing the 1st would invent a payday.
+          Text(
+            row.expectedDate.map {
+              $0.formatted(.dateTime.month(.abbreviated).day())
+            } ?? "Any time this month"
+          )
+          .foregroundStyle(.secondary)
+        }
+        Toggle("Hold for next month", isOn: Binding(
+          get: { row.heldForNextMonth },
+          set: { store.setHeldForNextMonth(id: row.id, held: $0) }
+        ))
+        // No next-month promise (cubic PR #12): holding only excludes the
+        // row from this month — cross-month pickup is plan 10's lane.
+        Text("Held paychecks are excluded from this month's budget.")
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      }
+      Section("Activity This Month") {
+        HStack {
+          // Held rows are not planned this month (cubic PR #12): label
+          // the expectation accordingly instead of double-counting intent.
+          Label(
+            row.heldForNextMonth ? "Held for Next Month" : "Planned This Month",
+            systemImage: "doc.plaintext")
+          Spacer()
+          Text(Money.string(cents: row.expectedAmount))
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+        }
+        .accessibilityLabel(
+          "\(row.heldForNextMonth ? "Held for next month" : "Planned this month"), \(Money.string(cents: row.expectedAmount))")
+        ForEach(store.incomeTransactions(for: row)) { tx in
+          HStack {
+            VStack(alignment: .leading, spacing: 1) {
+              Text(tx.payee)
+                .font(.subheadline)
+              Text(tx.date.formatted(.dateTime.month(.abbreviated).day()))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            }
+            Spacer()
+            Text("+\(Money.string(cents: tx.amountCents))")
+              .font(.subheadline)
+              .monospacedDigit()
+              .foregroundStyle(.green)
+          }
+          .accessibilityLabel("\(tx.payee), received \(Money.string(cents: tx.amountCents))")
+        }
+      }
+      Section {
+        HStack {
+          Text("Left to receive")
+            .font(.subheadline.bold())
+          Spacer()
+          Text(Money.string(cents: remaining))
+            .font(.subheadline.bold())
+            .monospacedDigit()
+            .foregroundStyle(remaining < 0 ? .red : .primary)
+        }
+        .accessibilityLabel("Left to receive, \(Money.string(cents: remaining))")
       }
     }
   }

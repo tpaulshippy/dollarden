@@ -48,17 +48,45 @@ public final class BudgetStore: ObservableObject {
     self.transactions = []
     self.tombstones = [:]
     self.expungedUnassignedCents = 0
+    self.expectations = []
     load()
     loadPayeeLedger()
     loadAccountLedger()
     if synthesizeMissingPayees() { persistSnapshot() }
+    if migrateLegacyIncome() { persistSnapshot() }
   }
 
   // MARK: - Mutations (offline-first: persist + enqueue)
 
   public func setPlannedIncome(_ cents: Int) {
     month.plannedIncome = cents
-    save(enqueue: .income(cents))
+    var writes: [(change: OutboxChange, monthKey: String)] = [(.income(cents), month.monthKey)]
+    // Scalar months graduate to line items (plan 05): with no foreign live
+    // rows the scalar becomes/updates the ONE canonical paycheck row
+    // (deterministic id per month, so divergent offline scalars converge
+    // LWW), announced alongside the scalar. Live line items own the number
+    // — reconcile instead of overwriting them.
+    let hasForeignLive = liveExpectations.contains(where: { $0.id != canonicalExpectationID })
+    if !hasForeignLive {
+      if cents > 0 {
+        if upsertCanonicalExpectation(amount: cents, clock: Date()),
+          let row = expectations.first(where: { $0.id == canonicalExpectationID })
+        {
+          writes.append((.incomeExpectation(row), month.monthKey))
+        }
+      } else if let idx = expectations.firstIndex(where: {
+        $0.id == canonicalExpectationID && !$0.tombstone
+      }) {
+        // Clearing the scalar clears a lone canonical row (never touches
+        // foreign rows, never resurrects other tombstones).
+        expectations[idx].tombstone = true
+        expectations[idx].updatedAt = max(Date(), expectations[idx].updatedAt.addingTimeInterval(0.001))
+        writes.append((.incomeExpectation(expectations[idx]), month.monthKey))
+      }
+    }
+    reconcileDerivedIncome()
+    outbox.append(contentsOf: writes)
+    persistSnapshot()
   }
 
   public func setPlanned(categoryID: UUID, cents: Int) {
@@ -1083,6 +1111,326 @@ public final class BudgetStore: ObservableObject {
     try saveAccountLedgerThrowing()
   }
 
+  // MARK: - Planned income (plan 05)
+
+  /// Expected-paycheck rows for this month (tombstoned rows included;
+  /// `liveExpectations` is the UI working set).
+  @Published public private(set) var expectations: [IncomeExpectation] = []
+
+  /// Live (non-deleted) expectations, in creation order.
+  public var liveExpectations: [IncomeExpectation] {
+    expectations.filter(\.isAlive)
+  }
+
+  /// Derived planned income (plan 05 §3.3): live non-held expected sum once
+  /// any row exists (scalar path otherwise — see `reconcileDerivedIncome`).
+  public var effectivePlannedIncome: Int {
+    liveExpectations.filter { !$0.heldForNextMonth }.reduce(0) { $0 + $1.expectedAmount }
+  }
+
+  /// Whether an income category already backs a live expectation (cubic
+  /// PR #12: one category per row — each row sums its category). Powers the
+  /// Add sheet's occupied hint.
+  public func expectationExists(forCategory categoryID: UUID) -> Bool {
+    liveExpectations.contains(where: { $0.incomeCategoryID == categoryID })
+  }
+
+  /// Live held sum: excluded from this month's derived income, surfaced for
+  /// next month's pickup (cross-month carry is plan 10's lane).
+  public var heldForNextMonthTotal: Int {
+    liveExpectations.filter(\.heldForNextMonth).reduce(0) { $0 + $1.expectedAmount }
+  }
+
+  /// Zero-based answer off the (scalar-synced) month: income − assigned.
+  public var leftToBudget: Int { EnvelopeMath.leftToAssign(month) }
+
+  /// Actuals for one expectation (plan row excluded — this is the register
+  /// side of the paycheck detail): alive, non-baseline, non-transfer rows
+  /// in the linked category, newest first. Upstream `sum-amount` semantics:
+  /// income arrives as positive amounts in income categories.
+  public func incomeTransactions(for expectation: IncomeExpectation) -> [BudgetTransaction] {
+    transactions.filter {
+      $0.categoryID == expectation.incomeCategoryID && $0.deletedAt == nil
+        && !$0.isOpeningBalance && $0.transferID == nil
+    }.sorted(by: { $0.date > $1.date })
+  }
+
+  /// Derived received (never stored): sum of month transactions in the
+  /// linked income category. Missing/trashed actuals read as 0, so a missed
+  /// paycheck is visible (expected ≠ received).
+  public func receivedAmount(for expectation: IncomeExpectation) -> Int {
+    transactions.filter {
+      $0.categoryID == expectation.incomeCategoryID && $0.deletedAt == nil
+        && !$0.isOpeningBalance && $0.transferID == nil
+    }.reduce(0) { $0 + $1.amountCents }
+  }
+
+  /// Derived remaining (never stored): expected − received.
+  public func remainingAmount(for expectation: IncomeExpectation) -> Int {
+    expectation.expectedAmount - receivedAmount(for: expectation)
+  }
+
+  /// Scalar's canonical row id (plan 05 §4): deterministic per month so
+  /// every offline device synthesizes the SAME row and LWW converges
+  /// divergent scalars without traffic.
+  private var canonicalExpectationID: UUID {
+    DeterministicID.uuid(domain: "income-expectation", key: month.monthKey)
+  }
+
+  /// First category of an "Income"-named group, else `nil` (cubic PR #12:
+  /// no fallback to arbitrary expense categories — a paycheck linked to
+  /// Groceries would count grocery activity as income received).
+  private func defaultIncomeCategoryID() -> UUID? {
+    month.groups.first(where: { CategoryGroup.isIncomeGroupName($0.name) })?
+      .categories.first?.id
+  }
+
+  /// Whether the category lives in an income group. Expectations may only
+  /// link income categories (cubic PR #12) — otherwise spending activity
+  /// would read as income received.
+  private func isIncomeCategory(id: UUID) -> Bool {
+    month.groups.contains(where: { group in
+      CategoryGroup.isIncomeGroupName(group.name)
+        && group.categories.contains(where: { $0.id == id })
+    })
+  }
+
+  private func validatedExpectation(
+    name: String, incomeCategoryID: UUID, expectedAmount: Int,
+    excluding ignoredID: UUID? = nil
+  ) -> (name: String, incomeCategoryID: UUID, expectedAmount: Int)? {
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, expectedAmount > 0,
+      isIncomeCategory(id: incomeCategoryID)
+    else { return nil }
+    // One category backs at most one live expectation (cubic PR #12): each
+    // row sums its category, so a shared category would show one deposit as
+    // received on every paycheck linked to it.
+    let clash = liveExpectations.contains(where: {
+      $0.id != ignoredID && $0.incomeCategoryID == incomeCategoryID
+    })
+    guard !clash else { return nil }
+    return (trimmed, incomeCategoryID, expectedAmount)
+  }
+
+  /// Clamp an expected date into the owning month (cubic PR #12): out-of-month
+  /// dates degrade to `nil` (any time this month) instead of lying on a
+  /// month-scoped row. Remote rows bypass this (their month scope already
+  /// matched); the sheet constrains its picker to the same range.
+  private func clampedExpectedDate(_ date: Date?) -> Date? {
+    guard let date else { return nil }
+    return Self.monthRange(monthKey: month.monthKey)?.contains(date) == true ? date : nil
+  }
+
+  /// ClosedRange of days in "2026-12" (`nil` for malformed keys).
+  private static func monthRange(monthKey: String) -> ClosedRange<Date>? {
+    let parts = monthKey.split(separator: "-").compactMap { Int($0) }
+    guard parts.count == 2 else { return nil }
+    var comps = DateComponents()
+    comps.year = parts[0]
+    comps.month = parts[1]
+    comps.day = 1
+    let calendar = Calendar.current
+    guard let start = calendar.date(from: comps),
+      let next = calendar.date(byAdding: .month, value: 1, to: start)
+    else { return nil }
+    return start...(next.addingTimeInterval(-1))
+  }
+
+  /// Create an expected-paycheck line item. Returns `nil` (no-op) for blank
+  /// names, non-positive amounts, non-income or unknown categories, and
+  /// categories already backing another live expectation (1:1 — each row
+  /// sums its category).
+  ///
+  /// First-row scalar preservation (cubic PR #12): when the month still
+  /// carries a legacy scalar (no rows at all) and a valid income category
+  /// just became available, the scalar migrates to the canonical row
+  /// alongside the new one — unless the new row already covers it (same
+  /// amount, or same category, where the explicit new input wins and the
+  /// canonical id is absorbed instead of duplicated).
+  @discardableResult
+  public func addIncomeExpectation(
+    name: String, incomeCategoryID: UUID, expectedAmount: Int,
+    expectedDate: Date? = nil, scheduleID: UUID? = nil
+  ) -> UUID? {
+    guard
+      let valid = validatedExpectation(
+        name: name, incomeCategoryID: incomeCategoryID, expectedAmount: expectedAmount)
+    else { return nil }
+    var writes: [(change: OutboxChange, monthKey: String)] = []
+    let legacyScalar = expectations.isEmpty ? month.plannedIncome : 0
+    let rowID: UUID
+    if legacyScalar > 0, valid.expectedAmount == legacyScalar {
+      // The new row IS the scalar, user-named: absorb the canonical id.
+      rowID = canonicalExpectationID
+    } else {
+      if legacyScalar > 0,
+        upsertCanonicalExpectation(amount: legacyScalar, clock: Date()),
+        let canonical = expectations.first(where: { $0.id == canonicalExpectationID })
+      {
+        if canonical.incomeCategoryID == valid.incomeCategoryID {
+          // Same category: the explicit new input wins — absorb the id
+          // instead of stacking a duplicate link.
+          rowID = canonicalExpectationID
+          expectations.removeAll(where: { $0.id == canonicalExpectationID })
+        } else {
+          writes.append((.incomeExpectation(canonical), month.monthKey))
+          rowID = UUID()
+        }
+      } else {
+        rowID = UUID()
+      }
+    }
+    let row = IncomeExpectation(
+      id: rowID, incomeCategoryID: valid.incomeCategoryID,
+      monthKey: month.monthKey, name: valid.name,
+      expectedAmount: valid.expectedAmount,
+      expectedDate: clampedExpectedDate(expectedDate), scheduleID: scheduleID)
+    if let idx = expectations.firstIndex(where: { $0.id == row.id }) {
+      expectations[idx] = row
+    } else {
+      expectations.append(row)
+    }
+    writes.append((.incomeExpectation(row), month.monthKey))
+    reconcileDerivedIncome()
+    outbox.append(contentsOf: writes)
+    persistSnapshot()
+    return row.id
+  }
+
+  /// Replace an expectation wholesale (name/amount/date/hold/category).
+  /// Unknown ids and invalid rows (blank name, non-positive amount, unknown
+  /// or non-income category, category backing another live row) are a no-op
+  /// — nothing enqueued. `monthKey` and the tombstone are immutable here
+  /// (rows never move months; delete owns the tombstone). Out-of-month dates
+  /// clamp to `nil`. Bumps `updatedAt` monotonically so the edit wins LWW.
+  public func updateIncomeExpectation(_ row: IncomeExpectation) {
+    guard let idx = expectations.firstIndex(where: { $0.id == row.id }) else { return }
+    guard
+      let valid = validatedExpectation(
+        name: row.name, incomeCategoryID: row.incomeCategoryID,
+        expectedAmount: row.expectedAmount, excluding: row.id)
+    else { return }
+    var next = row
+    next.monthKey = expectations[idx].monthKey
+    next.tombstone = expectations[idx].tombstone
+    next.name = valid.name
+    next.incomeCategoryID = valid.incomeCategoryID
+    next.expectedAmount = valid.expectedAmount
+    next.expectedDate = clampedExpectedDate(row.expectedDate)
+    next.updatedAt = max(Date(), expectations[idx].updatedAt.addingTimeInterval(0.001))
+    expectations[idx] = next
+    reconcileDerivedIncome()
+    outbox.append(.incomeExpectation(next), monthKey: month.monthKey)
+    persistSnapshot()
+  }
+
+  /// Soft-delete an expectation (tombstone rides in-row). Unknown ids and
+  /// already-deleted rows are a no-op.
+  public func deleteIncomeExpectation(id: UUID) {
+    guard let idx = expectations.firstIndex(where: { $0.id == id && !$0.tombstone })
+    else { return }
+    expectations[idx].tombstone = true
+    expectations[idx].updatedAt = max(Date(), expectations[idx].updatedAt.addingTimeInterval(0.001))
+    reconcileDerivedIncome()
+    outbox.append(.incomeExpectation(expectations[idx]), monthKey: month.monthKey)
+    persistSnapshot()
+  }
+
+  /// Hold (or unhold) one item for next month. Unknown ids are a no-op.
+  public func setHeldForNextMonth(id: UUID, held: Bool) {
+    guard let idx = expectations.firstIndex(where: { $0.id == id && !$0.tombstone })
+    else { return }
+    guard expectations[idx].heldForNextMonth != held else { return }
+    var next = expectations[idx]
+    next.heldForNextMonth = held
+    updateIncomeExpectation(next)
+  }
+
+  /// Find-or-create an income category for the Add sheet (plan 05 UI):
+  /// reuses a same-named (case-insensitive) category in the "Income" group,
+  /// else creates the group and/or category. Month-snapshot mutation only
+  /// (no outbox — group/category sync is a follow-up; the expectation
+  /// envelope carries everything peers need for math).
+  @discardableResult
+  public func ensureIncomeCategory(named name: String) -> UUID? {
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if let group = month.groups.first(where: {
+      CategoryGroup.isIncomeGroupName($0.name)
+    }), let cat = group.categories.first(where: {
+      $0.name.localizedCaseInsensitiveCompare(trimmed) == .orderedSame
+    }) {
+      return cat.id
+    }
+    if let gi = month.groups.firstIndex(where: {
+      CategoryGroup.isIncomeGroupName($0.name)
+    }) {
+      let cat = BudgetCategory(name: trimmed)
+      month.groups[gi].categories.append(cat)
+      persistSnapshot()
+      return cat.id
+    }
+    var group = CategoryGroup(name: "Income")
+    let cat = BudgetCategory(name: trimmed)
+    group.categories.append(cat)
+    month.groups.insert(group, at: 0)
+    persistSnapshot()
+    return cat.id
+  }
+
+  /// Create-or-update the scalar's canonical row. Returns whether state
+  /// mutated (caller enqueues on true). `clock` is the LWW stamp: `.distantPast`
+  /// for load-time migration (any real edit wins), wall-clock for user intent.
+  @discardableResult
+  private func upsertCanonicalExpectation(amount: Int, clock: Date) -> Bool {
+    guard amount > 0 else { return false }
+    if let idx = expectations.firstIndex(where: { $0.id == canonicalExpectationID }) {
+      let storedValid = findCategory(id: expectations[idx].incomeCategoryID) != nil
+      let catID =
+        storedValid
+        ? expectations[idx].incomeCategoryID : defaultIncomeCategoryID()
+      guard let catID else { return false }
+      guard expectations[idx].tombstone || expectations[idx].expectedAmount != amount
+        || expectations[idx].incomeCategoryID != catID
+      else { return false }
+      expectations[idx].tombstone = false
+      expectations[idx].expectedAmount = amount
+      expectations[idx].incomeCategoryID = catID
+      expectations[idx].updatedAt = max(clock, expectations[idx].updatedAt.addingTimeInterval(0.001))
+      return true
+    }
+    guard let catID = defaultIncomeCategoryID() else { return false }
+    expectations.append(
+      IncomeExpectation(
+        id: canonicalExpectationID, incomeCategoryID: catID,
+        monthKey: month.monthKey, name: "Paycheck", expectedAmount: amount,
+        updatedAt: clock))
+    return true
+  }
+
+  /// Derived scalar (plan 05 §3.3): once expectation rows exist, `plannedIncome`
+  /// is their live non-held sum (held rides next month). Legacy months with
+  /// no rows keep the scalar path untouched.
+  private func reconcileDerivedIncome() {
+    guard !expectations.isEmpty else { return }
+    month.plannedIncome = effectivePlannedIncome
+  }
+
+  /// Legacy scalar migration (plan 05 phase 1): months whose income lives
+  /// only in `plannedIncome` get one synthesized "Paycheck" row (canonical
+  /// deterministic id) so derived math equals the scalar. Silent (no outbox):
+  /// every device derives the same row locally; user edits announce via the
+  /// normal upsert path. Tombstoned rows suppress re-synthesis (delete wins).
+  /// Returns whether state mutated.
+  private func migrateLegacyIncome() -> Bool {
+    guard expectations.isEmpty, month.plannedIncome != 0 else { return false }
+    guard upsertCanonicalExpectation(amount: month.plannedIncome, clock: .distantPast)
+    else { return false }
+    reconcileDerivedIncome()
+    return true
+  }
+
   // MARK: - Remote apply (v2 blind sync: no outbox append)
 
   /// Apply a change received from the blind relay WITHOUT re-enqueueing it
@@ -1142,6 +1490,9 @@ public final class BudgetStore: ObservableObject {
     switch change {
     case .income(let cents):
       month.plannedIncome = cents
+      // Derived wins when rows exist (a legacy scalar must not clobber
+      // line items); pure-scalar months keep the absolute set.
+      reconcileDerivedIncome()
       return true
     case .plan(let categoryID, let cents):
       guard findCategory(id: categoryID) != nil else { return false }
@@ -1227,6 +1578,26 @@ public final class BudgetStore: ObservableObject {
       let mutated = applyAccountInMemory(row)
       if mutated { saveAccountLedger() }
       return mutated
+    case .incomeExpectation(let row):
+      // Month-scoped LWW upsert (plan 05 §3.2): a strictly newer row wins
+      // (ties keep the stored row, so re-delivery is a no-op); the tombstone
+      // rides in-row, so delete-vs-edit converges on the newest clock and a
+      // newer edit resurrects. Malformed rows (blank name, non-positive
+      // amount — cubic PR #12) never materialize, while dangling categories
+      // stay tolerated (received sums transactions, not the category row).
+      // Scalar follows derived.
+      guard row.monthKey == month.monthKey else { return false }
+      guard !row.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+        row.expectedAmount > 0
+      else { return false }
+      if let idx = expectations.firstIndex(where: { $0.id == row.id }) {
+        guard row.updatedAt > expectations[idx].updatedAt else { return false }
+        expectations[idx] = row
+      } else {
+        expectations.append(row)
+      }
+      reconcileDerivedIncome()
+      return true
     }
   }
 
@@ -1245,7 +1616,8 @@ public final class BudgetStore: ObservableObject {
     let data = try JSONEncoder().encode(
       Snapshot(
         month: month, transactions: transactions, tombstones: tombstones,
-        expungedUnassignedCents: expungedUnassignedCents))
+        expungedUnassignedCents: expungedUnassignedCents,
+        expectations: expectations))
     try data.write(to: fileURL, options: .atomic)
   }
 
@@ -1256,19 +1628,23 @@ public final class BudgetStore: ObservableObject {
     var tombstones: [UUID: Date]
     /// Added in plan 02; missing in older files → 0 (nothing expunged yet).
     var expungedUnassignedCents: Int
+    /// Added in plan 05; missing in older files → [] (migration synthesizes).
+    var expectations: [IncomeExpectation]
 
     init(
       month: BudgetMonth, transactions: [BudgetTransaction],
-      tombstones: [UUID: Date] = [:], expungedUnassignedCents: Int = 0
+      tombstones: [UUID: Date] = [:], expungedUnassignedCents: Int = 0,
+      expectations: [IncomeExpectation] = []
     ) {
       self.month = month
       self.transactions = transactions
       self.tombstones = tombstones
       self.expungedUnassignedCents = expungedUnassignedCents
+      self.expectations = expectations
     }
 
     private enum CodingKeys: String, CodingKey {
-      case month, transactions, tombstones, expungedUnassignedCents
+      case month, transactions, tombstones, expungedUnassignedCents, expectations
     }
 
     init(from decoder: Decoder) throws {
@@ -1278,6 +1654,8 @@ public final class BudgetStore: ObservableObject {
       tombstones = try c.decodeIfPresent([UUID: Date].self, forKey: .tombstones) ?? [:]
       expungedUnassignedCents =
         try c.decodeIfPresent(Int.self, forKey: .expungedUnassignedCents) ?? 0
+      expectations =
+        try c.decodeIfPresent([IncomeExpectation].self, forKey: .expectations) ?? []
     }
   }
 
@@ -1297,6 +1675,7 @@ public final class BudgetStore: ObservableObject {
       transactions = snapshot.transactions
       tombstones = snapshot.tombstones
       expungedUnassignedCents = snapshot.expungedUnassignedCents
+      expectations = snapshot.expectations
     } catch {
       // Preserve the corrupt file for forensics; the next successful save
       // replaces only the live file, never the `.corrupt-*` copy.
@@ -1337,6 +1716,15 @@ public enum SyncEntity {
   public static let payeeAlias = "payee-alias"
   /// Manual account rows (plan 04). Household-scoped (monthKey nil).
   public static let account = "account"
+  /// Planned-income rows (plan 05). Month-scoped like transactions.
+  public static let incomeExpectation = "income-expectation"
+
+  /// Month-scoped entities (plan 07 + plan 05): default to the current-month
+  /// store routing (and the off-month deferred queue) with no registration
+  /// needed. Household entities route only through registered appliers.
+  public static func isMonthScoped(_ entity: String) -> Bool {
+    entity == transaction || entity == budget || entity == incomeExpectation
+  }
   /// Legacy marker: v1 payloads predate entities, so the engine derives the
   /// entity from the change instead (see `entity(for:)`).
   public static let legacyOutbox = "outbox"
@@ -1353,6 +1741,8 @@ public enum SyncEntity {
       return payeeAlias
     case .account:
       return account
+    case .incomeExpectation:
+      return incomeExpectation
     }
   }
 }
@@ -1500,6 +1890,10 @@ public enum OutboxChange: Codable, Equatable {
   /// Manual account row upsert (plan 04): close/reopen/delete are field
   /// edits on this same envelope. Household-scoped (monthKey nil).
   case account(Account)
+  /// Planned-income row upsert (plan 05): create/update/delete/hold are
+  /// field edits on this same envelope; the tombstone rides in-row, LWW on
+  /// the row's `updatedAt`. Month-scoped (monthKey = owning month).
+  case incomeExpectation(IncomeExpectation)
 }
 
 /// V1 outbox file shape (pre-plan-07): month scope + change + optional stable

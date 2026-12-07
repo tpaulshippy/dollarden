@@ -28,6 +28,22 @@ public struct CategoryGroup: Codable, Equatable, Identifiable {
     self.name = name
     self.categories = categories
   }
+
+  /// Upstream has exactly one income group by convention ("Only one income
+  /// group can ever exist"); iOS has no group management (groups are
+  /// web-owned), so the convention here is name-based (case-insensitive).
+  /// Income activity is money IN (received), never spending: envelope math
+  /// excludes these groups from `totalSpent`/`overspentCategories`, and the
+  /// Budget tab renders received wording for them.
+  public var isIncomeGroup: Bool { Self.isIncomeGroupName(name) }
+
+  /// Shared income-group predicate (cubic PR #12): every path — math,
+  /// migration, selection, validation — trims and folds case identically,
+  /// so a legacy `"  Income "` group never leaks into expense handling.
+  public static func isIncomeGroupName(_ name: String) -> Bool {
+    name.trimmingCharacters(in: .whitespacesAndNewlines)
+      .localizedCaseInsensitiveCompare("Income") == .orderedSame
+  }
 }
 
 public struct BudgetCategory: Codable, Equatable, Identifiable {
@@ -231,6 +247,63 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
 public enum AliasMatch: String, Codable {
   case exact
   case contains
+}
+
+/// Planned income line items (plan 05): expected paychecks. One row names
+/// an expected amount (and optional date) against a category in the income
+/// group; actuals are ordinary month transactions in that category, so
+/// `received`/`remaining` derive without new transaction machinery.
+///
+/// Sync: month-scoped `income-expectation` envelopes, LWW on `updatedAt`,
+/// soft delete rides in-row (`tombstone`). Legacy scalar months synthesize
+/// exactly one canonical row (deterministic id per month) so math is
+/// unchanged and offline devices converge without traffic.
+public struct IncomeExpectation: Codable, Equatable, Identifiable {
+  public let id: UUID
+  /// Category in the income group whose transactions count as received.
+  public var incomeCategoryID: UUID
+  /// Owning month ("2026-12"). Rows never move months; off-month payloads
+  /// defer through the engine's queue like transactions.
+  public var monthKey: String
+  /// Display name ("paycheck"). Trimmed, non-blank (store validates).
+  public var name: String
+  /// Cents expected this month. Positive (store validates).
+  public var expectedAmount: Int
+  /// Expected pay date; `nil` = any time this month.
+  public var expectedDate: Date?
+  /// Forward link to the schedule this was created from (plan 05 §6 locks
+  /// the link; schedule-driven auto-post is a follow-up — no schedule
+  /// machinery exists yet, so nothing reads this today).
+  public var scheduleID: UUID?
+  /// Held for next month (mirrors upstream `buffered`): excluded from this
+  /// month's derived income, surfaced via `heldForNextMonthTotal` for the
+  /// next month's pickup (cross-month carry is plan 10's lane).
+  public var heldForNextMonth: Bool
+  /// Soft delete. Rows persist (tombstoned) so deletes converge and
+  /// migration never re-synthesizes a deleted canonical row.
+  public var tombstone: Bool
+  /// LWW clock. Synthesized rows stamp `.distantPast` so any real edit wins.
+  public var updatedAt: Date
+
+  public init(
+    id: UUID = UUID(), incomeCategoryID: UUID, monthKey: String, name: String,
+    expectedAmount: Int, expectedDate: Date? = nil, scheduleID: UUID? = nil,
+    heldForNextMonth: Bool = false, tombstone: Bool = false,
+    updatedAt: Date = Date()
+  ) {
+    self.id = id
+    self.incomeCategoryID = incomeCategoryID
+    self.monthKey = monthKey
+    self.name = name
+    self.expectedAmount = expectedAmount
+    self.expectedDate = expectedDate
+    self.scheduleID = scheduleID
+    self.heldForNextMonth = heldForNextMonth
+    self.tombstone = tombstone
+    self.updatedAt = updatedAt
+  }
+
+  public var isAlive: Bool { !tombstone }
 }
 
 public struct Payee: Codable, Equatable, Identifiable {
@@ -464,7 +537,10 @@ public enum EnvelopeMath {
   }
 
   public static func totalSpent(_ month: BudgetMonth) -> Int {
-    month.groups.flatMap(\.categories).reduce(0) { $0 + $1.spent }
+    // Income groups excluded (plan 05): their activity is money IN
+    // (received), never spending — counting it here would inflate Spent and
+    // flag every paycheck as overspent.
+    month.groups.filter { !$0.isIncomeGroup }.flatMap(\.categories).reduce(0) { $0 + $1.spent }
   }
 
   /// Total spent including unassigned (uncategorized) transactions.
@@ -492,7 +568,9 @@ public enum EnvelopeMath {
   }
 
   public static func overspentCategories(_ month: BudgetMonth) -> [BudgetCategory] {
-    month.groups.flatMap(\.categories).filter(\.isOverspent)
+    // Income groups excluded (plan 05): over-receiving is good news (shown
+    // as negative remaining on the paycheck row), never a cover warning.
+    month.groups.filter { !$0.isIncomeGroup }.flatMap(\.categories).filter(\.isOverspent)
   }
 }
 
