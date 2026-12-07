@@ -44,10 +44,10 @@ export const VERSION = '0.1.0';
 const MAX_BODY_BYTES = 20 * 1024 * 1024;
 const MAX_JSON_BYTES = 1024 * 1024;
 
-// v2 envelope body cap (1 MiB, byte-based): PUT/DELETE reject a larger
+// v2 envelope body cap (1 MiB, byte-based): PUT rejects a larger
 // declared Content-Length BEFORE authenticateDevice reads the body, then
-// re-check the actual byte length after reading (a lying header must not
-// slip a huge body through).
+// re-checks the actual byte length after reading (a lying header must not
+// slip a huge body through). DELETE is gone (410) and reads no body.
 const E2E_MAX_BODY_BYTES = 1_048_576;
 // D1 batch chunk size for v2 envelope upserts (matches sync.js).
 const E2E_UPSERT_CHUNK = 100;
@@ -1068,10 +1068,7 @@ async function handleE2EPut(req, env, hash) {
   return ok({ stored });
 }
 
-async function handleE2EDelete(req, env, hash) {
-  void req;
-  void env;
-  void hash;
+async function handleE2EDelete() {
   // Removed: a one-call bucket wipe authenticated only as "any enrolled
   // device" let any enrolled device (enrollment is open) wipe any household
   // whose 64-hex hash it knew. Wipe via per-envelope tombstones instead:
@@ -1229,7 +1226,7 @@ export async function handleRequest(req, env) {
       try {
         if (method === 'GET') return withCors(await handleE2EGet(req, env, hash));
         if (method === 'PUT') return withCors(await handleE2EPut(req, env, hash));
-        return withCors(await handleE2EDelete(req, env, hash));
+        return withCors(await handleE2EDelete());
       } catch (e) {
         console.log('Unhandled worker error', e);
         return withCors(json({ status: 'error', reason: 'internal-error' }, 500));

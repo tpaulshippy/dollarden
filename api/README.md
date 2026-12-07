@@ -157,7 +157,7 @@ wrangler secret put JWT_SECRET
 ```bash
 cd api
 
-# Unit + round-trip tests (zero deps, node >= 22): 144 tests, exit 0
+# Unit + round-trip tests (zero deps, node >= 22): 147 tests, exit 0
 node --test test/*.test.js
 
 # Wire-compat against the real @actual-app/crdt protobuf implementation
@@ -248,7 +248,10 @@ are open (the 64-hex household hash is the capability); PUT writes require an
 Ed25519 device signature (`x-device-id` / `x-device-ts` unix millis /
 `x-device-sig` over `METHOD\npath+query\nts\nhex(SHA256(body))`, 5-min skew,
 strictly increasing per-device ts as a replay guard; the stored ts is never
-capped so a consumed ts can never be replayed). There is no one-call bucket
+capped so a consumed ts can never be replayed). Reads are open and so are
+writes in practice: enrollment is open, so any enrolled device that learns
+a household hash can write that household (hash disclosure = write access).
+There is no one-call bucket
 wipe: `DELETE /v2/sync/:hash` is gone (`410 gone-tombstone-via-put`) because
 it let any enrolled device wipe any known household; delete per envelope
 with `PUT [{...deleted:true}]` instead. All

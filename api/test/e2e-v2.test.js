@@ -284,37 +284,43 @@ describe('v2 blind E2E sync + device enrollment', () => {
     // ts up to +5min is within the skew window: accepted ...
     const skew = 240_000; // 4min: inside the 5min window with margin for elapsed time
     const futureTs = String(Date.now() + skew);
+    const firstBody = JSON.stringify([makeEnvelope()]);
     const first = await signedRequestWithTs(
-      env, 'PUT', `/v2/sync/${HASH_A}`, device, futureTs, JSON.stringify([makeEnvelope()]),
+      env, 'PUT', `/v2/sync/${HASH_A}`, device, futureTs, firstBody,
     );
     assert.equal(first.status, 200);
 
     // ... and the stored high-water mark IS the presented ts (uncapped), so
-    // the exact same signed request cannot be replayed.
+    // the exact same signed request cannot be replayed (Ed25519 is
+    // deterministic, so re-signing identical bytes yields identical headers).
     const row = env.DB.prepare(
       'SELECT last_seen_ts FROM devices WHERE device_id = ?',
     ).bind(device.deviceId).first();
     assert.equal(row.last_seen_ts, Number(futureTs));
 
-    const replayBody = JSON.stringify([makeEnvelope()]);
+    const identicalReplay = await signedRequestWithTs(
+      env, 'PUT', `/v2/sync/${HASH_A}`, device, futureTs, firstBody,
+    );
+    assert.equal(identicalReplay.status, 401);
+
+    // A different body reusing the consumed ts 401s too (ts guard, not sig).
     const replay = await signedRequestWithTs(
-      env, 'PUT', `/v2/sync/${HASH_A}`, device, futureTs, replayBody,
+      env, 'PUT', `/v2/sync/${HASH_A}`, device, futureTs, JSON.stringify([makeEnvelope()]),
     );
     assert.equal(replay.status, 401);
 
     // After the clock corrects backward, a fresh true-time ts falls below the
     // stored future mark and 401s (stranded at most the skew window until the
     // clock passes the mark). The client retries with a fresh increasing ts.
+    // Unconditional: futureTs is now+240s, so a present-millis ts is below it
+    // (assert the precondition so a clock jump can never silently vacate this).
     const correctedTs = String(Date.now());
-    // Guard against a flaky boundary when the test clock ticked past the
-    // stored mark: only assert stranded when still below it.
-    if (Number(correctedTs) <= row.last_seen_ts) {
-      const corrected = await signedRequestWithTs(
-        env, 'PUT', `/v2/sync/${HASH_A}`, device,
-        correctedTs, JSON.stringify([makeEnvelope()]),
-      );
-      assert.equal(corrected.status, 401);
-    }
+    assert.ok(Number(correctedTs) <= row.last_seen_ts);
+    const corrected = await signedRequestWithTs(
+      env, 'PUT', `/v2/sync/${HASH_A}`, device,
+      correctedTs, JSON.stringify([makeEnvelope()]),
+    );
+    assert.equal(corrected.status, 401);
   });
 
   it('same-ts replay: second write gets 401, fresh ts succeeds', async () => {
@@ -616,6 +622,32 @@ describe('v2 blind E2E sync + device enrollment', () => {
     // which the LWW guard scopes per id and keeps auditable.
     const after = await handleRequest(new Request(url(`/v2/sync/${HASH_A}`)), env);
     assert.equal((await after.json()).data.envelopes.length, 1);
+  });
+
+  it('tombstone via PUT: newer deleted:true wins, older loses (LWW)', async () => {
+    const env = makeEnv();
+    const device = makeDevice();
+    assert.equal((await enroll(env, device)).status, 201);
+    const id = crypto.randomUUID();
+    const live = makeEnvelope({ id, updatedAt: '2026-01-01T00:00:00.000Z' });
+    assert.equal(
+      (await signedRequest(env, 'PUT', `/v2/sync/${HASH_A}`, device, JSON.stringify([live]))).status,
+      200,
+    );
+    // Older-timestamp tombstone loses under LWW: envelope stays live.
+    const staleTomb = { ...live, updatedAt: '2025-12-31T00:00:00.000Z', deleted: true };
+    const stale = await signedRequest(env, 'PUT', `/v2/sync/${HASH_A}`, device, JSON.stringify([staleTomb]));
+    assert.equal(stale.status, 200);
+    assert.deepEqual((await stale.json()).data.stored, []);
+    // Newer-timestamp tombstone wins: GET returns it with deleted:true.
+    const tomb = { ...live, updatedAt: '2026-02-01T00:00:00.000Z', deleted: true };
+    const res = await signedRequest(env, 'PUT', `/v2/sync/${HASH_A}`, device, JSON.stringify([tomb]));
+    assert.equal(res.status, 200);
+    assert.deepEqual((await res.json()).data.stored, [id]);
+    const get = await handleRequest(new Request(url(`/v2/sync/${HASH_A}`)), env);
+    const envelopes = (await get.json()).data.envelopes;
+    assert.equal(envelopes.length, 1);
+    assert.equal(envelopes[0].deleted, true);
   });
 
   it('oversized v2 body is 413 before auth reads it', async () => {
