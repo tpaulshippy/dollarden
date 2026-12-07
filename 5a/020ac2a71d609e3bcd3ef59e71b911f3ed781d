@@ -1,0 +1,50 @@
+.gitignore
+  h_6bbd00fe0a456a 129-134
+assets/brand/dollarden-icon-1024.svg
+  h_6bbd00fe0a456a 1-11
+packages/component-library/src/icons/logo/Logo.tsx
+  h_6bbd00fe0a456a 24-88
+packages/component-library/src/icons/logo/dollarden-logo.svg
+  h_6bbd00fe0a456a 1-8
+packages/component-library/src/icons/logo/index.ts
+  h_6bbd00fe0a456a 1
+packages/desktop-client/src/components/common/Modal.tsx
+  h_6bbd00fe0a456a 20,531
+packages/desktop-client/src/components/manager/WelcomeScreen.tsx
+  h_6bbd00fe0a456a 6,74
+packages/desktop-client/src/components/mobile/budget/BudgetPage.tsx
+  h_6bbd00fe0a456a 15,559
+packages/desktop-client/src/components/sidebar/redesign/SidebarHeader.tsx
+  h_6bbd00fe0a456a 6,70
+plans/07-generic-entity-sync.md
+  h_6bbd00fe0a456a 1-119
+plans/08-transaction-lifecycle.md
+  h_6bbd00fe0a456a 1-112
+plans/09-query-engine.md
+  h_6bbd00fe0a456a 1-112
+plans/10-month-history.md
+  h_6bbd00fe0a456a 1-115
+plans/11-budget-tab.md
+  h_6bbd00fe0a456a 1-95
+plans/12-transactions-tab.md
+  h_6bbd00fe0a456a 1-90
+plans/13-accounts-tab.md
+  h_6bbd00fe0a456a 1-93
+plans/14-today-insights.md
+  h_6bbd00fe0a456a 1-102
+plans/README.md
+  h_6bbd00fe0a456a 17-24
+upcoming-release-notes/dollarden-logo.md
+  h_6bbd00fe0a456a 1-6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5a020ac2a71d609e3bcd3ef59e71b911f3ed781d",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
