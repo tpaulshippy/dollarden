@@ -210,7 +210,7 @@ public struct AccountDetailView: View {
         }
       }
       .sheet(isPresented: $editingInstitution) {
-        RenameSheet(title: "Institution", initialName: account.institutionName) { newName in
+        RenameSheet(title: "Institution", initialName: account.institutionName, allowBlank: true) { newName in
           store.setInstitutionName(id: account.id, institutionName: newName)
         }
       }
