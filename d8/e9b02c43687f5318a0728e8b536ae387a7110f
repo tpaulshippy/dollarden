@@ -1,0 +1,20 @@
+plans/00-cloudflare-backend.md
+  h_6bbd00fe0a456a 5,9-10,51,103
+plans/05-planned-income.md
+  h_6bbd00fe0a456a 1-137
+plans/06-assignment-ledger.md
+  h_6bbd00fe0a456a 1-180
+plans/README.md
+  h_6bbd00fe0a456a 1-21
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d8e9b02c43687f5318a0728e8b536ae387a7110f",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
