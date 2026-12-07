@@ -109,15 +109,19 @@ export async function authenticateDevice(req, env) {
   }
   if (!ok) return null;
 
-  // Atomic claim: only the first writer at this ts wins. A concurrent
-  // same-ms request passes the read check above but finds last_seen_ts
-  // already advanced here and gets 401; the client retries with a fresh ts.
+  // The stored high-water mark is capped at the server's now: a device
+  // clock running fast would otherwise strand itself -- after correcting
+  // backward every fresh (true-time) ts would fall below the stored future
+  // mark and 401 as a replay. The claim guard still compares against the
+  // presented ts (not the capped value) so rapid sequential writes with
+  // increasing ts never spuriously lose the race on a slow-ticking clock.
+  const storedTs = Math.min(tsNum, now);
   const claimed = await env.DB.prepare(
     'UPDATE devices SET last_seen_ts = ? WHERE device_id = ? AND last_seen_ts < ?',
   )
-    .bind(tsNum, deviceId, tsNum)
+    .bind(storedTs, deviceId, tsNum)
     .run();
   if ((claimed.meta?.changes ?? 0) !== 1) return null;
-  row.last_seen_ts = tsNum;
+  row.last_seen_ts = storedTs;
   return { deviceId, row };
 }

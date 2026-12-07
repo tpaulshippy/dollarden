@@ -107,7 +107,7 @@ final class SyncEngineV2Tests: XCTestCase {
     let envs = try await engine.sealPendingEnvelopes(
       hash: hash, householdId: householdId, kid: kid)
     XCTAssertEqual(envs.count, 1)
-    return envs[0]
+    return try XCTUnwrap(envs.first)
   }
 
   // MARK: - Chunking (500 boundary, small-batch mock)
@@ -332,6 +332,99 @@ final class SyncEngineV2Tests: XCTestCase {
     let a = try await legacyEngine.sealPendingEnvelopes(hash: hash, householdId: hid, kid: kid)
     let b = try await legacyEngine.sealPendingEnvelopes(hash: hash, householdId: hid, kid: kid)
     XCTAssertEqual(a.map(\.id), b.map(\.id))
+  }
+
+  // MARK: - Rowid cursor preservation (empty page after non-zero cursor)
+
+  func testEmptyPagePreservesRowidCursor() async throws {
+    try requiresKeychain()
+    let (savedID, savedSeed) = stashDevice()
+    defer { restoreDevice(id: savedID, seed: savedSeed) }
+    _ = try DeviceAuth.ensureCredentials()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (hid, _, hash, kid, saved) = try makeHousehold()
+    defer { cleanupHousehold(id: hid, hash: hash, saved: saved, dir: nil) }
+
+    let (store, outbox) = try await seedStore(monthKey: "2026-12", dir: dir)
+    let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
+    let engine = await SyncEngine(client: client, outbox: outbox)
+    // Durable cursor from a previous pull.
+    await MainActor.run { engine.v2StoreSeq(42, hash: hash) }
+    // Stub an empty page that reports lastSeq 0 (no progress).
+    await MainActor.run {
+      engine.e2ePushStub = { _, _ in [] }
+      engine.e2eListStub = { _, _, _, _ in
+        SyncClient.E2EListResult(envelopes: [], lastSeq: 0, hasMore: false)
+      }
+    }
+    let applied = try await engine.syncNowV2(
+      hash: hash, householdId: hid, kid: kid, store: store)
+    XCTAssertEqual(applied, 0)
+    let seq = await MainActor.run { engine.v2LoadSeq(hash: hash) }
+    XCTAssertEqual(seq, 42, "empty lastSeq-0 page must not overwrite the durable cursor")
+  }
+
+  // MARK: - Deferred write ordering (no dupes when the batch fails)
+
+  func testFailingBatchWriteLeavesNoDeferredDupes() async throws {
+    try requiresKeychain()
+    let (savedID, savedSeed) = stashDevice()
+    defer { restoreDevice(id: savedID, seed: savedSeed) }
+    _ = try DeviceAuth.ensureCredentials()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (hid, _, hash, kid, saved) = try makeHousehold()
+    defer { cleanupHousehold(id: hid, hash: hash, saved: saved, dir: nil) }
+
+    let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
+    // Block snapshot writes by parking a directory where the budget file
+    // goes, so `applyRemoteBatch` throws.
+    let budgetURL = dir.appendingPathComponent("budget-2026-12.json")
+    try FileManager.default.createDirectory(at: budgetURL, withIntermediateDirectories: true)
+    let outbox = OutboxStore(directory: dir)
+    let store = await BudgetStore(monthKey: "2026-12", directory: dir, outbox: outbox)
+    let engine = await SyncEngine(client: client, outbox: outbox)
+
+    var cur = try await sealOne(
+      change: .income(111), scope: "2026-12", hash: hash, householdId: hid, kid: kid,
+      client: client)
+    cur.updatedAt = "2026-12-06T00:00:00.000Z"
+    var other = try await sealOne(
+      change: .income(222), scope: "2026-11", hash: hash, householdId: hid, kid: kid,
+      client: client)
+    other.updatedAt = "2026-12-06T00:00:01.000Z"
+
+    do {
+      _ = try await engine.applyRemoteEnvelopes(
+        [cur, other], hash: hash, householdId: hid, store: store)
+      XCTFail("expected applyRemoteBatch to throw while the snapshot file is blocked")
+    } catch {
+      // Expected: batch write failed, deferred files untouched.
+    }
+    XCTAssertFalse(
+      FileManager.default.fileExists(
+        atPath: SyncEngine.deferredFileURL(monthKey: "2026-11", directory: dir).path),
+      "deferred files must persist only after the batch succeeds")
+
+    // Unblock snapshot writes, then retry: exactly one deferred payload, no dupes.
+    try FileManager.default.removeItem(at: budgetURL)
+    let applied = try await engine.applyRemoteEnvelopes(
+      [cur, other], hash: hash, householdId: hid, store: store)
+    XCTAssertEqual(applied, 2)
+    let queued = await MainActor.run {
+      engine.loadDeferredPayloads(monthKey: "2026-11", directory: dir)
+    }
+    XCTAssertEqual(queued.count, 1)
+    XCTAssertEqual(queued.first?.change, .income(222))
+    // Redelivery is a no-op: the version map was recorded on success.
+    let again = try await engine.applyRemoteEnvelopes(
+      [cur, other], hash: hash, householdId: hid, store: store)
+    XCTAssertEqual(again, 0)
+    let queuedAgain = await MainActor.run {
+      engine.loadDeferredPayloads(monthKey: "2026-11", directory: dir)
+    }
+    XCTAssertEqual(queuedAgain.count, 1, "retry must not duplicate deferred payloads")
   }
 }
 

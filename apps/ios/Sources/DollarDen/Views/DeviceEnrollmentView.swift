@@ -52,7 +52,7 @@ public struct DeviceEnrollmentView: View {
   public var body: some View {
     Form {
       Section {
-        Text("Share Dollar Den with another device without ever showing it your money. The code carries only the household secret — never your budget.")
+        Text("Link another one of your devices. The code holds the key to your budget — anyone who scans it can read everything. Only share it with a device you own.")
           .font(.footnote)
           .foregroundStyle(.secondary)
       }
@@ -222,9 +222,11 @@ public struct DeviceEnrollmentView: View {
   }
 
   /// Erase the OLD household's local data after a household switch: delete
-  /// its budget/outbox/deferred files, its Keychain secret + file key, and
-  /// its v1 + v2 cursor/applied UserDefaults keys so the next sync for that
-  /// household starts clean. The new household's stores are rebuilt
+  /// its budget/outbox/deferred files (including `outbox.json.corrupt-*`
+  /// move-aside backups, matched by `outbox.json` prefix), its Keychain
+  /// secret + file key, and its v1 + v2 cursor/applied UserDefaults keys so
+  /// the next sync for that household starts clean. The new household's
+  /// stores are rebuilt
   /// by the app root on `didJoinNotification`.
   private func wipeLocalData(forHousehold oldID: String) {
     // Derive the old v2 hash BEFORE deleting Keychain material.
@@ -238,7 +240,7 @@ public struct DeviceEnrollmentView: View {
     {
       for url in files
       where url.lastPathComponent.hasPrefix("budget-")
-        || url.lastPathComponent == "outbox.json"
+        || url.lastPathComponent.hasPrefix("outbox.json")
         || url.lastPathComponent.hasPrefix("deferred-")
       {
         try? FileManager.default.removeItem(at: url)
@@ -251,8 +253,8 @@ public struct DeviceEnrollmentView: View {
     UserDefaults.standard.removeObject(forKey: SyncEngine.sinceKey(for: oldID))
     UserDefaults.standard.removeObject(forKey: SyncEngine.merkleKey(for: oldID))
     // V2 cursors/applied: per-hash keys — removable only when the hash was
-    // derivable before the Keychain delete. Otherwise they age out unused
-    // (per-hash namespaced, never read again).
+    // derivable before the Keychain delete. Otherwise they remain on disk
+    // (per-hash namespaced, never read again for this household).
     if let oldHash {
       UserDefaults.standard.removeObject(forKey: SyncEngine.v2SinceKey(for: oldHash))
       UserDefaults.standard.removeObject(forKey: SyncEngine.v2SeqKey(for: oldHash))

@@ -339,7 +339,9 @@ final class V2SyncTests: XCTestCase {
     let __cats2 = await store.month.groups.flatMap(\.categories)
     XCTAssertEqual(__cats2.first(where: { $0.id == categoryID })?.spent, 250)
 
-    // Wrong-month payloads route to the deferred queue (not the store).
+    // Wrong-month payloads are ignored by the store itself (each
+    // `BudgetStore` owns one month file); the deferred queue is filled by
+    // `SyncEngine.applyRemoteEnvelopes`, not by the store.
     await store.applyRemoteChange(monthKey: "2026-11", change: .income(1))
     let __income2 = await store.month.plannedIncome
     XCTAssertEqual(__income2, 9999)

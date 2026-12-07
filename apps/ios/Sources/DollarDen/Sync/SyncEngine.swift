@@ -16,6 +16,14 @@ import Foundation
 /// - There is no server-merkle pre-probe (no cheap HEAD/GET to fetch the
 ///   server head before pushing); every `syncNow` performs the `POST /sync`.
 ///   That pre-probe optimization is future work.
+/// Threading model: the engine stays `@MainActor` because it owns `@Published`
+/// pull state (`lastSyncWarning`/`lastSkippedCount`) and account-scoped cursor
+/// persistence triggers. All ChaChaPoly + JSON + file work lives in
+/// `nonisolated` static helpers below (pure data in/out, no actor state), and
+/// the `async` pull/push paths hop to a background `Task.detached` for the
+/// crypto/file segments before hopping back to publish + persist. The sync
+/// `seal`/`open` entry points stay thin MainActor wrappers so existing
+/// callers/tests compile unchanged.
 @MainActor
 public final class SyncEngine: ObservableObject {
   public private(set) var since: Int64
@@ -62,6 +70,13 @@ public final class SyncEngine: ObservableObject {
   /// Push batch size for v2 PUTs (worker cap 500). Internal settable so
   /// tests can exercise chunking with small batches without network.
   var pushBatchSize: Int = 500
+
+  /// Test hooks: when set, `syncNowV2` uses these instead of the network
+  /// `client` (rowid-cursor regression tests stub an empty page after a
+  /// non-zero cursor without a server). Nil in production.
+  var e2ePushStub: ((String, [SyncClient.E2EEnvelope]) async throws -> [String])?
+  var e2eListStub:
+    ((String, String?, Int64?, Int?) async throws -> SyncClient.E2EListResult)?
 
   public init(
     client: SyncClient, outbox: OutboxStore, since: Int64 = 0, merkleHead: String? = nil,
@@ -199,6 +214,70 @@ public final class SyncEngine: ObservableObject {
   nonisolated static let v2DeferredCap = 500
   nonisolated static let v2PageLimit = 500
 
+  // MARK: - Nonisolated crypto/JSON/file helpers (off-main work)
+
+  /// Seal one plaintext with `key`. Pure + nonisolated so background tasks
+  /// can call it without hopping to the MainActor.
+  nonisolated static func sealOnePlaintext(
+    _ plaintext: Data, key: SymmetricKey
+  ) throws -> (nonceB64: String, ctB64: String) {
+    let box = try ChaChaPoly.seal(plaintext, using: key)
+    let nonceData = box.nonce.withUnsafeBytes { Data($0) }
+    return (nonceData.base64EncodedString(), (box.ciphertext + box.tag).base64EncodedString())
+  }
+
+  /// Open one combined `nonce(12B) + ct+tag` blob with `key`. Pure +
+  /// nonisolated (no actor state; Keychain reads happen before this call).
+  nonisolated static func openCombined(
+    _ combined: Data, key: SymmetricKey
+  ) throws -> Data {
+    let box = try ChaChaPoly.SealedBox(combined: combined)
+    return try ChaChaPoly.open(box, using: key)
+  }
+
+  /// Decode envelope wire fields into wire data. Pure + nonisolated.
+  nonisolated static func decodeEnvelopeWire(
+    _ envelope: SyncClient.E2EEnvelope
+  ) throws -> Data {
+    guard let nonceData = Data(base64Encoded: envelope.nonce), nonceData.count == 12,
+      let ctData = Data(base64Encoded: envelope.ciphertext)
+    else {
+      throw SyncClient.SyncError.decode(
+        DecodingError.dataCorrupted(
+          DecodingError.Context(
+            codingPath: [], debugDescription: "envelope nonce/ciphertext not base64")))
+    }
+    return nonceData + ctData
+  }
+
+  /// Decode a sealed plaintext into a payload. Pure + nonisolated.
+  nonisolated static func decodePayload(_ plaintext: Data) throws -> V2Payload {
+    do {
+      return try JSONDecoder().decode(V2Payload.self, from: plaintext)
+    } catch {
+      throw SyncClient.SyncError.decode(error)
+    }
+  }
+
+  /// Read deferred payloads from disk. Pure file I/O, nonisolated.
+  nonisolated static func readDeferredFile(
+    monthKey: String, directory: URL
+  ) -> [V2Payload] {
+    let url = deferredFileURL(monthKey: monthKey, directory: directory)
+    guard let data = try? Data(contentsOf: url) else { return [] }
+    return (try? JSONDecoder().decode([V2Payload].self, from: data)) ?? []
+  }
+
+  /// Write deferred payloads to disk (cap 500, atomic). Pure file I/O,
+  /// nonisolated. Best-effort at call sites that must not throw mid-batch.
+  nonisolated static func writeDeferredFile(
+    _ payloads: [V2Payload], monthKey: String, directory: URL
+  ) {
+    let capped = Array(payloads.suffix(v2DeferredCap))
+    let url = deferredFileURL(monthKey: monthKey, directory: directory)
+    try? JSONEncoder().encode(capped).write(to: url, options: .atomic)
+  }
+
   func v2LoadSince(hash: String) -> String? {
     UserDefaults.standard.string(forKey: Self.v2SinceKey(for: hash))
   }
@@ -277,30 +356,31 @@ public final class SyncEngine: ObservableObject {
   }
 
   func loadDeferredPayloads(monthKey: String, directory: URL) -> [V2Payload] {
-    let url = Self.deferredFileURL(monthKey: monthKey, directory: directory)
-    guard let data = try? Data(contentsOf: url) else { return [] }
-    return (try? JSONDecoder().decode([V2Payload].self, from: data)) ?? []
+    Self.readDeferredFile(monthKey: monthKey, directory: directory)
   }
 
   func storeDeferredPayloads(_ payloads: [V2Payload], monthKey: String, directory: URL) {
-    let capped = Array(payloads.suffix(Self.v2DeferredCap))
-    let url = Self.deferredFileURL(monthKey: monthKey, directory: directory)
-    try? JSONEncoder().encode(capped).write(to: url, options: .atomic)
+    Self.writeDeferredFile(payloads, monthKey: monthKey, directory: directory)
   }
 
   /// Replay the deferred queue for `monthKey` into `store`: applies all
-  /// queued payloads as one batch (single snapshot write), then clears the
-  /// file. Returns the applied count. Throws on snapshot-write failure —
-  /// the file is retained and the caller must retry (cursor/applied do not
-  /// advance on failure).
+  /// queued payloads as one batch (single snapshot write), then deletes the
+  /// file. Returns the applied count. Throws on snapshot-write failure — the
+  /// file is retained and the caller must retry (cursor/applied do not
+  /// advance on failure). A queue-file removal failure also throws (never
+  /// reported as success) so the caller retries the delete instead of
+  /// believing the queue drained.
   @discardableResult
   public func replayDeferred(monthKey: String, store: BudgetStore) async throws -> Int {
     let directory = store.directoryURL
-    let queued = loadDeferredPayloads(monthKey: monthKey, directory: directory)
+    // File read hops off the main thread; decode is pure.
+    let queued = await Task.detached(priority: .userInitiated) {
+      Self.readDeferredFile(monthKey: monthKey, directory: directory)
+    }.value
     guard !queued.isEmpty else { return 0 }
     try store.applyRemoteBatch(
       queued.map { ($0.monthKey, $0.change) }, monthKey: monthKey)
-    try? FileManager.default.removeItem(
+    try FileManager.default.removeItem(
       at: Self.deferredFileURL(monthKey: monthKey, directory: directory))
     return queued.count
   }
@@ -322,6 +402,10 @@ public final class SyncEngine: ObservableObject {
   /// first), so a retry re-sends identical ids — no server dupes.
   /// Plaintext = JSON `{monthKey, change}` sealed with the household file
   /// key; nonce (12B) and ciphertext+tag travel as std-base64.
+  ///
+  /// Threading: MainActor wrapper (reads outbox + Keychain handles); the
+  /// ChaChaPoly seal itself runs in the nonisolated `sealOnePlaintext`
+  /// helper so the crypto is actor-free and movable to a background task.
   public func sealPendingEnvelopes(
     hash: String, householdId: String, kid: String
   ) throws -> [SyncClient.E2EEnvelope] {
@@ -343,15 +427,13 @@ public final class SyncEngine: ObservableObject {
       let scope = i < scopes.count ? scopes[i] : ""
       let id = i < ids.count ? ids[i].uuidString : UUID().uuidString
       let plaintext = try JSONEncoder().encode(V2Payload(monthKey: scope, change: change))
-      let box = try ChaChaPoly.seal(plaintext, using: key)
-      let nonceData = box.nonce.withUnsafeBytes { Data($0) }
-      let ctAndTag = box.ciphertext + box.tag
+      let (nonceB64, ctB64) = try Self.sealOnePlaintext(plaintext, key: key)
       envelopes.append(
         SyncClient.E2EEnvelope(
           kid: kid, householdHash: hash, id: id,
           updatedAt: now, deviceId: creds.deviceId.uuidString,
-          nonce: nonceData.base64EncodedString(),
-          ciphertext: ctAndTag.base64EncodedString()))
+          nonce: nonceB64,
+          ciphertext: ctB64))
     }
     return envelopes
   }
@@ -359,18 +441,12 @@ public final class SyncEngine: ObservableObject {
   /// Decrypt one envelope's plaintext with the household file key (current
   /// then previous generation via `E2EKeyManager.open`, falling back to the
   /// household secret for households whose file key was never seeded).
+  /// Thin MainActor wrapper: wire decode + crypto + JSON decode run in the
+  /// nonisolated helpers so the work is actor-free.
   public func openEnvelope(
     _ envelope: SyncClient.E2EEnvelope, householdId: String
   ) throws -> V2Payload {
-    guard let nonceData = Data(base64Encoded: envelope.nonce), nonceData.count == 12,
-      let ctData = Data(base64Encoded: envelope.ciphertext)
-    else {
-      throw SyncClient.SyncError.decode(
-        DecodingError.dataCorrupted(
-          DecodingError.Context(
-            codingPath: [], debugDescription: "envelope nonce/ciphertext not base64")))
-    }
-    let combined = nonceData + ctData
+    let combined = try Self.decodeEnvelopeWire(envelope)
     let plaintext: Data
     do {
       plaintext = try E2EKeyManager.open(combined, fileID: householdId)
@@ -383,17 +459,12 @@ public final class SyncEngine: ObservableObject {
         throw SyncClient.SyncError.missingIdentity
       }
       do {
-        let box = try ChaChaPoly.SealedBox(combined: combined)
-        plaintext = try ChaChaPoly.open(box, using: SymmetricKey(data: secret))
+        plaintext = try Self.openCombined(combined, key: SymmetricKey(data: secret))
       } catch {
         throw SyncClient.SyncError.decode(error)
       }
     }
-    do {
-      return try JSONDecoder().decode(V2Payload.self, from: plaintext)
-    } catch {
-      throw SyncClient.SyncError.decode(error)
-    }
+    return try Self.decodePayload(plaintext)
   }
 
   /// Apply remote envelopes to `store` without re-enqueueing.
@@ -408,9 +479,10 @@ public final class SyncEngine: ObservableObject {
   /// - Month routing: payloads whose `monthKey != store.month` go to the
   ///   persisted deferred queue (`deferred-<monthKey>.json`, cap 500) for
   ///   later `replayDeferred`; only current-month payloads hit the store
-  ///   (as ONE `applyRemoteBatch` — single snapshot write). A batch write
-  ///   failure throws: the engine then retains envelopes and does NOT
-  ///   advance cursor/applied.
+  ///   (as ONE `applyRemoteBatch` — single snapshot write). Deferred files
+  ///   persist only AFTER that batch write succeeds, so a throw leaves no
+  ///   deferred dupes on retry (envelopes retained, cursor/applied do not
+  ///   advance on failure).
   /// Returns the number of newly applied envelopes.
   @discardableResult
   public func applyRemoteEnvelopes(
@@ -425,15 +497,6 @@ public final class SyncEngine: ObservableObject {
     var deferredByMonth: [String: [V2Payload]] = [:]
     var newlyApplied = 0
     var skipped = 0
-
-    func flushCurrent() throws {
-      guard !currentBatch.isEmpty else { return }
-      try store.applyRemoteBatch(currentBatch, monthKey: storeMonth)
-      for (id, ts) in currentIds { versions[id] = ts }
-      newlyApplied += currentBatch.count
-      currentBatch.removeAll()
-      currentIds.removeAll()
-    }
 
     for envelope in envelopes {
       // Version-map skip: stored >= incoming means already applied (or a
@@ -464,17 +527,21 @@ public final class SyncEngine: ObservableObject {
       currentBatch.append((payload.monthKey, payload.change))
       currentIds[envelope.id] = envelope.updatedAt
     }
-    // Persist deferred queues first (best-effort file writes).
+    // Single snapshot write for the current-month batch FIRST. On failure the
+    // in-memory `versions` (including deferred ids) is NOT persisted,
+    // deferred files are NOT touched, and the throw propagates — the caller
+    // must not advance cursor/applied, and a retry sees no dupes.
+    if !currentBatch.isEmpty {
+      try store.applyRemoteBatch(currentBatch, monthKey: storeMonth)
+      for (id, ts) in currentIds { versions[id] = ts }
+      newlyApplied += currentBatch.count
+    }
+    // Only after the batch succeeds do deferred queues persist (best-effort
+    // file writes) and the version map flush.
     for (mKey, queued) in deferredByMonth {
       storeDeferredPayloads(queued, monthKey: mKey, directory: directory)
     }
-    // Single snapshot write for the current-month batch. On failure the
-    // in-memory `versions` (including deferred ids) is NOT persisted and the
-    // throw propagates — the caller must not advance cursor/applied.
-    try flushCurrent()
-    if !deferredByMonth.isEmpty {
-      v2StoreAppliedVersions(versions, hash: hash)
-    } else if newlyApplied > 0 {
+    if !deferredByMonth.isEmpty || newlyApplied > 0 {
       v2StoreAppliedVersions(versions, hash: hash)
     }
     lastSkippedCount = skipped
@@ -491,8 +558,10 @@ public final class SyncEngine: ObservableObject {
   /// then GET `since`/`afterSeq` pages (`limit` 500) while `hasMore`,
   /// applying each page as one batch. Ties are safe: `lastSeq` (rowid)
   /// persists per hash and is sent as `afterSeq` when known; the ISO `since`
-  /// only seeds the first page. A batch write failure throws without
-  /// advancing cursor/applied (envelopes retained for retry).
+  /// only seeds the first page. The durable rowid cursor advances ONLY on a
+  /// positive `page.lastSeq` (a `lastSeq` of 0 / empty page preserves the
+  /// previous cursor — never overwrites it with 0). A batch write failure
+  /// throws without advancing cursor/applied (envelopes retained for retry).
   /// Keeps the legacy `syncNow()` (POST /sync JWT) untouched.
   @discardableResult
   public func syncNowV2(
@@ -514,7 +583,12 @@ public final class SyncEngine: ObservableObject {
       let batches = Self.chunkEnvelopes(pending, size: max(1, pushBatchSize))
       var totalRemoved = 0
       for batch in batches {
-        let stored = try await client.e2ePush(hash: hash, envelopes: batch, device: creds)
+        let stored: [String]
+        if let stub = e2ePushStub {
+          stored = try await stub(hash, batch)
+        } else {
+          stored = try await client.e2ePush(hash: hash, envelopes: batch, device: creds)
+        }
         let acked = Set(stored)
         let prefix = batch.prefix(while: { acked.contains($0.id) }).count
         if prefix > 0 {
@@ -530,13 +604,17 @@ public final class SyncEngine: ObservableObject {
     var totalApplied = 0
     var totalSkipped = 0
     var latestISO = sinceCursor
-    var latestSeq = afterSeq
     var hasMore = true
     var firstPage = true
     while hasMore {
-      let page = try await client.e2eList(
-        hash: hash, since: afterSeq == nil ? sinceCursor : nil,
-        afterSeq: afterSeq, limit: Self.v2PageLimit)
+      let page: SyncClient.E2EListResult
+      if let stub = e2eListStub {
+        page = try await stub(hash, afterSeq == nil ? sinceCursor : nil, afterSeq, Self.v2PageLimit)
+      } else {
+        page = try await client.e2eList(
+          hash: hash, since: afterSeq == nil ? sinceCursor : nil,
+          afterSeq: afterSeq, limit: Self.v2PageLimit)
+      }
       let applied = try applyRemoteEnvelopes(
         page.envelopes, hash: hash, householdId: householdId, store: store)
       totalApplied += applied
@@ -548,18 +626,19 @@ public final class SyncEngine: ObservableObject {
           latestISO = maxISO
         }
       }
-      latestSeq = page.lastSeq
       hasMore = page.hasMore
-      // Advance cursors only after the page applied cleanly (no throw).
+      // Advance cursors only after the page applied cleanly (no throw), and
+      // never overwrite a durable rowid cursor with a 0/empty page.
       if let iso = latestISO { v2StoreSince(iso, hash: hash); sinceCursor = iso }
-      v2StoreSeq(page.lastSeq, hash: hash)
-      afterSeq = page.lastSeq
+      if page.lastSeq > 0 {
+        v2StoreSeq(page.lastSeq, hash: hash)
+        afterSeq = page.lastSeq
+      }
       // Safety: a server that always returns hasMore with no progress would
       // loop forever — break when a page carries no envelopes and no seq
       // advance after the first page.
       if page.envelopes.isEmpty && !firstPage { break }
       firstPage = false
-      _ = latestSeq
     }
     _ = totalSkipped
     return totalApplied

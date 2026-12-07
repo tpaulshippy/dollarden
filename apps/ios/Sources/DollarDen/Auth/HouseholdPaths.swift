@@ -3,10 +3,12 @@ import Foundation
 
 /// Account-scoped on-disk container shared by the app target and views.
 ///
-/// Leaf is `<sanitized-prefix>-<hash8>` where `hash8` is the first 8 hex
-/// chars of SHA256(accountID). The hash — not the sanitized name — is the
-/// identity: pure sanitizing collides (`a/b` vs `a_b`) and leaves `.`/`..`
-/// unsafe, so the raw ID never touches the filesystem.
+/// Leaf is `<sanitized-stem>-<hash8>`: a filesystem-safe stem (first 32
+/// chars of the ID with only `[A-Za-z0-9-_.@]` kept, rest `_`) plus the
+/// first 8 hex chars of SHA256(accountID). The raw ID itself is never used
+/// as a path component — the sanitized stem is a readability prefix only,
+/// and the hash disambiguates collisions (`a/b` vs `a_b` get distinct
+/// leaves) while keeping `.`/`..` safe. `nil`/empty maps to `__signedOut`.
 public enum HouseholdPaths {
   /// Account-scoped container: one subdirectory per household so two
   /// households on one device never share budget snapshots, the outbox FIFO,

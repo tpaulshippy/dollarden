@@ -275,6 +275,39 @@ describe('v2 blind E2E sync + device enrollment', () => {
     assert.equal(fresh.status, 200);
   });
 
+  it('fast device clock is accepted but stored capped at server now', async () => {
+    const env = makeEnv();
+    const device = makeDevice();
+    assert.equal((await enroll(env, device)).status, 201);
+
+    // ts up to +5min is within the skew window: accepted ...
+    const skew = 240_000; // 4min: inside the 5min window with margin for elapsed time
+    const futureTs = String(Date.now() + skew);
+    const first = await signedRequestWithTs(
+      env, 'PUT', `/v2/sync/${HASH_A}`, device, futureTs, JSON.stringify([makeEnvelope()]),
+    );
+    assert.equal(first.status, 200);
+
+    // ... but the stored high-water mark never exceeds the server's now.
+    const row = env.DB.prepare(
+      'SELECT last_seen_ts FROM devices WHERE device_id = ?',
+    ).bind(device.deviceId).first();
+    assert.ok(row.last_seen_ts <= Date.now());
+    assert.ok(row.last_seen_ts < Number(futureTs));
+
+    // After the clock corrects backward, a fresh true-time ts still verifies
+    // (without the cap it would 401 as a replay below the stored future mark).
+    // Step past the stored high-water mark: same-ms equality is still a
+    // replay under the strict ts > last_seen_ts guard.
+    let correctedTs = Date.now();
+    while (correctedTs <= row.last_seen_ts) correctedTs = Date.now();
+    const corrected = await signedRequestWithTs(
+      env, 'PUT', `/v2/sync/${HASH_A}`, device,
+      String(correctedTs), JSON.stringify([makeEnvelope()]),
+    );
+    assert.equal(corrected.status, 200);
+  });
+
   it('same-ts replay: second write gets 401, fresh ts succeeds', async () => {
     const env = makeEnv();
     const device = makeDevice();
@@ -390,7 +423,7 @@ describe('v2 blind E2E sync + device enrollment', () => {
     const seq3 = rest.data.lastSeq;
     assert.ok(seq3 > seq1);
 
-    // afterSeq=0 returns everything; past-the-end returns empty + lastSeq 0.
+    // afterSeq=0 returns everything; past-the-end preserves the cursor.
     const all = await (
       await handleRequest(new Request(url(`/v2/sync/${HASH_A}?afterSeq=0`)), env)
     ).json();
@@ -400,7 +433,7 @@ describe('v2 blind E2E sync + device enrollment', () => {
       await handleRequest(new Request(url(`/v2/sync/${HASH_A}?afterSeq=${seq3}`)), env)
     ).json();
     assert.deepEqual(empty.data.envelopes, []);
-    assert.equal(empty.data.lastSeq, 0);
+    assert.equal(empty.data.lastSeq, seq3);
     assert.equal(empty.data.hasMore, false);
 
     // Cap: limit above 1000 is clamped, not rejected; garbage is 400.
@@ -426,6 +459,37 @@ describe('v2 blind E2E sync + device enrollment', () => {
       (await handleRequest(new Request(url(`/v2/sync/${HASH_A}?afterSeq=abc`)), env)).status,
       400,
     );
+  });
+
+  it('GET past-the-end preserves the requested afterSeq cursor', async () => {
+    const env = makeEnv();
+    const device = makeDevice();
+    assert.equal((await enroll(env, device)).status, 201);
+    const batch = [
+      makeEnvelope({ updatedAt: '2026-01-01T00:00:00.000Z' }),
+      makeEnvelope({ updatedAt: '2026-02-01T00:00:00.000Z' }),
+    ];
+    assert.equal(
+      (await signedRequest(env, 'PUT', `/v2/sync/${HASH_A}`, device, JSON.stringify(batch))).status,
+      200,
+    );
+
+    const page = await (
+      await handleRequest(new Request(url(`/v2/sync/${HASH_A}`)), env)
+    ).json();
+    assert.equal(page.data.envelopes.length, 2);
+    const lastSeq = page.data.lastSeq;
+    assert.ok(lastSeq > 0);
+
+    // Past the end: empty page, but lastSeq echoes the requested cursor
+    // (not 0) so iOS keeps its position instead of re-downloading.
+    const pastEnd = lastSeq + 50;
+    const empty = await (
+      await handleRequest(new Request(url(`/v2/sync/${HASH_A}?afterSeq=${pastEnd}`)), env)
+    ).json();
+    assert.deepEqual(empty.data.envelopes, []);
+    assert.equal(empty.data.lastSeq, pastEnd);
+    assert.equal(empty.data.hasMore, false);
   });
 
   it('updatedAt must be canonical millis form, bounded past and future', async () => {

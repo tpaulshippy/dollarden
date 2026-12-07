@@ -950,11 +950,15 @@ async function handleE2EGet(req, env, hash) {
     if (limit > 1000) limit = 1000;
   }
   let rows;
+  // Seq cursor requested (null when the legacy `since` path runs): echoed
+  // back as lastSeq on an empty page so the client keeps its cursor instead
+  // of rewinding to 0 and re-downloading the bucket.
+  let afterSeq = null;
   if (afterSeqRaw !== null) {
     // Seq cursor path: paginate by SQLite rowid (no schema change). When
     // both are present afterSeq wins and `since` is ignored.
     if (!/^[0-9]+$/.test(afterSeqRaw)) return err('invalid-afterSeq', 400);
-    const afterSeq = Number(afterSeqRaw);
+    afterSeq = Number(afterSeqRaw);
     if (!Number.isSafeInteger(afterSeq)) return err('invalid-afterSeq', 400);
     rows =
       (
@@ -995,7 +999,7 @@ async function handleE2EGet(req, env, hash) {
   }));
   return ok({
     envelopes,
-    lastSeq: rows.length > 0 ? Number(rows[rows.length - 1].rowid) : 0,
+    lastSeq: rows.length > 0 ? Number(rows[rows.length - 1].rowid) : (afterSeq ?? 0),
     hasMore: rows.length === limit,
   });
 }

@@ -25,9 +25,10 @@ import SwiftUI
 ///   Documents top level from the pre-release skeleton start fresh under
 ///   their household directory; no migration — nothing shipped.)
 /// - The signed-out placeholder `Documents/__signedOut/` is retained only
-///   for the `directory(for: nil)` mapping; the UI never routes there — the
-///   app always has a household after the brief "Preparing your Den…"
-///   spinner.
+///   for the `directory(for: nil)` mapping; the UI never routes there for
+///   edits — the app opens its household after the brief "Preparing your
+///   Den…" spinner, and a failed first identity mint keeps the UI unready
+///   with an error + Retry instead of opening the placeholder.
 /// - The visible month follows `MonthKey.current`: when the scene returns to
 ///   active after a month rollover, the budget store is rebuilt for the new
 ///   key. The outbox is account-wide (not per-month) and survives the
@@ -42,6 +43,7 @@ public struct DollarDenApp: App {
   @StateObject private var session: SessionManager
   @State private var householdID: String
   @State private var ready = false
+  @State private var identityError: String?
   @State private var monthKey: String
   @State private var outbox: OutboxStore
   @State private var store: BudgetStore
@@ -74,7 +76,7 @@ public struct DollarDenApp: App {
   /// first launch; no-ops afterwards). Never throws — failures leave the
   /// previous state in place and the UI still opens (offline-capable).
   /// Creates NO directories (the rebuild owns directory creation).
-  @MainActor static func ensureLocalIdentity() -> String {
+  @MainActor static func ensureLocalIdentity() throws -> String {
     // One-time migration: lane-B installs stored the household under the
     // legacy key; adopt it as the canonical identity before ensuring.
     if HouseholdIdentity.storedHouseholdId == nil,
@@ -83,30 +85,44 @@ public struct DollarDenApp: App {
     {
       if UUID(uuidString: legacy) != nil {
         UserDefaults.standard.set(legacy, forKey: HouseholdIdentity.householdIDKey)
-        _ = try? HouseholdIdentity.ensureSyncCode(householdId: legacy)
+        _ = try HouseholdIdentity.ensureSyncCode(householdId: legacy)
       } else {
         // Pre-UUID placeholder ("local" or a legacy username): mint a real
         // household and drop the legacy key (nothing shipped — no migration
-        // of the old directory, which is left behind untouched).
-        if let minted = try? HouseholdIdentity.ensureIdentity() {
-          UserDefaults.standard.removeObject(forKey: householdDefaultsKey)
-          return minted
-        }
+        // of the old directory, which is left behind untouched). A mint
+        // failure throws — the caller keeps the UI unready instead of
+        // opening `__signedOut` for edits.
+        let minted = try HouseholdIdentity.ensureIdentity()
+        UserDefaults.standard.removeObject(forKey: householdDefaultsKey)
+        return minted
       }
     }
-    let id = (try? HouseholdIdentity.ensureIdentity()) ?? currentHouseholdID()
-    if !id.isEmpty {
-      UserDefaults.standard.set(id, forKey: householdDefaultsKey)
+    do {
+      let id = try HouseholdIdentity.ensureIdentity()
+      if !id.isEmpty {
+        UserDefaults.standard.set(id, forKey: householdDefaultsKey)
+        // Backfill a missing file key only (never overwrites a differing
+        // one); the seal path falls back to the secret when absent.
+        if let code = try? HouseholdIdentity.loadSyncCode(householdId: id),
+          (try? E2EKeyManager.loadFileKey(fileID: id)) == nil
+        {
+          _ = try? E2EKeyManager.storeRawKey(code, fileID: id)
+        }
+        return id
+      }
+    } catch {
+      // An existing household still opens offline (budget works; sync
+      // surfaces the error). Only a first mint with no identity throws —
+      // the caller must NOT fall back to `__signedOut` for edits.
+      let fallback = currentHouseholdID()
+      if !fallback.isEmpty { return fallback }
+      throw error
     }
-    // Keep the file key aligned with the secret (best-effort; the seal path
-    // falls back to the secret when the file key is absent).
-    if !id.isEmpty,
-      let code = try? HouseholdIdentity.loadSyncCode(householdId: id),
-      (try? E2EKeyManager.loadFileKey(fileID: id)) == nil
-    {
-      _ = try? E2EKeyManager.storeRawKey(code, fileID: id)
-    }
-    return id
+    // `ensureIdentity` never returns empty on success; reaching here with an
+    // empty id and no throw means no identity could be established.
+    let fallback = currentHouseholdID()
+    if !fallback.isEmpty { return fallback }
+    throw CocoaError(.fileNoSuchFile)
   }
 
   public init() {
@@ -193,24 +209,50 @@ public struct DollarDenApp: App {
     }
   }
 
+  /// Single rebuild path: ensure identity off the init path, then rebuild
+  /// stores for it (E2E key + directory guaranteed before first paint),
+  /// replay deferred, and mark ready. A first-mint failure throws: the UI
+  /// stays unready with a retry instead of opening `__signedOut` for edits.
+  @MainActor private func boot() async {
+    do {
+      let id = try Self.ensureLocalIdentity()
+      identityError = nil
+      householdID = id
+      rebuild(accountID: id.isEmpty ? nil : id, monthKey: MonthKey.current)
+      ready = true
+    } catch {
+      identityError = error.localizedDescription
+      ready = false
+    }
+  }
+
   public var body: some Scene {
     WindowGroup {
       Group {
         if !ready {
-          ProgressView("Preparing your Den…")
+          if let identityError {
+            VStack(spacing: 12) {
+              Text("Could not set up this device's identity.")
+                .font(.headline)
+              Text(identityError)
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+              Button("Retry") {
+                Task { await boot() }
+              }
+              .buttonStyle(.borderedProminent)
+            }
+            .padding()
+          } else {
+            ProgressView("Preparing your Den…")
+          }
         } else {
           MonthlyPlanView(store: store, outbox: outbox, session: session)
         }
       }
       .environment(\.syncEngine, engine)
       .task {
-        // Single rebuild path: ensure identity off the init path, then
-        // rebuild stores for it (E2E key + directory guaranteed before
-        // first paint), replay deferred, and mark ready.
-        let id = Self.ensureLocalIdentity()
-        householdID = id
-        rebuild(accountID: id.isEmpty ? nil : id, monthKey: MonthKey.current)
-        ready = true
+        await boot()
       }
       .onChange(of: scenePhase) { _, newPhase in
         // Month rollover: recompute the key when the scene becomes active

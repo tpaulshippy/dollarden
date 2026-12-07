@@ -29,10 +29,12 @@ public enum E2EKeyManager {
     case duplicate
     case keychain(OSStatus)
     /// Compact invite payload is malformed or fails verification (bad prefix,
-    /// bad base64url alphabet, wrong version, bad framing, non-UTF8 hid/hint).
-    /// Fail closed: the caller must not store anything. kc3 invites carry no
-    /// expiry and no integrity tags — framing strictness is the check, and
-    /// `kid`/`householdHash` are recomputed diagnostics, not carried fields.
+    /// bad base64url alphabet, wrong version, bad framing, non-UTF8
+    /// hid/hint, or a hid that is not a UUID). Fail closed: the caller must
+    /// not store anything. kc3 invites carry no expiry and no integrity
+    /// tags — framing strictness is the check. (`kid`/`householdHash` are
+    /// derived separately by the caller via `HouseholdIdentity`, never
+    /// carried in the payload.)
     case invalidInvite
   }
 
@@ -157,11 +159,10 @@ public enum E2EKeyManager {
   ///
   /// Strictness: strip ONLY outer ASCII whitespace (`space \t \n \r \f \v`);
   /// interior whitespace/grouping fails (not in the base64url alphabet).
-  /// Exact framing: no trailing bytes, empty hid rejects, `hintLen` must
-  /// match the remaining bytes. `kid` (`b64url(SHA256(syncCode))[:12]`) and
-  /// `householdHash` (`hex(SHA256("den-den-hh-v1" || syncCode ||
-  /// householdId))`) are recomputed as diagnostics — they are not carried in
-  /// the payload.
+  /// Exact framing: no trailing bytes, empty hid rejects, non-UUID hid
+  /// rejects, `hintLen` must match the remaining bytes. `kid` and
+  /// `householdHash` are NOT parsed or recomputed here — the caller derives
+  /// them from the returned parts via `HouseholdIdentity`.
   public static func parseCompact(_ code: String) throws -> (
     householdId: String, syncCode: Data, hint: String?
   ) {
@@ -264,8 +265,9 @@ public enum E2EKeyManager {
     }
   }
 
-  /// Idempotent import of a file key for join (delete-then-add, never
-  /// `.duplicate`). Overwriting is explicit here — see `storeRawKey`.
+  /// Idempotent import of a file key for join: updates in place when the
+  /// entry exists (via `storeRawKey`), adds only when absent — a failed
+  /// write never leaves the account keyless. Overwriting is explicit here.
   public static func importFileKey(_ key: SymmetricKey, fileID: String) throws {
     let raw = key.withUnsafeBytes { Data($0) }
     try storeRawKey(raw, fileID: fileID)
