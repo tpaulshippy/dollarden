@@ -1,0 +1,14 @@
+apps/ios/Sources/DollarDen/Views/Accounts/AccountDetailView.swift
+  h_6bbd00fe0a456a 213
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "4c45842b48126fba8485ed66028c255f5b757c68",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
