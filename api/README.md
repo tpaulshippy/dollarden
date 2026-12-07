@@ -16,7 +16,7 @@ normalization stay in the client (plan.md §4).
 | `src/sync.js` | D1 port of `sync-simple.ts` (indexed SELECT-since + batched INSERTs) |
 | `src/email.js` | Phase 1.5 email-alert sync: regex parser engine (Fidelity first), Gmail fetch, stage → dedup → sync-insert, hourly cron fan-out |
 | `src/auth.js` | Salted SHA-256 passwords (WebCrypto) + HS256 JWT sessions |
-| `src/deviceAuth.js` | Ed25519 device signatures (WebCrypto) + millis skew + per-device ts replay guard |
+| `src/deviceAuth.js` | Ed25519 device signatures (WebCrypto) + millis skew + strict per-device ts replay guard (stored ts never capped) |
 | `src/devices.js` | Device enrollment (atomic INSERT ... DO NOTHING) + signed self-revocation |
 | `src/e2e.js` | Blind envelope schema: strict b64, canonical millis `updatedAt`, batch cap |
 | `src/validation.js` | Port of `app-sync/validation.ts` + file/group id checks |
@@ -157,7 +157,7 @@ wrangler secret put JWT_SECRET
 ```bash
 cd api
 
-# Unit + round-trip tests (zero deps, node >= 22): 144 tests, exit 0
+# Unit + round-trip tests (zero deps, node >= 22): 148 tests, exit 0
 node --test test/*.test.js
 
 # Wire-compat against the real @actual-app/crdt protobuf implementation
@@ -244,19 +244,28 @@ Deliberate limits:
 Keep-cooking-style opaque outbox sync for the Dollar Den budget client. The
 server is blind: it validates routing shape only, checks
 `householdHash === :hash`, and stores `(header, nonce, ciphertext)`. Reads
-are open (the 64-hex household hash is the capability); writes require an
+are open (the 64-hex household hash is the capability); PUT writes require an
 Ed25519 device signature (`x-device-id` / `x-device-ts` unix millis /
 `x-device-sig` over `METHOD\npath+query\nts\nhex(SHA256(body))`, 5-min skew,
-strictly increasing per-device ts as a replay guard). All
+strictly increasing per-device ts as a replay guard; the stored ts is never
+capped so a consumed ts can never be replayed). Reads are open and so are
+writes in practice: enrollment is open, so any enrolled device that learns
+a household hash can write that household — hash secrecy is the entire
+access model until household-bound enrollment lands (follow-up). There is
+no one-call bucket
+wipe: `DELETE /v2/sync/:hash` is gone (`410 gone-tombstone-via-put`);
+deleting now takes one tombstone PUT per envelope (`PUT
+[{...deleted:true}]`), which costs N requests instead of one and stays
+auditable per id — but it is rate, not authorization. All
 `/sync/*` + `/account/*` + `/email/*` routes are untouched.
 
 | Route | Auth | What |
 |---|---|---|
 | `POST /v2/devices` | open | Enroll `{deviceId UUIDv4, publicKey b64-32B, displayName? ≤64}` → 201 / 200 idempotent / 409 key-mismatch / 410 revoked / 400 |
 | `POST /v2/devices/:id/revoke` | device sig | Self-revoke → 404 unknown / 401 bad sig / 403 cross-device / 200 |
-| `GET /v2/sync/:hash[?since=ISO][?afterSeq=N&limit=M]` | open | Envelopes (`ORDER BY rowid`, `limit` default 500 cap 1000): `since` and `afterSeq` are alternatives — `afterSeq` wins and `since` is ignored when `afterSeq` is present. `hasMore` continuation is only usable via `afterSeq` (resume with the returned `lastSeq`; a `since` scan has no stable cursor). An empty page returns `lastSeq` equal to the requested `afterSeq` (not 0) so the client keeps its cursor → `ok({envelopes, lastSeq, hasMore})` |
+| `GET /v2/sync/:hash[?since=ISO][?afterSeq=N&limit=M]` | open | Envelopes (`ORDER BY rowid`, `limit` default 500 cap 1000): `since` and `afterSeq` are alternatives — `afterSeq` wins and `since` is ignored when `afterSeq` is present. Every effective write mints a fresh rowid, so edits to already-seen envelopes re-appear (no stale reads). `hasMore` continuation is only usable via `afterSeq` (resume with the returned `lastSeq`; a `since` scan has no stable cursor). An empty page returns `lastSeq` equal to the requested `afterSeq` (not 0) so the client keeps its cursor → `ok({envelopes, lastSeq, hasMore})` |
 | `PUT /v2/sync/:hash` | device sig | Batch ≤500, 1 MiB body cap, validate-first, atomic LWW per id (canonical millis `updatedAt`) → `ok({stored:[ids]})` |
-| `DELETE /v2/sync/:hash` | device sig | Wipe bucket → `ok({wiped:n})` |
+| `DELETE /v2/sync/:hash` | — | Gone (`410 gone-tombstone-via-put`): no one-call wipe; delete per envelope via `PUT [{...deleted:true}]` |
 
 ## Free-tier budget notes
 

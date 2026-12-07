@@ -109,19 +109,21 @@ export async function authenticateDevice(req, env) {
   }
   if (!ok) return null;
 
-  // The stored high-water mark is capped at the server's now: a device
-  // clock running fast would otherwise strand itself -- after correcting
-  // backward every fresh (true-time) ts would fall below the stored future
-  // mark and 401 as a replay. The claim guard still compares against the
-  // presented ts (not the capped value) so rapid sequential writes with
-  // increasing ts never spuriously lose the race on a slow-ticking clock.
-  const storedTs = Math.min(tsNum, now);
+  // The stored high-water mark is the presented ts itself (never capped to
+  // the server's now): capping re-opens the replay window -- a future-dated
+  // ts within the skew window would never advance the mark, so the exact
+  // same signed request could be replayed until the clock catches up, and a
+  // capped write can even move the mark backward. A device whose clock runs
+  // fast is instead stranded until its clock passes the stored future mark
+  // (at most the 5-minute skew window); the client then retries with a fresh
+  // ts. Rapid sequential writes with increasing ts never spuriously lose the
+  // race: the claim guard still compares against the presented ts.
   const claimed = await env.DB.prepare(
     'UPDATE devices SET last_seen_ts = ? WHERE device_id = ? AND last_seen_ts < ?',
   )
-    .bind(storedTs, deviceId, tsNum)
+    .bind(tsNum, deviceId, tsNum)
     .run();
   if ((claimed.meta?.changes ?? 0) !== 1) return null;
-  row.last_seen_ts = storedTs;
+  row.last_seen_ts = tsNum;
   return { deviceId, row };
 }
