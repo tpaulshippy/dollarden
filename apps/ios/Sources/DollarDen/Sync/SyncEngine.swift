@@ -175,14 +175,62 @@ public final class SyncEngine: ObservableObject {
 
   // MARK: - Blind v2 (E2E envelopes over /v2/sync/:hash)
 
-  /// Plaintext sealed inside one envelope: the month scope plus the change.
+  /// Batch applier for one entity: ordered (monthKey, change) items for the
+  /// current month. Throws to abort the pull page WITHOUT advancing
+  /// cursor/applied — the batch retries intact on the next pull (same
+  /// atomicity the pre-generic single-batch write had).
+  ///
+  /// At-least-once contract: a later group's throw (or a crash between
+  /// group flushes) replays already-applied envelopes on retry, so every
+  /// applier MUST tolerate full re-application. The built-in store batch
+  /// satisfies this (LWW-upsert ties skip, absolute sets repeat, cover
+  /// clamps to a no-op, tombstones no-op on re-delivery); custom appliers
+  /// must be idempotent the same way.
+  public typealias EntityBatchApplier = ([(monthKey: String?, change: OutboxChange)]) throws -> Void
+
+  /// Applier registry (plan 07 §3): entity → batch applier. The two
+  /// month-scoped entities (`transaction`, `budget`) default to the
+  /// current-month store (one batch per entity, first-seen order); consumer
+  /// lanes register their entities here. Unknown entities are never
+  /// applied — their versions are recorded and counted so the relay's bytes
+  /// are preserved and never reprocessed.
+  private var entityAppliers: [String: EntityBatchApplier] = [:]
+
+  /// Register a batch applier for a (future) entity. Registered appliers
+  /// take precedence over the built-in transaction/budget store routing.
+  public func registerEntityApplier(_ entity: String, applier: @escaping EntityBatchApplier) {
+    entityAppliers[entity] = applier
+  }
+
+  /// Plaintext sealed inside one envelope: the month scope, the dispatch
+  /// `entity`, plus the change. `entity` defaults to `legacyOutbox` for v1
+  /// payloads (pre-entity seals); `resolvedEntity` maps those to today's
+  /// names so old and new envelopes share one apply path.
   public struct V2Payload: Codable, Equatable {
     public var monthKey: String
+    public var entity: String
     public var change: OutboxChange
 
-    public init(monthKey: String, change: OutboxChange) {
+    public init(monthKey: String, change: OutboxChange, entity: String = SyncEntity.legacyOutbox) {
       self.monthKey = monthKey
+      self.entity = entity
       self.change = change
+    }
+
+    /// Dispatch name: explicit for generic seals, derived for v1 payloads.
+    public var resolvedEntity: String {
+      entity == SyncEntity.legacyOutbox ? SyncEntity.entity(for: change) : entity
+    }
+
+    private enum CodingKeys: String, CodingKey {
+      case monthKey, entity, change
+    }
+
+    public init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      monthKey = try c.decode(String.self, forKey: .monthKey)
+      entity = try c.decodeIfPresent(String.self, forKey: .entity) ?? SyncEntity.legacyOutbox
+      change = try c.decode(OutboxChange.self, forKey: .change)
     }
   }
 
@@ -408,12 +456,13 @@ public final class SyncEngine: ObservableObject {
   }
 
   /// Replay the deferred queue for `monthKey` into `store`: applies all
-  /// queued payloads as one batch (single snapshot write), then deletes the
-  /// file. Returns the applied count. Throws on snapshot-write failure — the
-  /// file is retained and the caller must retry (cursor/applied do not
-  /// advance on failure). A queue-file removal failure also throws (never
-  /// reported as success) so the caller retries the delete instead of
-  /// believing the queue drained.
+  /// queued payloads grouped by entity (one batch per entity through the
+  /// same applier registry the pull path uses, store batch by default),
+  /// then deletes the file. Returns the applied count. Throws on
+  /// snapshot-write failure — the file is retained and the caller must
+  /// retry (cursor/applied do not advance on failure). A queue-file removal
+  /// failure also throws (never reported as success) so the caller retries
+  /// the delete instead of believing the queue drained.
   @discardableResult
   public func replayDeferred(monthKey: String, store: BudgetStore) async throws -> Int {
     let directory = store.directoryURL
@@ -426,11 +475,30 @@ public final class SyncEngine: ObservableObject {
       throw DeferredError.corruptFile(monthKey: monthKey)
     }
     guard !queued.isEmpty else { return 0 }
-    try store.applyRemoteBatch(
-      queued.map { ($0.monthKey, $0.change) }, monthKey: monthKey)
+    var order: [String] = []
+    var batches: [String: [OutboxChange]] = [:]
+    for payload in queued {
+      let entity = payload.resolvedEntity
+      if batches[entity] == nil { order.append(entity) }
+      batches[entity, default: []].append(payload.change)
+    }
+    for entity in order {
+      let changes = batches[entity] ?? []
+      let applier = entityAppliers[entity] ?? storeBatchApplier(store: store, monthKey: monthKey)
+      try applier(changes.map { (monthKey, $0) })
+    }
     try FileManager.default.removeItem(
       at: Self.deferredFileURL(monthKey: monthKey, directory: directory))
     return queued.count
+  }
+
+  /// Built-in batch routing for the two month-scoped entities: both fold
+  /// into `store` for `monthKey` (single snapshot write per entity group).
+  private func storeBatchApplier(store: BudgetStore, monthKey: String) -> EntityBatchApplier {
+    { items in
+      try store.applyRemoteBatch(
+        items.map { ($0.monthKey ?? monthKey, $0.change) }, monthKey: monthKey)
+    }
   }
 
   /// File key for a household: the live Keychain file key when present,
@@ -446,10 +514,12 @@ public final class SyncEngine: ObservableObject {
   }
 
   /// Seal every pending outbox entry into one envelope per change.
-  /// Reuses the outbox's stable `envelopeId`s (backfilling legacy rows
-  /// first), so a retry re-sends identical ids — no server dupes.
-  /// Plaintext = JSON `{monthKey, change}` sealed with the household file
-  /// key; nonce (12B) and ciphertext+tag travel as std-base64.
+  /// Reuses the entries' stable `id`s, so a retry re-sends identical ids —
+  /// no server dupes. Plaintext = JSON `{monthKey, entity, change}` sealed
+  /// with the household file key; nonce (12B) and ciphertext+tag travel as
+  /// std-base64. The plaintext envelope `entity` stays `"outbox"` for every
+  /// entry (uniform metadata — the relay learns nothing); the dispatch
+  /// entity rides INSIDE the sealed payload.
   ///
   /// Threading: MainActor wrapper (reads outbox + Keychain handles); the
   /// ChaChaPoly seal itself runs in the nonisolated `sealOnePlaintext`
@@ -463,22 +533,20 @@ public final class SyncEngine: ObservableObject {
     } catch {
       throw SyncClient.SyncError.missingIdentity
     }
-    outbox.assignEnvelopeIdsIfMissing()
     let key = try v2FileKey(householdId: householdId)
-    let changes = outbox.pending
-    let scopes = outbox.monthKeys
-    let ids = outbox.envelopeIds
+    let entries = outbox.entries
     var envelopes: [SyncClient.E2EEnvelope] = []
-    envelopes.reserveCapacity(changes.count)
+    envelopes.reserveCapacity(entries.count)
     let now = Self.v2ISO.string(from: Date())
-    for (i, change) in changes.enumerated() {
-      let scope = i < scopes.count ? scopes[i] : ""
-      let id = i < ids.count ? ids[i].uuidString : UUID().uuidString
-      let plaintext = try JSONEncoder().encode(V2Payload(monthKey: scope, change: change))
+    for entry in entries {
+      let plaintext = try JSONEncoder().encode(
+        V2Payload(
+          monthKey: entry.monthKey ?? "", change: entry.change,
+          entity: entry.entity))
       let (nonceB64, ctB64) = try Self.sealOnePlaintext(plaintext, key: key)
       envelopes.append(
         SyncClient.E2EEnvelope(
-          kid: kid, householdHash: hash, id: id,
+          kid: kid, householdHash: hash, id: entry.id.uuidString,
           updatedAt: now, deviceId: creds.deviceId.uuidString,
           nonce: nonceB64,
           ciphertext: ctB64))
@@ -517,20 +585,37 @@ public final class SyncEngine: ObservableObject {
 
   /// Apply remote envelopes to `store` without re-enqueueing.
   ///
-  /// Policy (explicit):
+  /// Generic dispatch (plan 07 §3), same policy for every entity:
   /// - Version-map dedupe: `applied[id] = updatedAt` (persisted per hash,
   ///   cap 2000). Skip when `stored >= incoming` (handles relay LWW
   ///   replacement: same id with a newer `updatedAt` re-applies). Each id is
   ///   recorded AS it is applied, so one bad envelope never blocks the rest.
+  /// - Unknown envelope entities (future writers seal a non-`"outbox"`
+  ///   envelope entity): version-recorded + counted WITHOUT decrypting —
+  ///   the relay's bytes are preserved and never reprocessed.
+  /// - Unknown payload entities: version-recorded + counted without
+  ///   applying (old clients ignore them; the relay round-trips them).
   /// - Decode/decrypt failures: skip + count, publish `lastSyncWarning`,
   ///   continue with the next envelope (never throw mid-batch).
+  /// - `deleted=true` envelopes (foreign/future writer): the named row is
+  ///   tombstoned — a `.transaction` payload becomes
+  ///   `.deleteTransaction(id:at:)` at the envelope's clock; other payloads
+  ///   are preserved without applying. (This writer always seals
+  ///   `deleted=false`; the tombstone bit rides inside the sealed change so
+  ///   the relay learns nothing new.)
   /// - Month routing: payloads whose `monthKey != store.month` go to the
   ///   persisted deferred queue (`deferred-<monthKey>.json`, uncapped) for
-  ///   later `replayDeferred`; only current-month payloads hit the store
-  ///   (as ONE `applyRemoteBatch` — single snapshot write). Deferred files
-  ///   persist only AFTER that batch write succeeds, so a throw leaves no
+  ///   later `replayDeferred` — carrying the CONVERTED change, so a foreign
+  ///   tombstone replays as a tombstone, never as a live row. `nil`
+  ///   (household) scopes are preserved without applying, never coerced
+  ///   onto the open month. Non-empty scopes must be valid `YYYY-MM`
+  ///   (`isValidMonthKey`) before they can name deferred files. Only
+  ///   current-month payloads hit the appliers (ONE batch per entity,
+  ///   first-seen order — single snapshot write per store). Deferred files
+  ///   persist only after all batches succeed, so a throw leaves no
   ///   deferred dupes on retry (envelopes retained, cursor/applied do not
-  ///   advance on failure).
+  ///   advance on failure; per-group version flushes make retries skip
+  ///   already-applied groups).
   /// Returns the number of newly applied envelopes.
   @discardableResult
   public func applyRemoteEnvelopes(
@@ -540,16 +625,30 @@ public final class SyncEngine: ObservableObject {
     var versions = v2LoadAppliedVersions(hash: hash)
     let storeMonth = store.month.monthKey
     let directory = store.directoryURL
-    var currentBatch: [(monthKey: String, change: OutboxChange)] = []
-    var currentIds: [String: String] = [:]
+    let storeApplier = storeBatchApplier(store: store, monthKey: storeMonth)
+    // Ordered entity groups (first-seen order), each applied as one batch.
+    // Items always carry a concrete month scope here: household (`nil`)
+    // scopes are preserved without applying (see below), never coerced.
+    var groups: [(entity: String, items: [(id: String, updatedAt: String, monthKey: String, change: OutboxChange)])] = []
+    var groupIndex: [String: Int] = [:]
     var deferredByMonth: [String: [V2Payload]] = [:]
     var newlyApplied = 0
     var skipped = 0
+
+    func record(_ id: String, _ updatedAt: String) {
+      versions[id] = updatedAt
+      newlyApplied += 1
+    }
 
     for envelope in envelopes {
       // Version-map skip: stored >= incoming means already applied (or a
       // stale relay replacement) — skip without decrypting.
       if let stored = versions[envelope.id], stored >= envelope.updatedAt {
+        continue
+      }
+      // Unknown envelope entity (future writer): preserve without decrypting.
+      if envelope.entity != SyncEntity.legacyOutbox {
+        record(envelope.id, envelope.updatedAt)
         continue
       }
       let payload: V2Payload
@@ -559,35 +658,93 @@ public final class SyncEngine: ObservableObject {
         skipped += 1
         continue
       }
-      guard Self.isValidMonthKey(payload.monthKey) else {
+      var change = payload.change
+      if envelope.deleted {
+        // Foreign tombstone: only a transaction row id is nameable.
+        switch payload.change {
+        case .transaction(let tx):
+          change = .deleteTransaction(
+            id: tx.id,
+            at: Self.v2ISO.date(from: envelope.updatedAt) ?? Date())
+        case .deleteTransaction:
+          break
+        default:
+          record(envelope.id, envelope.updatedAt)
+          continue
+        }
+      }
+      let entity = payload.resolvedEntity
+      // Empty scope = household-scoped (or legacy v1 entry sealed without a
+      // scope): applies to the current store, never deferred, never skipped.
+      // Non-empty scopes must be valid `YYYY-MM` before they can name
+      // deferred files.
+      let scope: String? = payload.monthKey.isEmpty ? nil : payload.monthKey
+      guard let scope else {
+        // Household scope: no household appliers exist yet, so preserve
+        // (record + count) rather than coercing onto the open month — an
+        // empty scope must never overwrite the current month's budget.
+        record(envelope.id, envelope.updatedAt)
+        continue
+      }
+      // Non-empty scopes must be valid `YYYY-MM` before they can name
+      // deferred files (path-traversal guard); anything else is skipped.
+      guard Self.isValidMonthKey(scope) else {
         skipped += 1
         continue
       }
-      if payload.monthKey != storeMonth {
-        var queued = try deferredByMonth[payload.monthKey]
-          ?? loadDeferredPayloads(monthKey: payload.monthKey, directory: directory)
-        queued.append(payload)
-        // No cap: evicting here while recording the version below would drop
-        // user changes the server will never resend (cursor already passed).
-        deferredByMonth[payload.monthKey] = queued
-        // Record the id immediately (one bad envelope never blocks rest).
-        versions[envelope.id] = envelope.updatedAt
-        newlyApplied += 1
+      if scope != storeMonth {
+        // Off-month: defer month-scoped payloads (with the CONVERTED change,
+        // so a foreign tombstone replays as a tombstone, never as a live
+        // row), preserve anything else. Deferred is month routing only.
+        if entity == SyncEntity.transaction || entity == SyncEntity.budget {
+          var queued = try deferredByMonth[scope]
+            ?? loadDeferredPayloads(monthKey: scope, directory: directory)
+          queued.append(
+            V2Payload(monthKey: payload.monthKey, change: change, entity: payload.entity))
+          // No cap: evicting here while recording the version below would
+          // drop user changes the server will never resend (cursor passed).
+          deferredByMonth[scope] = queued
+          // Record the id immediately (one bad envelope never blocks rest).
+          record(envelope.id, envelope.updatedAt)
+        } else {
+          record(envelope.id, envelope.updatedAt)
+        }
         continue
       }
-      currentBatch.append((payload.monthKey, payload.change))
-      currentIds[envelope.id] = envelope.updatedAt
+      let known =
+        entity == SyncEntity.transaction || entity == SyncEntity.budget
+        || entityAppliers[entity] != nil
+      if !known {
+        // Unknown payload entity: preserve (record + count, never apply).
+        record(envelope.id, envelope.updatedAt)
+        continue
+      }
+      if let i = groupIndex[entity] {
+        groups[i].items.append(
+          (envelope.id, envelope.updatedAt, scope, change))
+      } else {
+        groupIndex[entity] = groups.count
+        groups.append(
+          (entity, [(envelope.id, envelope.updatedAt, scope, change)]))
+      }
+      // NOTE: versions for grouped items record only AFTER their batch
+      // succeeds (below) — a throw retries the whole page intact.
     }
-    // Single snapshot write for the current-month batch FIRST. On failure the
-    // in-memory `versions` (including deferred ids) is NOT persisted,
-    // deferred files are NOT touched, and the throw propagates — the caller
-    // must not advance cursor/applied, and a retry sees no dupes.
-    if !currentBatch.isEmpty {
-      try store.applyRemoteBatch(currentBatch, monthKey: storeMonth)
-      for (id, ts) in currentIds { versions[id] = ts }
-      newlyApplied += currentBatch.count
+    // One batch per entity, first-seen order. Each success flushes its
+    // versions durably, so a later group's throw retries only the
+    // unapplied remainder (re-application is safe: see the applier
+    // contract — the built-in store batch is idempotent under full
+    // re-application via LWW-upsert/absolute-set/clamp/no-op-delete).
+    // Deferred files still persist only after ALL batches succeed, so a
+    // throw leaves no deferred dupes on retry.
+    for group in groups {
+      let applier = entityAppliers[group.entity] ?? storeApplier
+      try applier(group.items.map { ($0.monthKey, $0.change) })
+      for item in group.items { versions[item.id] = item.updatedAt }
+      newlyApplied += group.items.count
+      v2StoreAppliedVersions(versions, hash: hash)
     }
-    // Only after the batch succeeds do deferred queues persist (throwing
+    // Only after the batches succeed do deferred queues persist (throwing
     // file writes) and the version map flush: a write failure propagates
     // before anything is marked applied, so a retry resends from the server.
     for (mKey, queued) in deferredByMonth {
