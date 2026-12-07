@@ -2,12 +2,12 @@
 
 Fork of `actualbudget/actual` (MIT). Goal: keep the Actual web client + envelope UX, replace `actual-server` with a Cloudflare-native backend that fits entirely in Workers Free + D1 Free + R2 Free + Pages Free.
 
-Related assessment: `../everydollar-alternatives-assessment.md` §§6–7.
+Related assessment in the parent directory (§§6–7).
 
 ## 1. Why this fork
 
-- EveryDollar Premium ($79.99/yr) wins on simple zero-based + coaching; loses on automation, investing, sync reliability.
-- Only permissive-license (MIT/Apache/BSD/ISC/MPL) open-source app with genuine EveryDollar/YNAB UX is Actual Budget (MIT). Everything comparable (Maybe/Sure, Firefly III, Wealthfolio, Ghostfolio, OpenBudgeteer, BudgetZero, Paisa, hledger, Monekin) is AGPL/GPL and disqualified.
+- Commercial zero-based budgeting apps win on simplicity and coaching; they lag on automation, investing, and sync reliability.
+- Only permissive-license (MIT/Apache/BSD/ISC/MPL) open-source app with genuine zero-based-budgeting UX is Actual Budget (MIT). Everything comparable (Maybe/Sure, Firefly III, Wealthfolio, Ghostfolio, OpenBudgeteer, BudgetZero, Paisa, hledger, Monekin) is AGPL/GPL and disqualified.
 - `actual-server` needs a stateful Node + persistent `/data` (port 5006). It cannot run on Workers/Pages (stateless, no Docker, no disk). Hence a re-platform, not a lift-and-shift.
 - Reference pattern for E2E + free-tier ops: `tpaulshippy/keep-cooking` (MIT) — one Worker + one D1 + one R2, blind E2E blobs, invite-code device enrollment.
 
@@ -48,7 +48,7 @@ Worker per `POST /sync` does: verify JWT → indexed `SELECT since` → `INSERT 
 
 ## 5. Cron — what needs it and what doesn't
 
-Stock Actual has no cron. Cron (≤5 defs; realistic: one hourly `0 * * * *` fanning out via Queue) buys EveryDollar-style background freshness:
+Stock Actual has no cron. Cron (≤5 defs; realistic: one hourly `0 * * * *` fanning out via Queue) buys commercial-style background freshness:
 
 - Needs cron: background bank pull while closed; OAuth/PSD2 90-day re-consent upkeep + revoked-link detection; scheduled autopost + bill-due/overspend/low-balance alerts; price/snapshot janitor; session cleanup; DLQ retries.
 - No cron needed: open-and-sync, manual import, budgeting, rules, reports, E2E merge — all on-demand.
@@ -100,6 +100,6 @@ Aggregator fallback stays second: US/CA SimpleFIN ($15/yr flat, ~daily refresh).
 - Full native iOS build with sync, backend = the dollarden Worker shim in this repo (not upstream `actual-server`, not local-only-first).
 - Phase 1 — Worker shim (`api/` only, do not touch `packages/`): Hono/plain Worker, D1 (`users, sessions, files, messages, merkle`) + R2 (`file-*.blob`), `POST /sync` protobuf compat + JWT sessions (bcrypt at login only), `wrangler.toml` + migrations + deploy README. Contract: unmodified upstream Actual web client syncs against it. Validate: `wrangler deploy --dry-run` + sync round-trip tests.
 - Phase 1.5 — First bank sync = email alerts (opt-in): port `tpaulshippy/actual-email-sync` to the shim instead of starting with aggregators. Single hourly cron fetches alert emails (Gmail API/IMAP creds in Worker env secrets) → regex parser engine (ported parsers: Fidelity first, then parser-template library) → stage in D1 (`email_parsers`, `transactions`, `transaction_flags` tables mirroring upstream `spending.db`) → dedup → insert via the shim's own `POST /sync` message path (never direct-SQLite writes; keeps changelog/merkle + E2E correct). LLM parser wizard stays BYO-key and runs on-demand outside the free-tier hot path, with parser CRUD/test UI living in the iOS/web client later. Adaptation is pre-authorized (same owner, MIT both sides) — port freely, upstream improvements back to `actual-email-sync` where they make sense standalone. Aggregator passthrough (SimpleFIN/Enable Banking) follows as the second sync source reusing the same stage → dedup → sync-insert pipeline.
-- Phase 2 — Native iOS app (`apps/ios/` only): SwiftUI iOS 17+, EveryDollar-style zero-based UX (monthly plan: income → assign every dollar → track → cover overspending), offline-first store, no-login local identity + blind E2E sync against the shim's `/v2` routes, kc3 invite-code device enrollment + opaque E2E blobs mirroring `tpaulshippy/keep-cooking`. No PWA wrapper, no Electron, no changes to `packages/` (the `/v2` blind-sync addition to `api/` is additive and keeps web-client compat).
+- Phase 2 — Native iOS app (`apps/ios/` only): SwiftUI iOS 17+, zero-based UX (monthly plan: income → assign every dollar → track → cover overspending), offline-first store, no-login local identity + blind E2E sync against the shim's `/v2` routes, kc3 invite-code device enrollment + opaque E2E blobs mirroring `tpaulshippy/keep-cooking`. No PWA wrapper, no Electron, no changes to `packages/` (the `/v2` blind-sync addition to `api/` is additive and keeps web-client compat).
 - Repo layout mirrors keep-cooking: `api/` (Worker) + `apps/ios/` (SwiftUI). Upstream `packages/` stays pristine so monthly Actual rebases stay a small tax (plan §"stay current": thin shim, never fork `loot-core`).
 - Blind E2E lane landed in `api/` (additive, web-client compat kept): `POST /v2/devices` + self-revoke, `GET/PUT/DELETE /v2/sync/:hash` (opaque envelopes, Ed25519 device sigs, LWW; migration `0003_e2e.sql`).
