@@ -1,0 +1,14 @@
+.github/workflows/nickel-note-api.yml
+  h_6bbd00fe0a456a 92-94,97
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "1465ab3a6142edef63bcc3fefbe798dc31ef70cb",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
