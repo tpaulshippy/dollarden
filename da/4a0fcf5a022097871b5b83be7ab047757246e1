@@ -1,0 +1,22 @@
+plans/01-check-number.md
+  h_6bbd00fe0a456a 1-83
+plans/02-pending-and-trash.md
+  h_6bbd00fe0a456a 1-100
+plans/03-payees.md
+  h_6bbd00fe0a456a 1-119
+plans/04-manual-accounts.md
+  h_6bbd00fe0a456a 1-127
+plans/README.md
+  h_6bbd00fe0a456a 11-14
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "da4a0fcf5a022097871b5b83be7ab047757246e1",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
