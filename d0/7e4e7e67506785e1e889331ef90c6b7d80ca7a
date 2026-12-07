@@ -1,0 +1,26 @@
+.github/workflows/ios-testflight.yml
+  h_6bbd00fe0a456a 38,45
+apps/ios/Config/PrivacyInfo.xcprivacy
+  h_6bbd00fe0a456a 7-10,18-24,26,29-43,46,49-50
+apps/ios/DollarDen.xcodeproj/project.pbxproj
+  h_6bbd00fe0a456a 13,41,59,90-97,217
+apps/ios/DollarDen/Assets.xcassets/AppIcon.appiconset/Contents.json
+  h_6bbd00fe0a456a 1-14
+apps/ios/README-TestFlight.md
+  h_6bbd00fe0a456a 21-25,61
+apps/ios/ci_scripts/ci_pre_xcodebuild.sh
+  h_6bbd00fe0a456a 20,53-54
+apps/ios/project.yml
+  h_6bbd00fe0a456a 59-61
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d07e4e7e67506785e1e889331ef90c6b7d80ca7a",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
