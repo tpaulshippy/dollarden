@@ -23,6 +23,14 @@ public final class BudgetStore: ObservableObject {
   public private(set) var expungedUnassignedCents: Int = 0
   /// Set when the on-disk snapshot fails to decode (file moved aside, see `load()`).
   @Published public private(set) var lastLoadError: String?
+  /// Canonical payees + raw-name aliases (plan 03). Household-shared data
+  /// tunneled through the blind sync as `payee` / `payee-alias` envelopes;
+  /// rows sync by id with LWW on `updatedAt`. Persisted in the HOUSEHOLD
+  /// file (`household-payees.json`), not the monthly snapshot — aliases are
+  /// shared per-household, so every month store in the directory reads and
+  /// writes the same rows.
+  @Published public private(set) var payees: [Payee] = []
+  @Published public private(set) var aliases: [PayeeAlias] = []
 
   private let fileURL: URL
   private let outbox: OutboxStore
@@ -41,6 +49,8 @@ public final class BudgetStore: ObservableObject {
     self.tombstones = [:]
     self.expungedUnassignedCents = 0
     load()
+    loadPayeeLedger()
+    if synthesizeMissingPayees() { persistSnapshot() }
   }
 
   // MARK: - Mutations (offline-first: persist + enqueue)
@@ -74,11 +84,24 @@ public final class BudgetStore: ObservableObject {
   public func addTransaction(_ tx: BudgetTransaction) {
     // amountCents is positive-outflow; ignore invalid negatives (UI validates separately).
     guard tx.amountCents >= 0 else { return }
-    transactions.append(tx)
-    if let categoryID = tx.categoryID {
-      mutateCategory(id: categoryID) { $0.spent += tx.amountCents }
+    var next = tx
+    // Canonicalize the payee (plan 03): resolve-or-create the row, link the
+    // id, fill the default category when the sheet picked none. New rows
+    // enqueue as household-scoped sidecars ("" scope) alongside the
+    // month-scoped transaction write — one snapshot + one household write.
+    let sidecars = preparePayeeLink(for: &next, fillCategory: true, clock: Date())
+    transactions.append(next)
+    if let categoryID = next.categoryID {
+      mutateCategory(id: categoryID) { $0.spent += next.amountCents }
     }
-    save(enqueue: .transaction(tx))
+    if sidecars.isEmpty {
+      save(enqueue: .transaction(next))
+    } else {
+      outbox.append(
+        contentsOf: sidecars.map { ($0, "") } + [(.transaction(next), month.monthKey)])
+      savePayeeLedger()
+      persistSnapshot()
+    }
   }
 
   /// Replace the transaction with `tx.id`, adjusting category `spent` by the
@@ -98,11 +121,21 @@ public final class BudgetStore: ObservableObject {
     // adjustments, precede) the stored stamp, which would lose the strict
     // LWW comparison downstream and discard a valid edit. Always advance.
     next.updatedAt = max(Date(), old.updatedAt.addingTimeInterval(0.001))
+    // Re-canonicalize when the payee text changed (plan 03); never override
+    // an explicitly chosen category on edit (the sheet fills at pick time).
+    let sidecars = preparePayeeLink(for: &next, fillCategory: false, clock: next.updatedAt)
     transactions[idx] = next
     if let newCategory = next.categoryID, findCategory(id: newCategory) != nil {
       mutateCategory(id: newCategory) { $0.spent += next.amountCents }
     }
-    save(enqueue: .transaction(next))
+    if sidecars.isEmpty {
+      save(enqueue: .transaction(next))
+    } else {
+      outbox.append(
+        contentsOf: sidecars.map { ($0, "") } + [(.transaction(next), month.monthKey)])
+      savePayeeLedger()
+      persistSnapshot()
+    }
   }
 
   // MARK: - Cleared lifecycle + trash (plan 02)
@@ -211,6 +244,352 @@ public final class BudgetStore: ObservableObject {
     return mutated
   }
 
+  // MARK: - Canonical payees (plan 03)
+
+  /// Household payee ledger file: `household-payees.json` next to the monthly
+  /// snapshots. Missing or corrupt files start empty (corrupt files move aside
+  /// for forensics, mirroring the snapshot path).
+  private var payeeLedgerURL: URL {
+    directoryURL.appendingPathComponent("household-payees.json")
+  }
+
+  private struct PayeeLedger: Codable {
+    var payees: [Payee]
+    var aliases: [PayeeAlias]
+
+    private enum CodingKeys: String, CodingKey { case payees, aliases }
+
+    init(payees: [Payee] = [], aliases: [PayeeAlias] = []) {
+      self.payees = payees
+      self.aliases = aliases
+    }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      payees = try c.decodeIfPresent([Payee].self, forKey: .payees) ?? []
+      aliases = try c.decodeIfPresent([PayeeAlias].self, forKey: .aliases) ?? []
+    }
+  }
+
+  private func loadPayeeLedger() {
+    guard let data = try? Data(contentsOf: payeeLedgerURL) else { return }
+    do {
+      let ledger = try JSONDecoder().decode(PayeeLedger.self, from: data)
+      payees = ledger.payees
+      aliases = ledger.aliases
+    } catch {
+      lastLoadError =
+        "Could not read \(payeeLedgerURL.lastPathComponent): \(error.localizedDescription)"
+      moveAside(payeeLedgerURL)
+    }
+  }
+
+  private func savePayeeLedger() {
+    do {
+      try savePayeeLedgerThrowing()
+    } catch {
+      // Offline-first: keep in-memory state, matching the snapshot path.
+    }
+  }
+
+  private func savePayeeLedgerThrowing() throws {
+    let data = try JSONEncoder().encode(PayeeLedger(payees: payees, aliases: aliases))
+    try data.write(to: payeeLedgerURL, options: .atomic)
+  }
+
+  /// Live (non-tombstoned) payee by id.
+  public func payee(id: UUID) -> Payee? {
+    payees.first(where: { $0.id == id && !$0.tombstone })
+  }
+
+  /// Autocomplete query (plan 03 §2): favorites first, then recency (latest
+  /// transaction referencing the payee), then name. Empty queries list every
+  /// live payee; tombstoned rows never suggest.
+  public func autocompletePayees(_ query: String) -> [Payee] {
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    var lastUsed: [UUID: Date] = [:]
+    for tx in transactions {
+      guard let pid = tx.payeeID else { continue }
+      if let seen = lastUsed[pid] {
+        if tx.date > seen { lastUsed[pid] = tx.date }
+      } else {
+        lastUsed[pid] = tx.date
+      }
+    }
+    return payees.filter { p in
+      guard !p.tombstone else { return false }
+      return q.isEmpty || p.name.localizedCaseInsensitiveContains(q)
+    }.sorted { a, b in
+      if a.favorite != b.favorite { return a.favorite && !b.favorite }
+      let da = lastUsed[a.id] ?? .distantPast
+      let db = lastUsed[b.id] ?? .distantPast
+      if da != db { return da > db }
+      return a.name.localizedCaseInsensitiveCompare(b.name) == .orderedAscending
+    }
+  }
+
+  /// Ordered resolution (plan 03 §3): exact aliases first (case-insensitive),
+  /// then `contains` aliases in `position` order. Tombstoned rows and aliases
+  /// targeting tombstoned payees never win.
+  public func matchPayee(raw: String) -> Payee? {
+    let needle = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !needle.isEmpty else { return nil }
+    let live = Dictionary(
+      uniqueKeysWithValues: payees.filter { !$0.tombstone }.map { ($0.id, $0) })
+    for alias in aliases where !alias.tombstone && alias.match == .exact {
+      guard live[alias.payeeID] != nil else { continue }
+      if alias.pattern.compare(needle, options: .caseInsensitive) == .orderedSame {
+        return live[alias.payeeID]
+      }
+    }
+    let contains = aliases.filter { !$0.tombstone && $0.match == .contains }
+      .sorted { $0.position < $1.position }
+    for alias in contains {
+      guard let target = live[alias.payeeID], !alias.pattern.isEmpty else { continue }
+      if needle.localizedCaseInsensitiveContains(alias.pattern) { return target }
+    }
+    return nil
+  }
+
+  /// Resolve-or-create (plan 03 §3): a hit returns the canonical row with no
+  /// side effects; a miss creates the payee plus an exact alias for the typed
+  /// text. Ids are deterministic on the lowercased name, so two offline
+  /// devices synthesize the SAME row without sync traffic (see
+  /// `DeterministicID`); the `clock` stamps creation (`.distantPast` for
+  /// silent synthesis so any real edit wins LWW, `now` for explicit entry).
+  /// Returns the row plus any outbox sidecars (empty for silent synthesis).
+  @discardableResult
+  private func resolvePayee(raw: String, clock: Date, silent: Bool) -> (Payee, [OutboxChange]) {
+    let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    if let hit = matchPayee(raw: trimmed) { return (hit, []) }
+    let id = DeterministicID.uuid(domain: "payee", key: trimmed.lowercased())
+    let aliasID = DeterministicID.uuid(domain: "payee-alias", key: "\(id.uuidString):exact")
+    var sidecars: [OutboxChange] = []
+    if let idx = payees.firstIndex(where: { $0.id == id }) {
+      // Resurrect a tombstoned row explicitly (merge undo path reuses
+      // `restorePayee`; this only fires when silent synthesis meets a
+      // tombstone, which keeps the tombstone — history stays deleted).
+      if !silent, payees[idx].tombstone {
+        payees[idx].tombstone = false
+        payees[idx].name = trimmed
+        payees[idx].updatedAt = clock
+        sidecars.append(.payee(payees[idx]))
+      }
+    } else {
+      let row = Payee(id: id, name: trimmed, updatedAt: clock)
+      payees.append(row)
+      sidecars.append(.payee(row))
+    }
+    if aliases.firstIndex(where: { $0.id == aliasID }) == nil {
+      let alias = PayeeAlias(
+        id: aliasID, payeeID: id, pattern: trimmed, match: .exact, position: 0,
+        updatedAt: clock)
+      aliases.append(alias)
+      sidecars.append(.payeeAlias(alias))
+    }
+    // No persistence here: callers batch the ledger write with their
+    // snapshot write (single write per mutation, matching `save(enqueue:)`).
+    return (payees.first(where: { $0.id == id })!, silent ? [] : sidecars)
+  }
+
+  /// Link `tx` to its canonical payee (plan 03 §3): resolve-or-create from the
+  /// entered/imported text, stamp the link, keep the canonical display
+  /// spelling, and fill the default category when asked and the sheet picked
+  /// none. The resolution key is the CURRENT display text (falling back to
+  /// `importedName` when it is blank): a link survives only while the text
+  /// still names it, so rename-by-edit drops the stale link and resolves
+  /// fresh instead of silently reverting. `importedName` tracks the latest
+  /// entered/imported text for audit. Returns household sidecars (empty for
+  /// silent synthesis).
+  @discardableResult
+  private func preparePayeeLink(
+    for tx: inout BudgetTransaction, fillCategory: Bool, clock: Date, silent: Bool = false
+  ) -> [OutboxChange] {
+    let display = tx.payee.trimmingCharacters(in: .whitespacesAndNewlines)
+    let raw = display.isEmpty
+      ? (tx.importedName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+      : display
+    guard !raw.isEmpty else { return [] }
+    if let pid = tx.payeeID, let linked = payee(id: pid), linked.name == raw {
+      tx.payee = linked.name
+      if fillCategory, tx.categoryID == nil,
+        let fill = linked.defaultCategoryID, findCategory(id: fill) != nil
+      {
+        tx.categoryID = fill
+      }
+      return []
+    }
+    tx.payeeID = nil
+    let (row, sidecars) = resolvePayee(raw: raw, clock: clock, silent: silent)
+    tx.payeeID = row.id
+    tx.payee = row.name
+    tx.importedName = raw
+    if fillCategory, tx.categoryID == nil,
+      let fill = row.defaultCategoryID, findCategory(id: fill) != nil
+    {
+      tx.categoryID = fill
+    }
+    return sidecars
+  }
+
+  /// Synthesize rows for legacy strings (plan 03 §4.1): every transaction
+  /// with an empty link resolves silently (deterministic, no enqueue).
+  /// Returns true when state mutated (caller persists).
+  @discardableResult
+  private func synthesizeMissingPayees() -> Bool {
+    var mutated = false
+    for i in transactions.indices {
+      guard transactions[i].payeeID == nil else { continue }
+      let raw = (transactions[i].importedName ?? transactions[i].payee)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+      guard !raw.isEmpty else { continue }
+      var tx = transactions[i]
+      _ = preparePayeeLink(for: &tx, fillCategory: false, clock: .distantPast, silent: true)
+      transactions[i] = tx
+      mutated = true
+    }
+    if mutated { savePayeeLedger() }
+    return mutated
+  }
+
+  /// Favorite flag (plan 03 §2). Unknown or unchanged ids are a no-op.
+  public func setPayeeFavorite(id: UUID, favorite: Bool) {
+    guard let idx = payees.firstIndex(where: { $0.id == id && !$0.tombstone }) else { return }
+    guard payees[idx].favorite != favorite else { return }
+    payees[idx].favorite = favorite
+    payees[idx].updatedAt = Date()
+    outbox.append(.payee(payees[idx]), monthKey: "")
+    savePayeeLedger()
+  }
+
+  /// Per-payee default category (plan 03 §2): auto-filled on entry when the
+  /// sheet has none selected. Unknown payees are a no-op; `nil` clears; the
+  /// target must exist unless clearing.
+  public func setPayeeDefaultCategory(id: UUID, categoryID: UUID?) {
+    guard let idx = payees.firstIndex(where: { $0.id == id && !$0.tombstone }) else { return }
+    if let categoryID, findCategory(id: categoryID) == nil { return }
+    guard payees[idx].defaultCategoryID != categoryID else { return }
+    payees[idx].defaultCategoryID = categoryID
+    payees[idx].updatedAt = Date()
+    outbox.append(.payee(payees[idx]), monthKey: "")
+    savePayeeLedger()
+  }
+
+  /// Merge duplicates (plan 03 §4.2): reassign every transaction link to the
+  /// winner (display spelling follows), tombstone the loser, repoint the
+  /// loser's live aliases at the winner. Alias repoints are idempotent;
+  /// transaction reassignments converge per-transaction LWW. One household
+  /// batch + one month batch + one snapshot write + one ledger write.
+  public func mergePayees(winnerID: UUID, loserID: UUID) {
+    guard winnerID != loserID,
+      let winner = payee(id: winnerID),
+      payees.contains(where: { $0.id == loserID && !$0.tombstone })
+    else { return }
+    let at = Date()
+    var household: [OutboxChange] = []
+    var txWrites: [OutboxChange] = []
+    for i in transactions.indices where transactions[i].payeeID == loserID {
+      transactions[i].payeeID = winnerID
+      transactions[i].payee = winner.name
+      transactions[i].updatedAt = max(at, transactions[i].updatedAt.addingTimeInterval(0.001))
+      txWrites.append(.transaction(transactions[i]))
+    }
+    for i in aliases.indices
+    where aliases[i].payeeID == loserID && !aliases[i].tombstone {
+      aliases[i].payeeID = winnerID
+      aliases[i].updatedAt = max(at, aliases[i].updatedAt.addingTimeInterval(0.001))
+      household.append(.payeeAlias(aliases[i]))
+    }
+    if let li = payees.firstIndex(where: { $0.id == loserID }) {
+      payees[li].tombstone = true
+      payees[li].updatedAt = max(at, payees[li].updatedAt.addingTimeInterval(0.001))
+      household.append(.payee(payees[li]))
+    }
+    if !household.isEmpty {
+      outbox.append(contentsOf: household.map { ($0, "") })
+    }
+    if !txWrites.isEmpty {
+      outbox.append(contentsOf: txWrites.map { ($0, month.monthKey) })
+    }
+    savePayeeLedger()
+    persistSnapshot()
+  }
+
+  /// Undo a merge/delete (plan 03 §4.2): un-tombstone the row. Transaction
+  /// history stays reassigned (nothing is lost either way).
+  public func restorePayee(id: UUID) {
+    guard let idx = payees.firstIndex(where: { $0.id == id && $0.tombstone }) else { return }
+    payees[idx].tombstone = false
+    payees[idx].updatedAt = Date()
+    outbox.append(.payee(payees[idx]), monthKey: "")
+    savePayeeLedger()
+  }
+
+  /// LWW upsert for one payee row (synced tombstone rides in-row). Ties keep
+  /// the stored row so re-delivery is a no-op. Unknown ids append.
+  @discardableResult
+  private func applyPayeeInMemory(_ row: Payee) -> Bool {
+    if let idx = payees.firstIndex(where: { $0.id == row.id }) {
+      guard row.updatedAt > payees[idx].updatedAt else { return false }
+      payees[idx] = row
+      return true
+    }
+    payees.append(row)
+    return true
+  }
+
+  /// LWW upsert for one alias row. Same tie rule as payees.
+  @discardableResult
+  private func applyPayeeAliasInMemory(_ row: PayeeAlias) -> Bool {
+    if let idx = aliases.firstIndex(where: { $0.id == row.id }) {
+      guard row.updatedAt > aliases[idx].updatedAt else { return false }
+      aliases[idx] = row
+      return true
+    }
+    aliases.append(row)
+    return true
+  }
+
+  /// Household batch applier for `entity: "payee"` (plan 03 §4.3): LWW-upsert
+  /// every row, then persist the ledger ONCE. Idempotent under full
+  /// re-application (ties skip), satisfying the engine's at-least-once
+  /// contract. Month scope is ignored — payees are household-shared.
+  public func applyPayeeBatch(_ items: [(monthKey: String?, change: OutboxChange)]) throws {
+    var mutated = false
+    for (_, change) in items {
+      if case .payee(let row) = change {
+        mutated = applyPayeeInMemory(row) || mutated
+      }
+    }
+    guard mutated else { return }
+    try savePayeeLedgerThrowing()
+  }
+
+  /// Household batch applier for `entity: "payee-alias"`. Same contract as
+  /// `applyPayeeBatch`.
+  public func applyPayeeAliasBatch(_ items: [(monthKey: String?, change: OutboxChange)]) throws {
+    var mutated = false
+    for (_, change) in items {
+      if case .payeeAlias(let row) = change {
+        mutated = applyPayeeAliasInMemory(row) || mutated
+      }
+    }
+    guard mutated else { return }
+    try savePayeeLedgerThrowing()
+  }
+
+  /// Registry appliers for this store (plan 07 §3 + plan 03 §4.3). The app
+  /// root calls this whenever it builds a fresh engine/store pair so household
+  /// entities dispatch to the CURRENT store (never a stale rebuild).
+  public func registerSyncEntities(on engine: SyncEngine) {
+    engine.registerEntityApplier(SyncEntity.payee) { [self] items in
+      try self.applyPayeeBatch(items)
+    }
+    engine.registerEntityApplier(SyncEntity.payeeAlias) { [self] items in
+      try self.applyPayeeAliasBatch(items)
+    }
+  }
+
   // MARK: - Remote apply (v2 blind sync: no outbox append)
 
   /// Apply a change received from the blind relay WITHOUT re-enqueueing it
@@ -284,8 +663,25 @@ public final class BudgetStore: ObservableObject {
       mutateCategory(id: from) { $0.planned -= amount }
       mutateCategory(id: to) { $0.planned += amount }
       return true
-    case .transaction(let tx):
+    case .transaction(var tx):
       guard tx.amountCents >= 0 else { return false }
+      // Plan 03 §4.3 old-string synthesis: a payload carrying only a display
+      // name attaches its deterministic row silently (no enqueue — remote
+      // changes are already acknowledged; ids converge without traffic).
+      // A linked-but-unknown id stubs the row from the display string; the
+      // real row LWW-wins when its envelope arrives.
+      let payeesBefore = payees.count
+      let aliasesBefore = aliases.count
+      if tx.payeeID == nil {
+        var probe = tx
+        _ = preparePayeeLink(for: &probe, fillCategory: false, clock: .distantPast, silent: true)
+        tx = probe
+      } else if !payees.contains(where: { $0.id == tx.payeeID }) {
+        payees.append(Payee(id: tx.payeeID!, name: tx.payee, updatedAt: .distantPast))
+      }
+      if payees.count != payeesBefore || aliases.count != aliasesBefore {
+        savePayeeLedger()
+      }
       // A tombstone at-or-newer than the live version wins (delete holds);
       // a strictly newer live version resurrects (restore wins) and clears it.
       if let buried = tombstones[tx.id], buried >= tx.updatedAt { return false }
@@ -320,6 +716,17 @@ public final class BudgetStore: ObservableObject {
         guard at > transactions[idx].updatedAt else { return false }
       }
       return expunge(id: id, at: at)
+    case .payee(let row):
+      // Household rows applied at store level (the engine routes them through
+      // the registered batch appliers instead). Same LWW rule; the caller
+      // persists the snapshot while the ledger write happens here.
+      let mutated = applyPayeeInMemory(row)
+      if mutated { savePayeeLedger() }
+      return mutated
+    case .payeeAlias(let row):
+      let mutated = applyPayeeAliasInMemory(row)
+      if mutated { savePayeeLedger() }
+      return mutated
     }
   }
 
@@ -424,6 +831,10 @@ public enum SyncEntity {
   public static let transaction = "transaction"
   /// Month-plan singletons (income/plan/cover share one snapshot).
   public static let budget = "budget"
+  /// Canonical payee rows (plan 03). Household-scoped (monthKey nil).
+  public static let payee = "payee"
+  /// Raw-name → payee alias rows (plan 03). Household-scoped.
+  public static let payeeAlias = "payee-alias"
   /// Legacy marker: v1 payloads predate entities, so the engine derives the
   /// entity from the change instead (see `entity(for:)`).
   public static let legacyOutbox = "outbox"
@@ -434,6 +845,10 @@ public enum SyncEntity {
       return transaction
     case .income, .plan, .cover:
       return budget
+    case .payee:
+      return payee
+    case .payeeAlias:
+      return payeeAlias
     }
   }
 }
@@ -573,6 +988,11 @@ public enum OutboxChange: Codable, Equatable {
   /// Tombstone write from `emptyTrash` (plan 02): permanently drop `id`.
   /// `at` is the tombstone clock — LWW against concurrent live versions.
   case deleteTransaction(id: UUID, at: Date)
+  /// Canonical payee row upsert (plan 03): tombstone rides in-row, LWW on
+  /// the row's `updatedAt`. Household-scoped (monthKey nil).
+  case payee(Payee)
+  /// Raw-name → payee alias upsert (plan 03). Household-scoped.
+  case payeeAlias(PayeeAlias)
 }
 
 /// V1 outbox file shape (pre-plan-07): month scope + change + optional stable
