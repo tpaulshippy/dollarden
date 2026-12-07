@@ -12,6 +12,15 @@ CREATE TABLE IF NOT EXISTS devices (
   public_key TEXT NOT NULL,
   display_name TEXT NOT NULL DEFAULT '',
   revoked_at INTEGER NULL,
+  -- Last accepted x-device-ts (unix millis). The replay guard requires every
+  -- signed request's ts to strictly exceed this value and advances it on
+  -- success, so a captured request can never be replayed.
+  -- NOTE: kept inline in CREATE TABLE (not a separate ALTER) because this
+  -- file is unreleased -- it has never applied to production, so no existing
+  -- DB needs a migration, and a bare ALTER TABLE ... ADD COLUMN would fail
+  -- on replay (duplicate column) and break the deploy job's replay-everything
+  -- rule (see .github/workflows/nickel-note-api.yml).
+  last_seen_ts INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL DEFAULT (unixepoch())
 );
 

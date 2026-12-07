@@ -44,6 +44,14 @@ export const VERSION = '0.1.0';
 const MAX_BODY_BYTES = 20 * 1024 * 1024;
 const MAX_JSON_BYTES = 1024 * 1024;
 
+// v2 envelope body cap (1 MiB, byte-based): PUT/DELETE reject a larger
+// declared Content-Length BEFORE authenticateDevice reads the body, then
+// re-check the actual byte length after reading (a lying header must not
+// slip a huge body through).
+const E2E_MAX_BODY_BYTES = 1_048_576;
+// D1 batch chunk size for v2 envelope upserts (matches sync.js).
+const E2E_UPSERT_CHUNK = 100;
+
 const metrics = {
   startTime: Date.now(),
   syncRequests: 0,
@@ -917,36 +925,90 @@ async function handleEmailOptIn(req, env) {
 // writes require a device signature. Existing /sync/* + /account/* + /email/*
 // routes are untouched for web-client compat.
 
+// Declared-length pre-check for v2 write handlers: reject an oversized
+// Content-Length with 413 BEFORE authenticateDevice reads the body. An
+// unparseable header is ignored here -- the post-read byte check below
+// measures the truth (a lying header must not slip a huge body through).
+function e2eDeclaredTooLarge(req) {
+  const declared = req.headers.get('content-length');
+  if (declared == null) return false;
+  const n = Number(declared);
+  return Number.isFinite(n) && n > E2E_MAX_BODY_BYTES;
+}
+
 async function handleE2EGet(req, env, hash) {
   const url = new URL(req.url);
-  const since = url.searchParams.get('since');
-  if (since !== null && Number.isNaN(Date.parse(since))) {
-    return err('invalid-since', 400);
+  const afterSeqRaw = url.searchParams.get('afterSeq');
+  const limitRaw = url.searchParams.get('limit');
+  let limit = 500;
+  if (limitRaw !== null) {
+    if (!/^[0-9]+$/.test(limitRaw)) return err('invalid-limit', 400);
+    limit = Number(limitRaw);
+    if (!Number.isSafeInteger(limit) || limit < 1) {
+      return err('invalid-limit', 400);
+    }
+    if (limit > 1000) limit = 1000;
   }
-  const rows = (
-    await env.DB.prepare(
-      since === null
-        ? 'SELECT header, nonce, ciphertext FROM e2e_envelopes WHERE household_hash = ? ORDER BY updated_at ASC'
-        : 'SELECT header, nonce, ciphertext FROM e2e_envelopes WHERE household_hash = ? AND updated_at > ? ORDER BY updated_at ASC',
-    )
-      .bind(...(since === null ? [hash] : [hash, since]))
-      .all()
-  ).results ?? [];
+  let rows;
+  if (afterSeqRaw !== null) {
+    // Seq cursor path: paginate by SQLite rowid (no schema change). When
+    // both are present afterSeq wins and `since` is ignored.
+    if (!/^[0-9]+$/.test(afterSeqRaw)) return err('invalid-afterSeq', 400);
+    const afterSeq = Number(afterSeqRaw);
+    if (!Number.isSafeInteger(afterSeq)) return err('invalid-afterSeq', 400);
+    rows =
+      (
+        await env.DB.prepare(
+          `SELECT rowid, header, nonce, ciphertext FROM e2e_envelopes
+           WHERE household_hash = ? AND rowid > ? ORDER BY rowid ASC LIMIT ?`,
+        )
+          .bind(hash, afterSeq, limit)
+          .all()
+      ).results ?? [];
+  } else {
+    // Legacy cursor path: envelopes with updatedAt > since, ordered.
+    const since = url.searchParams.get('since');
+    if (since !== null && Number.isNaN(Date.parse(since))) {
+      return err('invalid-since', 400);
+    }
+    rows =
+      (
+        await env.DB.prepare(
+          since === null
+            ? `SELECT rowid, header, nonce, ciphertext FROM e2e_envelopes
+               WHERE household_hash = ? ORDER BY rowid ASC LIMIT ?`
+            : `SELECT rowid, header, nonce, ciphertext FROM e2e_envelopes
+               WHERE household_hash = ? AND updated_at > ?
+               ORDER BY rowid ASC LIMIT ?`,
+        )
+          .bind(...(since === null ? [hash, limit] : [hash, since, limit]))
+          .all()
+      ).results ?? [];
+  }
   // Blind read: the 64-hex household hash is the capability (no logging of
-  // hashes, envelope bodies, or keys anywhere on this path).
-  return ok(
-    rows.map(r => ({ ...JSON.parse(r.header), nonce: r.nonce, ciphertext: r.ciphertext })),
-  );
+  // hashes, envelope bodies, or keys anywhere on this path). Rows arrive
+  // ORDER BY rowid ASC, so the last row carries the max rowid.
+  const envelopes = rows.map(r => ({
+    ...JSON.parse(r.header),
+    nonce: r.nonce,
+    ciphertext: r.ciphertext,
+  }));
+  return ok({
+    envelopes,
+    lastSeq: rows.length > 0 ? Number(rows[rows.length - 1].rowid) : 0,
+    hasMore: rows.length === limit,
+  });
 }
 
 async function handleE2EPut(req, env, hash) {
+  if (e2eDeclaredTooLarge(req)) return err('batch-too-large', 413);
   const auth = await authenticateDevice(req, env);
   if (!auth) return err('unauthorized', 401);
-  const text = await req.text();
-  if (text.length > MAX_JSON_BYTES) return err('batch-too-large', 413);
+  const buf = new Uint8Array(await req.arrayBuffer());
+  if (buf.length > E2E_MAX_BODY_BYTES) return err('batch-too-large', 413);
   let raw;
   try {
-    raw = JSON.parse(text || '[]');
+    raw = JSON.parse(new TextDecoder().decode(buf) || '[]');
   } catch {
     return err('invalid-payload');
   }
@@ -956,16 +1018,11 @@ async function handleE2EPut(req, env, hash) {
   } catch (e) {
     return err(e.message || 'invalid-envelope', e.status || 400);
   }
-  const stored = [];
-  for (const item of batch) {
-    const existing = await env.DB.prepare(
-      'SELECT updated_at FROM e2e_envelopes WHERE household_hash = ? AND id = ?',
-    )
-      .bind(hash, item.id)
-      .first();
-    // LWW: a strictly older write loses; equal/newer upserts (idempotent
-    // retry of the same envelope still acks its id).
-    if (existing && existing.updated_at > item.updatedAt) continue;
+  // Atomic LWW upsert: one statement per envelope -- the WHERE guard keeps a
+  // strictly older write from clobbering a newer stored row even when two
+  // PUTs interleave (no read-then-write race). Guard-blocked statements
+  // report meta.changes === 0 and their ids are NOT stored (stale, lost).
+  const stmts = batch.map(item => {
     const header = JSON.stringify({
       v: item.v,
       alg: item.alg,
@@ -977,34 +1034,42 @@ async function handleE2EPut(req, env, hash) {
       deviceId: item.deviceId,
       deleted: item.deleted,
     });
-    await env.DB.prepare(
+    return env.DB.prepare(
       `INSERT INTO e2e_envelopes
          (household_hash, id, updated_at, device_id, deleted, header, nonce, ciphertext)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
        ON CONFLICT (household_hash, id) DO UPDATE SET
          updated_at = excluded.updated_at, device_id = excluded.device_id,
          deleted = excluded.deleted, header = excluded.header,
-         nonce = excluded.nonce, ciphertext = excluded.ciphertext`,
-    )
-      .bind(
-        hash,
-        item.id,
-        item.updatedAt,
-        item.deviceId,
-        item.deleted ? 1 : 0,
-        header,
-        item.nonce,
-        item.ciphertext,
-      )
-      .run();
-    stored.push(item.id);
+         nonce = excluded.nonce, ciphertext = excluded.ciphertext
+       WHERE excluded.updated_at >= e2e_envelopes.updated_at`,
+    ).bind(
+      hash,
+      item.id,
+      item.updatedAt,
+      item.deviceId,
+      item.deleted ? 1 : 0,
+      header,
+      item.nonce,
+      item.ciphertext,
+    );
+  });
+  const stored = [];
+  for (let i = 0; i < stmts.length; i += E2E_UPSERT_CHUNK) {
+    const results = await env.DB.batch(stmts.slice(i, i + E2E_UPSERT_CHUNK));
+    results.forEach((r, j) => {
+      if ((r.meta?.changes ?? 0) === 1) stored.push(batch[i + j].id);
+    });
   }
   return ok({ stored });
 }
 
 async function handleE2EDelete(req, env, hash) {
+  if (e2eDeclaredTooLarge(req)) return err('body-too-large', 413);
   const auth = await authenticateDevice(req, env);
   if (!auth) return err('unauthorized', 401);
+  const buf = new Uint8Array(await req.arrayBuffer());
+  if (buf.length > E2E_MAX_BODY_BYTES) return err('body-too-large', 413);
   const result = await env.DB.prepare(
     'DELETE FROM e2e_envelopes WHERE household_hash = ?',
   )

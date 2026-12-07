@@ -110,16 +110,18 @@ final class SyncDecisionTests: XCTestCase {
   // `merkleHead` is only set by `syncNow()` (network) — so it is not asserted
   // here. (Previously misnamed `testUpToDateFastPath` though it never
   // reached `.upToDate`.)
-  func testDecidePullAndPushPaths() throws {
+  func testDecidePullAndPushPaths() async throws {
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     let outbox = OutboxStore(directory: dir)
     let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
-    let engine = SyncEngine(client: client, outbox: outbox)
+    let engine = await SyncEngine(client: client, outbox: outbox)
     // No head yet and empty outbox → pull.
-    XCTAssertEqual(engine.decide(serverMerkle: "abc"), .needsPull(serverMerkle: "abc"))
+    let pull = await engine.decide(serverMerkle: "abc")
+    XCTAssertEqual(pull, .needsPull(serverMerkle: "abc"))
     outbox.append(.income(100))
-    XCTAssertEqual(engine.decide(serverMerkle: "abc"), .needsPush)
+    let push = await engine.decide(serverMerkle: "abc")
+    XCTAssertEqual(push, .needsPush)
   }
 
   func testOutboxChangeRoundTrip() throws {
@@ -165,7 +167,13 @@ private enum TempDirCleanup {
     lock.lock()
     defer { lock.unlock() }
     if !observerInstalled {
-      XCTestObservationCenter.shared.addTestObserver(TempDirReaper.shared)
+      if Thread.isMainThread {
+        XCTestObservationCenter.shared.addTestObserver(TempDirReaper.shared)
+      } else {
+        DispatchQueue.main.sync {
+          XCTestObservationCenter.shared.addTestObserver(TempDirReaper.shared)
+        }
+      }
       observerInstalled = true
     }
     dirs.append(dir)
@@ -212,14 +220,14 @@ private func writeSnapshot(_ month: BudgetMonth, monthKey: String = "2026-12", d
   try data.write(to: dir.appendingPathComponent("budget-\(monthKey).json"), options: .atomic)
 }
 
-private func makeStore(month: BudgetMonth, dir: URL) throws -> (BudgetStore, OutboxStore) {
+private func makeStore(month: BudgetMonth, dir: URL) async throws -> (BudgetStore, OutboxStore) {
   try writeSnapshot(month, dir: dir)
   let outbox = OutboxStore(directory: dir)
-  return (BudgetStore(monthKey: "2026-12", directory: dir, outbox: outbox), outbox)
+  return (await BudgetStore(monthKey: "2026-12", directory: dir, outbox: outbox), outbox)
 }
 
-private func planned(_ name: String, in store: BudgetStore) -> Int? {
-  store.month.groups.flatMap(\.categories).first { $0.name == name }.map(\.planned)
+private func planned(_ name: String, in store: BudgetStore) async -> Int? {
+  await store.month.groups.flatMap(\.categories).first { $0.name == name }.map(\.planned)
 }
 
 private func corruptFiles(named prefix: String, in dir: URL) throws -> [URL] {
@@ -229,61 +237,69 @@ private func corruptFiles(named prefix: String, in dir: URL) throws -> [URL] {
 }
 
 final class CoverOverspendingTests: XCTestCase {
-  func testClampsToSourceRemaining() throws {
+  func testClampsToSourceRemaining() async throws {
     // Source has 10k room, target needs 50k, request 30k → moves 10k.
     let (month, sourceID, targetID) = seedMonth(
       sourcePlanned: 50_000, sourceSpent: 40_000, targetPlanned: 20_000, targetSpent: 70_000)
     let dir = try makeTempDir()
-    let (store, outbox) = try makeStore(month: month, dir: dir)
-    store.coverOverspending(from: sourceID, to: targetID, cents: 30_000)
-    XCTAssertEqual(planned("Source", in: store), 40_000)
-    XCTAssertEqual(planned("Target", in: store), 30_000)
+    let (store, outbox) = try await makeStore(month: month, dir: dir)
+    await store.coverOverspending(from: sourceID, to: targetID, cents: 30_000)
+    let src = await planned("Source", in: store)
+    XCTAssertEqual(src, 40_000)
+    let tgt = await planned("Target", in: store)
+    XCTAssertEqual(tgt, 30_000)
     XCTAssertEqual(outbox.pending, [.cover(from: sourceID, to: targetID, cents: 10_000)])
   }
 
-  func testClampsToTargetNeed() throws {
+  func testClampsToTargetNeed() async throws {
     // Source has 200k room, target needs only 5k, request 30k → moves 5k.
     let (month, sourceID, targetID) = seedMonth(
       sourcePlanned: 200_000, sourceSpent: 0, targetPlanned: 20_000, targetSpent: 25_000)
     let dir = try makeTempDir()
-    let (store, outbox) = try makeStore(month: month, dir: dir)
-    store.coverOverspending(from: sourceID, to: targetID, cents: 30_000)
-    XCTAssertEqual(planned("Source", in: store), 195_000)
-    XCTAssertEqual(planned("Target", in: store), 25_000)
+    let (store, outbox) = try await makeStore(month: month, dir: dir)
+    await store.coverOverspending(from: sourceID, to: targetID, cents: 30_000)
+    let src2 = await planned("Source", in: store)
+    XCTAssertEqual(src2, 195_000)
+    let tgt2 = await planned("Target", in: store)
+    XCTAssertEqual(tgt2, 25_000)
     XCTAssertEqual(outbox.pending, [.cover(from: sourceID, to: targetID, cents: 5_000)])
   }
 
-  func testSameCategoryIsNoOp() throws {
+  func testSameCategoryIsNoOp() async throws {
     let (month, sourceID, _) = seedMonth(
       sourcePlanned: 50_000, sourceSpent: 40_000, targetPlanned: 20_000, targetSpent: 70_000)
     let dir = try makeTempDir()
-    let (store, outbox) = try makeStore(month: month, dir: dir)
-    store.coverOverspending(from: sourceID, to: sourceID, cents: 1_000)
-    XCTAssertEqual(planned("Source", in: store), 50_000)
+    let (store, outbox) = try await makeStore(month: month, dir: dir)
+    await store.coverOverspending(from: sourceID, to: sourceID, cents: 1_000)
+    let src3 = await planned("Source", in: store)
+    XCTAssertEqual(src3, 50_000)
     XCTAssertTrue(outbox.pending.isEmpty)
   }
 
-  func testUnknownCategoryIsNoOp() throws {
+  func testUnknownCategoryIsNoOp() async throws {
     let (month, _, targetID) = seedMonth(
       sourcePlanned: 50_000, sourceSpent: 40_000, targetPlanned: 20_000, targetSpent: 70_000)
     let dir = try makeTempDir()
-    let (store, outbox) = try makeStore(month: month, dir: dir)
-    store.coverOverspending(from: UUID(), to: targetID, cents: 1_000)
-    XCTAssertEqual(planned("Target", in: store), 20_000)
+    let (store, outbox) = try await makeStore(month: month, dir: dir)
+    await store.coverOverspending(from: UUID(), to: targetID, cents: 1_000)
+    let tgt3 = await planned("Target", in: store)
+    XCTAssertEqual(tgt3, 20_000)
     XCTAssertTrue(outbox.pending.isEmpty)
   }
 }
 
 final class AddTransactionTests: XCTestCase {
-  func testNegativeAmountIsIgnored() throws {
+  func testNegativeAmountIsIgnored() async throws {
     let (month, sourceID, _) = seedMonth(
       sourcePlanned: 50_000, sourceSpent: 40_000, targetPlanned: 20_000, targetSpent: 70_000)
     let dir = try makeTempDir()
-    let (store, outbox) = try makeStore(month: month, dir: dir)
-    store.addTransaction(
+    let (store, outbox) = try await makeStore(month: month, dir: dir)
+    await store.addTransaction(
       BudgetTransaction(payee: "Bad", categoryID: sourceID, amountCents: -500))
-    XCTAssertTrue(store.transactions.isEmpty)
-    XCTAssertEqual(planned("Source", in: store), 50_000)
+    let txs = await store.transactions
+    XCTAssertTrue(txs.isEmpty)
+    let src4 = await planned("Source", in: store)
+    XCTAssertEqual(src4, 50_000)
     XCTAssertTrue(outbox.pending.isEmpty)
   }
 }
@@ -308,20 +324,22 @@ final class UnassignedSpentTests: XCTestCase {
 }
 
 final class CorruptFileTests: XCTestCase {
-  func testCorruptSnapshotMovedAsideAndFreshSaveKeepsIt() throws {
+  func testCorruptSnapshotMovedAsideAndFreshSaveKeepsIt() async throws {
     let dir = try makeTempDir()
     let live = dir.appendingPathComponent("budget-2026-12.json")
     try Data("not-json{{{".utf8).write(to: live, options: .atomic)
     let outbox = OutboxStore(directory: dir)
-    let store = BudgetStore(monthKey: "2026-12", directory: dir, outbox: outbox)
-    XCTAssertNotNil(store.lastLoadError)
-    XCTAssertTrue(store.month.groups.isEmpty)
+    let store = await BudgetStore(monthKey: "2026-12", directory: dir, outbox: outbox)
+    let loadErr = await store.lastLoadError
+    XCTAssertNotNil(loadErr)
+    let groups = await store.month.groups
+    XCTAssertTrue(groups.isEmpty)
     XCTAssertFalse(FileManager.default.fileExists(atPath: live.path))
     let corrupt = try corruptFiles(named: "budget-2026-12.json", in: dir)
     XCTAssertEqual(corrupt.count, 1)
 
     // A fresh successful save replaces only the live file, never the corrupt copy.
-    store.setPlannedIncome(100)
+    await store.setPlannedIncome(100)
     XCTAssertTrue(FileManager.default.fileExists(atPath: live.path))
     XCTAssertEqual(try corruptFiles(named: "budget-2026-12.json", in: dir).count, 1)
   }
@@ -346,9 +364,12 @@ final class CorruptFileTests: XCTestCase {
     let outbox = OutboxStore(directory: dir)
     outbox.append(.income(100), monthKey: "2026-12")
     XCTAssertEqual(outbox.monthKeys, ["2026-12"])
+    XCTAssertEqual(outbox.envelopeIds.count, 1)
     let data = try Data(contentsOf: dir.appendingPathComponent("outbox.json"))
     let decoded = try JSONDecoder().decode([EnvelopedChange].self, from: data)
-    XCTAssertEqual(decoded, [EnvelopedChange(monthKey: "2026-12", change: .income(100))])
+    XCTAssertEqual(decoded.map(\.monthKey), ["2026-12"])
+    XCTAssertEqual(decoded.map(\.change), [.income(100)])
+    XCTAssertNotNil(decoded.first?.envelopeId, "append must assign a stable id")
 
     // Reload preserves both change and scope.
     let reloaded = OutboxStore(directory: dir)

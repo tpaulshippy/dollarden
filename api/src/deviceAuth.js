@@ -3,7 +3,7 @@
 //
 // Signed requests carry:
 //   x-device-id  device UUID (D1 devices.device_id)
-//   x-device-ts  unix seconds; |now - ts| <= 300 or the request is rejected
+//   x-device-ts  unix MILLIS; |now - ts| <= 300_000 or the request is rejected
 //   x-device-sig std-b64 Ed25519 signature over deviceCanonicalString()
 //     METHOD\npath+query\nts\nhex(SHA256(body))
 // path+query is the routed path (one leading /api segment stripped, same as
@@ -14,7 +14,9 @@ import { decodeB64Strict } from './e2e.js';
 
 const textEncoder = new TextEncoder();
 
-const SKEW_SECONDS = 300;
+// 5-minute clock skew, in millis (device timestamps are UNIX MILLIS
+// everywhere -- keep-cooking parity).
+const SKEW_MILLIS = 300_000;
 
 async function sha256Hex(bytes) {
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
@@ -41,8 +43,8 @@ function routedPath(url) {
 }
 
 // Returns { deviceId, row } on success, null on any failure (missing
-// headers, clock skew, unknown/revoked device, bad key, bad signature).
-// Callers map null to 401 without distinguishing (no oracle).
+// headers, clock skew, replayed timestamp, unknown/revoked device, bad key,
+// bad signature). Callers map null to 401 without distinguishing (no oracle).
 export async function authenticateDevice(req, env) {
   const deviceId = req.headers.get('x-device-id');
   const ts = req.headers.get('x-device-ts');
@@ -51,18 +53,23 @@ export async function authenticateDevice(req, env) {
   if (!/^[0-9]+$/.test(ts)) return null;
   const tsNum = Number(ts);
   if (!Number.isSafeInteger(tsNum)) return null;
-  const now = Math.floor(Date.now() / 1000);
-  if (Math.abs(now - tsNum) > SKEW_SECONDS) return null;
+  const now = Date.now();
+  if (Math.abs(now - tsNum) > SKEW_MILLIS) return null;
 
   const sig = decodeB64Strict(sigB64);
   if (!sig || sig.length !== 64) return null;
 
   const row = await env.DB.prepare(
-    'SELECT device_id, public_key, revoked_at FROM devices WHERE device_id = ?',
+    'SELECT device_id, public_key, revoked_at, last_seen_ts FROM devices WHERE device_id = ?',
   )
     .bind(deviceId)
     .first();
   if (!row || row.revoked_at !== null) return null;
+
+  // Replay guard: timestamps must strictly increase per device. A client
+  // retrying a dropped response MUST sign with a fresh ts -- a same-ms
+  // concurrent write loses below with 401 and the client retries.
+  if (!(tsNum > (row.last_seen_ts ?? 0))) return null;
 
   const pub = decodeB64Strict(row.public_key);
   if (!pub || pub.length !== 32) return null;
@@ -101,5 +108,16 @@ export async function authenticateDevice(req, env) {
     return null;
   }
   if (!ok) return null;
+
+  // Atomic claim: only the first writer at this ts wins. A concurrent
+  // same-ms request passes the read check above but finds last_seen_ts
+  // already advanced here and gets 401; the client retries with a fresh ts.
+  const claimed = await env.DB.prepare(
+    'UPDATE devices SET last_seen_ts = ? WHERE device_id = ? AND last_seen_ts < ?',
+  )
+    .bind(tsNum, deviceId, tsNum)
+    .run();
+  if ((claimed.meta?.changes ?? 0) !== 1) return null;
+  row.last_seen_ts = tsNum;
   return { deviceId, row };
 }

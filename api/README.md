@@ -16,10 +16,14 @@ normalization stay in the client (plan.md §4).
 | `src/sync.js` | D1 port of `sync-simple.ts` (indexed SELECT-since + batched INSERTs) |
 | `src/email.js` | Phase 1.5 email-alert sync: regex parser engine (Fidelity first), Gmail fetch, stage → dedup → sync-insert, hourly cron fan-out |
 | `src/auth.js` | Salted SHA-256 passwords (WebCrypto) + HS256 JWT sessions |
+| `src/deviceAuth.js` | Ed25519 device signatures (WebCrypto) + millis skew + per-device ts replay guard |
+| `src/devices.js` | Device enrollment (atomic INSERT ... DO NOTHING) + signed self-revocation |
+| `src/e2e.js` | Blind envelope schema: strict b64, canonical millis `updatedAt`, batch cap |
 | `src/validation.js` | Port of `app-sync/validation.ts` + file/group id checks |
 | `src/merkle.js`, `src/timestamp.js`, `src/murmur.js` | Ports of the crdt trie/clock/hash (must match upstream bit-for-bit) |
 | `migrations/0001_init.sql` | D1 schema: `users, sessions, files, messages, merkle_nodes, server_prefs` |
 | `migrations/0002_email_sync.sql` | Phase 1.5 D1 schema: `email_parsers, email_transactions, email_transaction_flags, email_accounts` (mirrors upstream `spending.db`) + seeded Fidelity parsers |
+| `migrations/0003_e2e.sql` | Blind-sync D1 schema: `devices` (incl. `last_seen_ts` replay cursor) + `e2e_envelopes` |
 | `test/` | `node:test` suites (no dev dependencies) |
 | `wrangler.toml` | Worker config (D1 + R2 bindings) |
 
@@ -153,7 +157,7 @@ wrangler secret put JWT_SECRET
 ```bash
 cd api
 
-# Unit + round-trip tests (zero deps, node >= 22): 138 tests, exit 0
+# Unit + round-trip tests (zero deps, node >= 22): 144 tests, exit 0
 node --test test/*.test.js
 
 # Wire-compat against the real @actual-app/crdt protobuf implementation
@@ -241,16 +245,17 @@ Keep-cooking-style opaque outbox sync for the Dollar Den budget client. The
 server is blind: it validates routing shape only, checks
 `householdHash === :hash`, and stores `(header, nonce, ciphertext)`. Reads
 are open (the 64-hex household hash is the capability); writes require an
-Ed25519 device signature (`x-device-id` / `x-device-ts` / `x-device-sig`
-over `METHOD\npath+query\nts\nhex(SHA256(body))`, 5-min skew). All
+Ed25519 device signature (`x-device-id` / `x-device-ts` unix millis /
+`x-device-sig` over `METHOD\npath+query\nts\nhex(SHA256(body))`, 5-min skew,
+strictly increasing per-device ts as a replay guard). All
 `/sync/*` + `/account/*` + `/email/*` routes are untouched.
 
 | Route | Auth | What |
 |---|---|---|
 | `POST /v2/devices` | open | Enroll `{deviceId UUIDv4, publicKey b64-32B, displayName? ≤64}` → 201 / 200 idempotent / 409 key-mismatch / 410 revoked / 400 |
 | `POST /v2/devices/:id/revoke` | device sig | Self-revoke → 404 unknown / 401 bad sig / 403 cross-device / 200 |
-| `GET /v2/sync/:hash[?since=ISO]` | open | Envelopes with `updatedAt > since`, ordered → `ok([...])` |
-| `PUT /v2/sync/:hash` | device sig | Batch ≤500, validate-first, LWW per id → `ok({stored:[ids]})` |
+| `GET /v2/sync/:hash[?since=ISO][?afterSeq=N&limit=M]` | open | Envelopes (`updatedAt > since`, or `rowid > afterSeq`), `ORDER BY rowid`, `limit` default 500 cap 1000 → `ok({envelopes, lastSeq, hasMore})` |
+| `PUT /v2/sync/:hash` | device sig | Batch ≤500, 1 MiB body cap, validate-first, atomic LWW per id (canonical millis `updatedAt`) → `ok({stored:[ids]})` |
 | `DELETE /v2/sync/:hash` | device sig | Wipe bucket → `ok({wiped:n})` |
 
 ## Free-tier budget notes

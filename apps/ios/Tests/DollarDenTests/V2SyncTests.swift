@@ -64,6 +64,7 @@ final class V2SyncTests: XCTestCase {
     E2EKeyManager.deleteFileKey(fileID: householdId)
     E2EKeyManager.deleteFileKey(fileID: HouseholdIdentity.accountName(for: householdId))
     UserDefaults.standard.removeObject(forKey: SyncEngine.v2SinceKey(for: hash))
+    UserDefaults.standard.removeObject(forKey: SyncEngine.v2SeqKey(for: hash))
     UserDefaults.standard.removeObject(forKey: SyncEngine.v2AppliedKey(for: hash))
     if let savedDefault {
       UserDefaults.standard.set(savedDefault, forKey: HouseholdIdentity.householdIDKey)
@@ -115,6 +116,24 @@ final class V2SyncTests: XCTestCase {
     XCTAssertFalse(canonical.contains("\r"))
   }
 
+  func testSignedPathStripsOneApiPrefix() {
+    let base = URL(string: "https://dollarden.app/api")!
+    let routed = base.appendingPathComponent("v2/sync/abc")
+    XCTAssertEqual(
+      SyncClient.signedPath(for: routed), "/v2/sync/abc")
+    // Query survives the strip.
+    var comps = URLComponents(url: routed, resolvingAgainstBaseURL: false)!
+    comps.queryItems = [URLQueryItem(name: "since", value: "x")]
+    XCTAssertEqual(
+      SyncClient.signedPath(for: comps.url!), "/v2/sync/abc?since=x")
+    // No prefix — unchanged. A second /api is kept (only ONE stripped).
+    XCTAssertEqual(
+      SyncClient.signedPath(for: URL(string: "http://localhost:5006/v2/sync/abc")!),
+      "/v2/sync/abc")
+    XCTAssertEqual(
+      SyncClient.signedPath(for: URL(string: "https://h/api/api/x")!), "/api/x")
+  }
+
   // MARK: - Worker wrapper parse/encode (pure, no Keychain)
 
   func testEnvelopeCodableRoundTrip() throws {
@@ -123,18 +142,29 @@ final class V2SyncTests: XCTestCase {
       id: UUID().uuidString, updatedAt: "2026-12-06T00:00:00.000Z",
       deviceId: UUID().uuidString, nonce: Data(repeating: 1, count: 12).base64EncodedString(),
       ciphertext: Data(repeating: 2, count: 48).base64EncodedString())
-    let data = try JSONEncoder().encode([envelope])
+    // Worker ok() wrapper: {status,data:{envelopes,lastSeq,hasMore}}.
+    let wrapper: [String: Any] = [
+      "status": "ok",
+      "data": [
+        "envelopes": [try JSONSerialization.jsonObject(with: JSONEncoder().encode(envelope))],
+        "lastSeq": 7,
+        "hasMore": false,
+      ],
+    ]
+    let data = try JSONSerialization.data(withJSONObject: wrapper)
     let decoded = try SyncClient.decodeListResponse(from: data)
-    XCTAssertEqual(decoded, [envelope])
-    // Contract keys present.
-    let json = try JSONSerialization.jsonObject(with: data) as? [[String: Any]]
-    let keys = Set(json?.first?.keys ?? [:].keys)
+    XCTAssertEqual(decoded.envelopes, [envelope])
+    XCTAssertEqual(decoded.lastSeq, 7)
+    XCTAssertEqual(decoded.hasMore, false)
+    // Contract keys present on the envelope.
+    let envJSON = try JSONSerialization.jsonObject(with: JSONEncoder().encode(envelope)) as? [String: Any]
+    let keys = Set(envJSON?.keys ?? [:].keys)
     XCTAssertTrue(
       ["v", "alg", "kid", "householdHash", "id", "entity", "updatedAt",
        "deviceId", "deleted", "nonce", "ciphertext"].allSatisfy(keys.contains),
       "missing envelope keys: \(keys)")
-    XCTAssertEqual(json?.first?["v"] as? Int, 1)
-    XCTAssertEqual(json?.first?["alg"] as? String, "ChaChaPoly-256")
+    XCTAssertEqual(envJSON?["v"] as? Int, 1)
+    XCTAssertEqual(envJSON?["alg"] as? String, "ChaChaPoly-256")
   }
 
   func testPushWrapperDecode() throws {
@@ -152,8 +182,18 @@ final class V2SyncTests: XCTestCase {
         return XCTFail("expected .decode, got \(error)")
       }
     }
+    // Wrapper shape mismatch (not an ok() wrapper) → .decode.
     XCTAssertThrowsError(
       try SyncClient.decodeListResponse(from: Data("{\"not\":\"array\"}".utf8))
+    ) { error in
+      guard case SyncClient.SyncError.decode = error else {
+        return XCTFail("expected .decode, got \(error)")
+      }
+    }
+    XCTAssertThrowsError(
+      try SyncClient.decodeListResponse(
+        from: Data(
+          "{\"status\":\"ok\",\"data\":{\"envelopes\":[]}}".utf8))
     ) { error in
       guard case SyncClient.SyncError.decode = error else {
         return XCTFail("expected .decode, got \(error)")
@@ -192,13 +232,14 @@ final class V2SyncTests: XCTestCase {
 
   // MARK: - Envelope seal → open round-trip (live Keychain)
 
-  func testSealOpenRoundTrip() throws {
+  func testSealOpenRoundTrip() async throws {
     try requiresKeychain()
     let (savedID, savedSeed) = stashDevice()
     defer { restoreDevice(id: savedID, seed: savedSeed) }
     _ = try DeviceAuth.ensureCredentials()
-    let (householdId, _, hash, kid, savedDefault) = try makeHousehold()
     let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (householdId, _, hash, kid, savedDefault) = try makeHousehold()
     defer { cleanupHousehold(householdId, hash: hash, savedDefault: savedDefault, dir: dir) }
 
     let outbox = OutboxStore(directory: dir)
@@ -206,9 +247,9 @@ final class V2SyncTests: XCTestCase {
     outbox.append(.income(12345), monthKey: "2026-12")
     outbox.append(.transaction(tx), monthKey: "2026-12")
     let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
-    let engine = SyncEngine(client: client, outbox: outbox)
+    let engine = await SyncEngine(client: client, outbox: outbox)
 
-    let envelopes = try engine.sealPendingEnvelopes(
+    let envelopes = try await engine.sealPendingEnvelopes(
       hash: hash, householdId: householdId, kid: kid)
     XCTAssertEqual(envelopes.count, 2)
     for env in envelopes {
@@ -221,23 +262,29 @@ final class V2SyncTests: XCTestCase {
       XCTAssertEqual(Data(base64Encoded: env.nonce)?.count, 12)
       XCTAssertNotNil(UUID(uuidString: env.id))
       XCTAssertNotNil(UUID(uuidString: env.deviceId))
+      // Canonical updatedAt: exactly YYYY-MM-DDTHH:mm:ss.sssZ.
+      XCTAssertNotNil(
+        env.updatedAt.range(of: #"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$"#,
+          options: .regularExpression),
+        "updatedAt must be canonical millis-Z, got \(env.updatedAt)")
     }
-    let first = try engine.openEnvelope(envelopes[0], householdId: householdId)
+    let first = try await engine.openEnvelope(envelopes[0], householdId: householdId)
     XCTAssertEqual(first, SyncEngine.V2Payload(monthKey: "2026-12", change: .income(12345)))
-    let second = try engine.openEnvelope(envelopes[1], householdId: householdId)
+    let second = try await engine.openEnvelope(envelopes[1], householdId: householdId)
     XCTAssertEqual(second.monthKey, "2026-12")
     XCTAssertEqual(second.change, .transaction(tx))
   }
 
   // MARK: - Remote apply is idempotent and skips the outbox (live Keychain)
 
-  func testApplyRemoteDedupesAndSkipsOutbox() throws {
+  func testApplyRemoteDedupesAndSkipsOutbox() async throws {
     try requiresKeychain()
     let (savedID, savedSeed) = stashDevice()
     defer { restoreDevice(id: savedID, seed: savedSeed) }
     _ = try DeviceAuth.ensureCredentials()
-    let (householdId, _, hash, kid, savedDefault) = try makeHousehold()
     let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (householdId, _, hash, kid, savedDefault) = try makeHousehold()
     defer { cleanupHousehold(householdId, hash: hash, savedDefault: savedDefault, dir: dir) }
 
     let categoryID = UUID()
@@ -251,9 +298,9 @@ final class V2SyncTests: XCTestCase {
     try JSONEncoder().encode(Snap(month: seedMonth, transactions: [])).write(
       to: dir.appendingPathComponent("budget-2026-12.json"), options: .atomic)
     let outbox = OutboxStore(directory: dir)
-    let store = BudgetStore(monthKey: "2026-12", directory: dir, outbox: outbox)
+    let store = await BudgetStore(monthKey: "2026-12", directory: dir, outbox: outbox)
     let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
-    let engine = SyncEngine(client: client, outbox: outbox)
+    let engine = await SyncEngine(client: client, outbox: outbox)
     XCTAssertTrue(outbox.pending.isEmpty)
 
     // Remote income + plan + transaction applied without enqueueing.
@@ -267,32 +314,34 @@ final class V2SyncTests: XCTestCase {
     // Seal via a sender engine sharing the same household key.
     let senderOutbox = OutboxStore(directory: dir)
     for (scope, change) in payloads { senderOutbox.append(change, monthKey: scope) }
-    let sender = SyncEngine(
+    let sender = await SyncEngine(
       client: client, outbox: senderOutbox, accountID: "sender-\(UUID().uuidString)")
-    envelopes = try sender.sealPendingEnvelopes(
+    envelopes = try await sender.sealPendingEnvelopes(
       hash: hash, householdId: householdId, kid: kid)
 
-    let applied = try engine.applyRemoteEnvelopes(
+    let applied = try await engine.applyRemoteEnvelopes(
       envelopes, hash: hash, householdId: householdId, store: store)
     XCTAssertEqual(applied, 3)
-    XCTAssertEqual(store.month.plannedIncome, 9999)
-    XCTAssertEqual(
-      store.month.groups.flatMap(\.categories).first(where: { $0.id == categoryID })?.planned,
-      2000)
-    XCTAssertEqual(store.transactions.count, 1)
+    let __income = await store.month.plannedIncome
+    XCTAssertEqual(__income, 9999)
+    let __cats = await store.month.groups.flatMap(\.categories)
+    XCTAssertEqual(__cats.first(where: { $0.id == categoryID })?.planned, 2000)
+    let __txc = await store.transactions.count
+    XCTAssertEqual(__txc, 1)
     XCTAssertTrue(outbox.pending.isEmpty, "remote apply must not re-enqueue")
 
     // Re-delivery is a no-op (dedupe by envelope id): no double spent.
-    let again = try engine.applyRemoteEnvelopes(
+    let again = try await engine.applyRemoteEnvelopes(
       envelopes, hash: hash, householdId: householdId, store: store)
     XCTAssertEqual(again, 0)
-    XCTAssertEqual(store.transactions.count, 1)
-    XCTAssertEqual(
-      store.month.groups.flatMap(\.categories).first(where: { $0.id == categoryID })?.spent,
-      250)
+    let __txc2 = await store.transactions.count
+    XCTAssertEqual(__txc2, 1)
+    let __cats2 = await store.month.groups.flatMap(\.categories)
+    XCTAssertEqual(__cats2.first(where: { $0.id == categoryID })?.spent, 250)
 
-    // Wrong-month payloads are ignored.
-    store.applyRemoteChange(monthKey: "2026-11", change: .income(1))
-    XCTAssertEqual(store.month.plannedIncome, 9999)
+    // Wrong-month payloads route to the deferred queue (not the store).
+    await store.applyRemoteChange(monthKey: "2026-11", change: .income(1))
+    let __income2 = await store.month.plannedIncome
+    XCTAssertEqual(__income2, 9999)
   }
 }

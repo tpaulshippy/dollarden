@@ -111,9 +111,6 @@ public struct SettingsView: View {
         // `fileID` is the local household (stable per-household identifier,
         // NOT the rotating monthKey — enrollment wraps the household's file
         // key, and monthKey changes every month which would orphan it).
-        // TODO(other lane): replace `householdFileID` with
-        // `HouseholdIdentity.sharedEnsure()` / `householdId` when that type
-        // lands; the fallback below keeps this compiling until then.
         Section("Devices") {
           NavigationLink {
             DeviceEnrollmentView(fileID: householdFileID)

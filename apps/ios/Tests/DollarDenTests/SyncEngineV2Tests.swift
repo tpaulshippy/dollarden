@@ -1,0 +1,499 @@
+import CryptoKit
+import Foundation
+import Security
+import XCTest
+
+@testable import DollarDen
+
+/// V2 engine hardening: chunking, version-map (skip + LWW-newer), bad-envelope
+/// policy, deferred routing/replay, stable-id reseal, and device-enrollment
+/// rotation. Live-Keychain tests skip when the runner has no Keychain access.
+final class SyncEngineV2Tests: XCTestCase {
+  // MARK: - Harness
+
+  private func keychainAvailable() -> Bool {
+    let probeID = "probe-\(UUID().uuidString)"
+    do {
+      try E2EKeyManager.generateFileKey(fileID: probeID)
+      E2EKeyManager.deleteFileKey(fileID: probeID)
+      return true
+    } catch {
+      E2EKeyManager.deleteFileKey(fileID: probeID)
+      return false
+    }
+  }
+
+  private func requiresKeychain() throws {
+    guard keychainAvailable() else {
+      throw XCTSkip("Keychain unavailable on this runner — skipping live-Keychain test.")
+    }
+  }
+
+  private func makeTempDir() throws -> URL {
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    return dir
+  }
+
+  private func randomBytes(_ count: Int) throws -> Data {
+    var bytes = [UInt8](repeating: 0, count: count)
+    guard SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes) == errSecSuccess else {
+      throw E2EKeyManager.KeyError.generationFailed
+    }
+    return Data(bytes)
+  }
+
+  private func makeHousehold() throws -> (id: String, code: Data, hash: String, kid: String, saved: String?) {
+    let saved = UserDefaults.standard.string(forKey: HouseholdIdentity.householdIDKey)
+    let householdId = UUID().uuidString
+    let code = try randomBytes(32)
+    try E2EKeyManager.storeRawKey(code, fileID: HouseholdIdentity.accountName(for: householdId))
+    try E2EKeyManager.storeRawKey(code, fileID: householdId)
+    UserDefaults.standard.set(householdId, forKey: HouseholdIdentity.householdIDKey)
+    let hash = HouseholdIdentity.householdHash(syncCode: code, householdId: householdId)
+    let kid = HouseholdIdentity.kid(for: code)
+    return (householdId, code, hash, kid, saved)
+  }
+
+  private func cleanupHousehold(id: String, hash: String, saved: String?, dir: URL?) {
+    E2EKeyManager.deleteFileKey(fileID: id)
+    E2EKeyManager.deleteFileKey(fileID: HouseholdIdentity.accountName(for: id))
+    UserDefaults.standard.removeObject(forKey: SyncEngine.v2SinceKey(for: hash))
+    UserDefaults.standard.removeObject(forKey: SyncEngine.v2SeqKey(for: hash))
+    UserDefaults.standard.removeObject(forKey: SyncEngine.v2AppliedKey(for: hash))
+    if let saved {
+      UserDefaults.standard.set(saved, forKey: HouseholdIdentity.householdIDKey)
+    } else {
+      UserDefaults.standard.removeObject(forKey: HouseholdIdentity.householdIDKey)
+    }
+    if let dir { try? FileManager.default.removeItem(at: dir) }
+  }
+
+  private func stashDevice() -> (String?, Data?) {
+    (UserDefaults.standard.string(forKey: DeviceAuth.deviceIDKey), DeviceAuth.loadPrivateSeed())
+  }
+
+  private func restoreDevice(id: String?, seed: Data?) {
+    if let id {
+      UserDefaults.standard.set(id, forKey: DeviceAuth.deviceIDKey)
+    } else {
+      UserDefaults.standard.removeObject(forKey: DeviceAuth.deviceIDKey)
+    }
+    if let seed {
+      try? DeviceAuth.storePrivateSeed(seed)
+    } else {
+      DeviceAuth.deletePrivateSeed()
+    }
+  }
+
+  private func seedStore(monthKey: String, dir: URL, income: Int = 0) async throws -> (BudgetStore, OutboxStore) {
+    struct Snap: Codable { var month: BudgetMonth; var transactions: [BudgetTransaction] }
+    let month = BudgetMonth(monthKey: monthKey, plannedIncome: income)
+    try JSONEncoder().encode(Snap(month: month, transactions: [])).write(
+      to: dir.appendingPathComponent("budget-\(monthKey).json"), options: .atomic)
+    let outbox = OutboxStore(directory: dir)
+    return (await BudgetStore(monthKey: monthKey, directory: dir, outbox: outbox), outbox)
+  }
+
+  private func sealOne(
+    change: OutboxChange, scope: String, hash: String, householdId: String, kid: String,
+    client: SyncClient
+  ) async throws -> SyncClient.E2EEnvelope {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let outbox = OutboxStore(directory: dir)
+    outbox.append(change, monthKey: scope)
+    let engine = await SyncEngine(client: client, outbox: outbox)
+    let envs = try await engine.sealPendingEnvelopes(
+      hash: hash, householdId: householdId, kid: kid)
+    XCTAssertEqual(envs.count, 1)
+    return envs[0]
+  }
+
+  // MARK: - Chunking (500 boundary, small-batch mock)
+
+  func testChunkEnvelopesBoundary() {
+    func fake(_ i: Int) -> SyncClient.E2EEnvelope {
+      SyncClient.E2EEnvelope(
+        kid: "k", householdHash: String(repeating: "a", count: 64), id: "\(i)",
+        updatedAt: "2026-12-06T00:00:00.000Z", deviceId: UUID().uuidString,
+        nonce: "eA", ciphertext: "eA")
+    }
+    let big = (0..<501).map(fake)
+    let chunks = SyncEngine.chunkEnvelopes(big, size: 500)
+    XCTAssertEqual(chunks.count, 2)
+    XCTAssertEqual(chunks[0].count, 500)
+    XCTAssertEqual(chunks[1].count, 1)
+    XCTAssertEqual(SyncEngine.chunkEnvelopes(Array(big.prefix(500)), size: 500).count, 1)
+    XCTAssertEqual(SyncEngine.chunkEnvelopes([], size: 500), [])
+  }
+
+  func testChunkingSmallBatchesPreservesStableIds() async throws {
+    try requiresKeychain()
+    let (savedID, savedSeed) = stashDevice()
+    defer { restoreDevice(id: savedID, seed: savedSeed) }
+    _ = try DeviceAuth.ensureCredentials()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (hid, _, hash, kid, saved) = try makeHousehold()
+    defer { cleanupHousehold(id: hid, hash: hash, saved: saved, dir: nil) }
+
+    let outbox = OutboxStore(directory: dir)
+    for i in 0..<3 { outbox.append(.income(i), monthKey: "2026-12") }
+    let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
+    let engine = await SyncEngine(client: client, outbox: outbox)
+    await MainActor.run { engine.pushBatchSize = 2 }
+    let sealed = try await engine.sealPendingEnvelopes(hash: hash, householdId: hid, kid: kid)
+    XCTAssertEqual(sealed.count, 3)
+    let batchSize = await engine.pushBatchSize
+    let chunks = SyncEngine.chunkEnvelopes(sealed, size: batchSize)
+    XCTAssertEqual(chunks.count, 2)
+    XCTAssertEqual(chunks[0].count, 2)
+    XCTAssertEqual(chunks[1].count, 1)
+    // Chunking never re-mints: flattened ids equal the sealed ids in order.
+    XCTAssertEqual(chunks.flatMap { $0 }.map(\.id), sealed.map(\.id))
+  }
+
+  // MARK: - Version-map skip + LWW-newer
+
+  func testVersionMapSkipAndLWWNewerApplies() async throws {
+    try requiresKeychain()
+    let (savedID, savedSeed) = stashDevice()
+    defer { restoreDevice(id: savedID, seed: savedSeed) }
+    _ = try DeviceAuth.ensureCredentials()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (hid, _, hash, kid, saved) = try makeHousehold()
+    defer { cleanupHousehold(id: hid, hash: hash, saved: saved, dir: nil) }
+
+    let (store, outbox) = try await seedStore(monthKey: "2026-12", dir: dir)
+    let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
+    let engine = await SyncEngine(client: client, outbox: outbox)
+
+    var env1 = try await sealOne(
+      change: .income(100), scope: "2026-12", hash: hash, householdId: hid, kid: kid,
+      client: client)
+    env1.updatedAt = "2026-12-06T00:00:00.000Z"
+    let __apply1 = try await engine.applyRemoteEnvelopes([env1], hash: hash, householdId: hid, store: store)
+    XCTAssertEqual(__apply1, 1)
+    let __inc100 = await store.month.plannedIncome
+    XCTAssertEqual(__inc100, 100)
+    // Same id + same updatedAt → skip (relay redelivery).
+    let __apply2 = try await engine.applyRemoteEnvelopes([env1], hash: hash, householdId: hid, store: store)
+    XCTAssertEqual(__apply2, 0)
+
+    // Same id, NEWER updatedAt, different payload → LWW applies.
+    var env2 = try await sealOne(
+      change: .income(200), scope: "2026-12", hash: hash, householdId: hid, kid: kid,
+      client: client)
+    env2.id = env1.id
+    env2.updatedAt = "2026-12-07T00:00:00.000Z"
+    let __apply3 = try await engine.applyRemoteEnvelopes([env2], hash: hash, householdId: hid, store: store)
+    XCTAssertEqual(__apply3, 1)
+    let __inc200 = await store.month.plannedIncome
+    XCTAssertEqual(__inc200, 200)
+
+    // Same id, OLDER updatedAt → skip (stale relay replacement).
+    var envOld = try await sealOne(
+      change: .income(1), scope: "2026-12", hash: hash, householdId: hid, kid: kid,
+      client: client)
+    envOld.id = env1.id
+    envOld.updatedAt = "2026-12-05T00:00:00.000Z"
+    let __apply4 = try await engine.applyRemoteEnvelopes([envOld], hash: hash, householdId: hid, store: store)
+    XCTAssertEqual(__apply4, 0)
+    let __inc200b = await store.month.plannedIncome
+    XCTAssertEqual(__inc200b, 200)
+  }
+
+  // MARK: - Bad-envelope skip policy
+
+  func testBadEnvelopeSkipPolicyCountsAndContinues() async throws {
+    try requiresKeychain()
+    let (savedID, savedSeed) = stashDevice()
+    defer { restoreDevice(id: savedID, seed: savedSeed) }
+    _ = try DeviceAuth.ensureCredentials()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (hid, _, hash, kid, saved) = try makeHousehold()
+    defer { cleanupHousehold(id: hid, hash: hash, saved: saved, dir: nil) }
+
+    let (store, outbox) = try await seedStore(monthKey: "2026-12", dir: dir)
+    let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
+    let engine = await SyncEngine(client: client, outbox: outbox)
+
+    var good = try await sealOne(
+      change: .income(50), scope: "2026-12", hash: hash, householdId: hid, kid: kid,
+      client: client)
+    good.updatedAt = "2026-12-06T00:00:00.000Z"
+    var badNonce = good
+    badNonce.id = UUID().uuidString
+    badNonce.nonce = "!!!not-base64!!!"
+    badNonce.updatedAt = "2026-12-06T00:00:01.000Z"
+    var badCt = good
+    badCt.id = UUID().uuidString
+    badCt.ciphertext = Data("tampered".utf8).base64EncodedString()
+    badCt.updatedAt = "2026-12-06T00:00:02.000Z"
+
+    let applied = try await engine.applyRemoteEnvelopes(
+      [badNonce, good, badCt], hash: hash, householdId: hid, store: store)
+    XCTAssertEqual(applied, 1, "one bad envelope never blocks the rest")
+    let __inc50 = await store.month.plannedIncome
+    XCTAssertEqual(__inc50, 50)
+    let __skipped = await engine.lastSkippedCount
+    XCTAssertEqual(__skipped, 2)
+    let __warn = await engine.lastSyncWarning
+    XCTAssertNotNil(__warn)
+
+    // The good id is recorded: redelivery skips without decrypting.
+    let again = try await engine.applyRemoteEnvelopes(
+      [good], hash: hash, householdId: hid, store: store)
+    XCTAssertEqual(again, 0)
+  }
+
+  // MARK: - Deferred round-trip
+
+  func testDeferredRoundTrip() async throws {
+    try requiresKeychain()
+    let (savedID, savedSeed) = stashDevice()
+    defer { restoreDevice(id: savedID, seed: savedSeed) }
+    _ = try DeviceAuth.ensureCredentials()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (hid, _, hash, kid, saved) = try makeHousehold()
+    defer { cleanupHousehold(id: hid, hash: hash, saved: saved, dir: nil) }
+
+    let (store12, outbox) = try await seedStore(monthKey: "2026-12", dir: dir)
+    let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
+    let engine = await SyncEngine(client: client, outbox: outbox)
+
+    var cur = try await sealOne(
+      change: .income(111), scope: "2026-12", hash: hash, householdId: hid, kid: kid,
+      client: client)
+    cur.updatedAt = "2026-12-06T00:00:00.000Z"
+    var other = try await sealOne(
+      change: .income(222), scope: "2026-11", hash: hash, householdId: hid, kid: kid,
+      client: client)
+    other.updatedAt = "2026-12-06T00:00:01.000Z"
+
+    let applied = try await engine.applyRemoteEnvelopes(
+      [cur, other], hash: hash, householdId: hid, store: store12)
+    XCTAssertEqual(applied, 2)
+    let __inc111 = await store12.month.plannedIncome
+    XCTAssertEqual(__inc111, 111)
+    // Cross-month payload did not touch the current store — it persisted.
+    let deferredURL = SyncEngine.deferredFileURL(monthKey: "2026-11", directory: dir)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: deferredURL.path))
+
+    // Opening the other month replays + clears.
+    let store11 = await BudgetStore(monthKey: "2026-11", directory: dir, outbox: outbox)
+    let replayed = try await engine.replayDeferred(monthKey: "2026-11", store: store11)
+    XCTAssertEqual(replayed, 1)
+    let __inc222 = await store11.month.plannedIncome
+    XCTAssertEqual(__inc222, 222)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: deferredURL.path))
+    // Replay is one-shot: a second call finds nothing.
+    let __replay2 = try await engine.replayDeferred(monthKey: "2026-11", store: store11)
+    XCTAssertEqual(__replay2, 0)
+  }
+
+  // MARK: - Stable-id reseal
+
+  func testStableIdResealEquality() async throws {
+    try requiresKeychain()
+    let (savedID, savedSeed) = stashDevice()
+    defer { restoreDevice(id: savedID, seed: savedSeed) }
+    _ = try DeviceAuth.ensureCredentials()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (hid, _, hash, kid, saved) = try makeHousehold()
+    defer { cleanupHousehold(id: hid, hash: hash, saved: saved, dir: nil) }
+
+    let outbox = OutboxStore(directory: dir)
+    outbox.append(.income(1), monthKey: "2026-12")
+    outbox.append(.income(2), monthKey: "2026-12")
+    let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
+    let engine = await SyncEngine(client: client, outbox: outbox)
+
+    let first = try await engine.sealPendingEnvelopes(hash: hash, householdId: hid, kid: kid)
+    let second = try await engine.sealPendingEnvelopes(hash: hash, householdId: hid, kid: kid)
+    XCTAssertEqual(first.map(\.id), second.map(\.id), "reseal must reuse stable ids (no server dupes)")
+
+    // Legacy rows without ids get backfilled once, then stay stable.
+    let legacyDir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: legacyDir) }
+    let legacyJSON = """
+      [{"monthKey":"2026-12","change":{"income":{"_0":9}}}]
+      """.data(using: .utf8)!
+    try legacyJSON.write(to: legacyDir.appendingPathComponent("outbox.json"), options: .atomic)
+    let legacy = OutboxStore(directory: legacyDir)
+    XCTAssertEqual(legacy.pending, [.income(9)])
+    legacy.assignEnvelopeIdsIfMissing()
+    let legacyEngine = await SyncEngine(client: client, outbox: legacy)
+    let a = try await legacyEngine.sealPendingEnvelopes(hash: hash, householdId: hid, kid: kid)
+    let b = try await legacyEngine.sealPendingEnvelopes(hash: hash, householdId: hid, kid: kid)
+    XCTAssertEqual(a.map(\.id), b.map(\.id))
+  }
+}
+
+// MARK: - Device enrollment rotation (mock URLSession, live Keychain for creds)
+
+private final class MockURLProtocol: URLProtocol {
+  static var handler: ((URLRequest) -> (Int, Data))?
+  override class func canInit(with request: URLRequest) -> Bool { true }
+  override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+  override func startLoading() {
+    let (status, data) = Self.handler?(request) ?? (500, Data())
+    let resp = HTTPURLResponse(
+      url: request.url!, statusCode: status, httpVersion: nil, headerFields: nil)!
+    client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+    client?.urlProtocol(self, didLoad: data)
+    client?.urlProtocolDidFinishLoading(self)
+  }
+  override func stopLoading() {}
+}
+
+final class DeviceAuthRotationTests: XCTestCase {
+  private func keychainAvailable() -> Bool {
+    let probeID = "probe-\(UUID().uuidString)"
+    do {
+      try E2EKeyManager.generateFileKey(fileID: probeID)
+      E2EKeyManager.deleteFileKey(fileID: probeID)
+      return true
+    } catch {
+      E2EKeyManager.deleteFileKey(fileID: probeID)
+      return false
+    }
+  }
+
+  private func stashDevice() -> (String?, Data?) {
+    (UserDefaults.standard.string(forKey: DeviceAuth.deviceIDKey), DeviceAuth.loadPrivateSeed())
+  }
+
+  private func restoreDevice(id: String?, seed: Data?) {
+    if let id {
+      UserDefaults.standard.set(id, forKey: DeviceAuth.deviceIDKey)
+    } else {
+      UserDefaults.standard.removeObject(forKey: DeviceAuth.deviceIDKey)
+    }
+    if let seed {
+      try? DeviceAuth.storePrivateSeed(seed)
+    } else {
+      DeviceAuth.deletePrivateSeed()
+    }
+  }
+
+  private func mockSession(handler: @escaping (URLRequest) -> (Int, Data)) -> URLSession {
+    MockURLProtocol.handler = handler
+    let config = URLSessionConfiguration.ephemeral
+    config.protocolClasses = [MockURLProtocol.self]
+    return URLSession(configuration: config)
+  }
+
+  func testEnroll201Returns() throws {
+    guard keychainAvailable() else {
+      throw XCTSkip("Keychain unavailable on this runner.")
+    }
+    let (sid, seed) = stashDevice()
+    defer { restoreDevice(id: sid, seed: seed) }
+    DeviceAuth.deletePrivateSeed()
+    UserDefaults.standard.removeObject(forKey: DeviceAuth.deviceIDKey)
+    let before = try DeviceAuth.ensureCredentials().deviceId
+
+    let session = mockSession { _ in (201, Data("{}".utf8)) }
+    XCTAssertNoThrow(
+      try _ = {
+        let exp = expectation(description: "enroll")
+        var caught: Error?
+        Task {
+          do { try await DeviceAuth.enrollIfNeeded(baseURL: URL(string: "http://localhost:5006")!, session: session) }
+          catch { caught = error }
+          exp.fulfill()
+        }
+        wait(for: [exp], timeout: 5)
+        if let caught { throw caught }
+      }())
+    XCTAssertEqual(DeviceAuth.currentDeviceId, before, "201 must not rotate")
+  }
+
+  func testEnroll200Returns() throws {
+    guard keychainAvailable() else {
+      throw XCTSkip("Keychain unavailable on this runner.")
+    }
+    let (sid, seed) = stashDevice()
+    defer { restoreDevice(id: sid, seed: seed) }
+    DeviceAuth.deletePrivateSeed()
+    UserDefaults.standard.removeObject(forKey: DeviceAuth.deviceIDKey)
+    let before = try DeviceAuth.ensureCredentials().deviceId
+
+    let session = mockSession { _ in (200, Data("{}".utf8)) }
+    let exp = expectation(description: "enroll200")
+    var caught: Error?
+    Task {
+      do { try await DeviceAuth.enrollIfNeeded(baseURL: URL(string: "http://localhost:5006")!, session: session) }
+      catch { caught = error }
+      exp.fulfill()
+    }
+    wait(for: [exp], timeout: 5)
+    XCTAssertNil(caught)
+    XCTAssertEqual(DeviceAuth.currentDeviceId, before)
+  }
+
+  func testEnroll409RotateThen201() throws {
+    guard keychainAvailable() else {
+      throw XCTSkip("Keychain unavailable on this runner.")
+    }
+    let (sid, seed) = stashDevice()
+    defer { restoreDevice(id: sid, seed: seed) }
+    DeviceAuth.deletePrivateSeed()
+    UserDefaults.standard.removeObject(forKey: DeviceAuth.deviceIDKey)
+    let before = try DeviceAuth.ensureCredentials().deviceId
+
+    var calls = 0
+    let session = mockSession { _ in
+      calls += 1
+      return calls == 1 ? (409, Data()) : (201, Data("{}".utf8))
+    }
+    let exp = expectation(description: "rotate")
+    var caught: Error?
+    Task {
+      do { try await DeviceAuth.enrollIfNeeded(baseURL: URL(string: "http://localhost:5006")!, session: session) }
+      catch { caught = error }
+      exp.fulfill()
+    }
+    wait(for: [exp], timeout: 5)
+    XCTAssertNil(caught)
+    XCTAssertEqual(calls, 2)
+    XCTAssertNotEqual(DeviceAuth.currentDeviceId, before, "409 must rotate before retry")
+  }
+
+  func testEnrollRetryRejectThrows() throws {
+    guard keychainAvailable() else {
+      throw XCTSkip("Keychain unavailable on this runner.")
+    }
+    let (sid, seed) = stashDevice()
+    defer { restoreDevice(id: sid, seed: seed) }
+    DeviceAuth.deletePrivateSeed()
+    UserDefaults.standard.removeObject(forKey: DeviceAuth.deviceIDKey)
+    _ = try DeviceAuth.ensureCredentials()
+
+    for retry in [409, 410] {
+      var calls = 0
+      let session = mockSession { _ in
+        calls += 1
+        return calls == 1 ? (409, Data()) : (retry, Data())
+      }
+      let exp = expectation(description: "reject-\(retry)")
+      var caught: Error?
+      Task {
+        do { try await DeviceAuth.enrollIfNeeded(baseURL: URL(string: "http://localhost:5006")!, session: session) }
+        catch { caught = error }
+        exp.fulfill()
+      }
+      wait(for: [exp], timeout: 5)
+      guard let auth = caught as? DeviceAuth.AuthError else {
+        return XCTFail("retry \(retry) must throw .http(\(retry)), got \(String(describing: caught))")
+      }
+      XCTAssertEqual(auth, .http(retry), "retry 409/410 must throw, never silently succeed")
+    }
+  }
+}

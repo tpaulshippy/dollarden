@@ -15,11 +15,7 @@ import SwiftUI
 ///   budget. QR enrollment in Settings → Devices is the only "login".
 /// - Budget/outbox files live under `Documents/<householdID>/`, where
 ///   `householdID` is the local household identifier (sanitized for the
-///   filesystem). TODO(other lane): replace `currentHouseholdID()` /
-///   `ensureLocalIdentity()` with `HouseholdIdentity.sharedEnsure()` /
-///   `householdId` when that type lands; the UserDefaults fallback below
-///   (`SessionManager.storedAccountID ?? "local"`) keeps this compiling until
-///   then.
+///   filesystem via `HouseholdPaths`).
 /// - The `SessionManager` is retained ONLY for legacy JWT sync: its
 ///   `tokenProvider` may be nil (offline-capable — sync surfaces an error
 ///   but the budget works).
@@ -35,7 +31,8 @@ import SwiftUI
 /// - The visible month follows `MonthKey.current`: when the scene returns to
 ///   active after a month rollover, the budget store is rebuilt for the new
 ///   key. The outbox is account-wide (not per-month) and survives the
-///   rollover.
+///   rollover. After every rebuild the deferred queue for the new month is
+///   replayed.
 /// - The single shared `SyncEngine` is created here (its since/merkle cursor
 ///   persists per account via UserDefaults — see `SyncEngine`) and injected
 ///   down the hierarchy with `\.syncEngine`; `SettingsView` uses the injected
@@ -57,23 +54,26 @@ public struct DollarDenApp: App {
   static let householdDefaultsKey = "den.dollar.householdID"
 
   /// Best-known household ID without ensuring (init path, nonisolated).
+  /// Never mints; empty when no identity exists yet (the `.task` mints and
+  /// rebuilds — init stays empty so no `local-<hash>` directory is ever
+  /// created).
   static func currentHouseholdID() -> String {
     if let stored = HouseholdIdentity.storedHouseholdId, !stored.isEmpty {
       return stored
     }
     if let legacy = UserDefaults.standard.string(forKey: householdDefaultsKey),
-      !legacy.isEmpty
+      !legacy.isEmpty, UUID(uuidString: legacy) != nil
     {
       return legacy
     }
-    return SessionManager.storedAccountID ?? "local"
+    return ""
   }
 
-  /// Ensure a local identity exists: persist the household ID, create its
-  /// directory, and ensure both the household secret and the E2E file key
-  /// exist for it (generate on first launch; no-ops afterwards). Never
-  /// throws — failures leave the previous state in place and the UI still
-  /// opens (offline-capable).
+  /// Ensure a local identity exists: persist the household ID and ensure both
+  /// the household secret and the E2E file key exist for it (generate on
+  /// first launch; no-ops afterwards). Never throws — failures leave the
+  /// previous state in place and the UI still opens (offline-capable).
+  /// Creates NO directories (the rebuild owns directory creation).
   @MainActor static func ensureLocalIdentity() -> String {
     // One-time migration: lane-B installs stored the household under the
     // legacy key; adopt it as the canonical identity before ensuring.
@@ -86,31 +86,25 @@ public struct DollarDenApp: App {
         _ = try? HouseholdIdentity.ensureSyncCode(householdId: legacy)
       } else {
         // Pre-UUID placeholder ("local" or a legacy username): mint a real
-        // household and leave the old directory behind (nothing shipped).
+        // household and drop the legacy key (nothing shipped — no migration
+        // of the old directory, which is left behind untouched).
         if let minted = try? HouseholdIdentity.ensureIdentity() {
           UserDefaults.standard.removeObject(forKey: householdDefaultsKey)
-          let directory = Self.directory(for: minted)
-          try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-          if (try? E2EKeyManager.loadFileKey(fileID: minted)) == nil {
-            _ = try? E2EKeyManager.generateFileKey(fileID: minted)
-          }
           return minted
         }
       }
     }
     let id = (try? HouseholdIdentity.ensureIdentity()) ?? currentHouseholdID()
-    UserDefaults.standard.set(id, forKey: householdDefaultsKey)
-    let directory = Self.directory(for: id)
-    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-    if (try? E2EKeyManager.loadFileKey(fileID: id)) == nil {
-      _ = try? E2EKeyManager.generateFileKey(fileID: id)
+    if !id.isEmpty {
+      UserDefaults.standard.set(id, forKey: householdDefaultsKey)
     }
-    // Keep the v1 bundle's file key in sync with the household secret so a
-    // fresh host can seal/open immediately after ensuring.
-    if let code = try? HouseholdIdentity.loadSyncCode(householdId: id),
-      (try? E2EKeyManager.loadFileKey(fileID: id)) != nil
+    // Keep the file key aligned with the secret (best-effort; the seal path
+    // falls back to the secret when the file key is absent).
+    if !id.isEmpty,
+      let code = try? HouseholdIdentity.loadSyncCode(householdId: id),
+      (try? E2EKeyManager.loadFileKey(fileID: id)) == nil
     {
-      _ = code
+      _ = try? E2EKeyManager.storeRawKey(code, fileID: id)
     }
     return id
   }
@@ -118,13 +112,14 @@ public struct DollarDenApp: App {
   public init() {
     let session = SessionManager()
     _session = StateObject(wrappedValue: session)
-    // Nonisolated statics: the initial directory/token come from storage
-    // reads, not the instance. The identity is a local household (never a
-    // login gate); the token may be nil for fresh/offline installs.
+    // Init creates NO directories and performs no Keychain/UserDefaults
+    // writes: stores start empty (or from existing files) until the `.task`
+    // ensures the identity and rebuilds. No `local-<hash>` leftover: an
+    // empty household maps to the `__signedOut` placeholder, never a
+    // `local-` directory.
     let household = Self.currentHouseholdID()
     _householdID = State(initialValue: household)
-    let directory = Self.directory(for: household)
-    try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    let directory = Self.directory(for: household.isEmpty ? nil : household)
     let box = OutboxStore(directory: directory)
     let current = MonthKey.current
     let capturedToken = SessionManager.storedToken
@@ -138,46 +133,10 @@ public struct DollarDenApp: App {
       initialValue: SyncEngine(client: client, outbox: box, accountID: household))
   }
 
-  /// Account-scoped container: one subdirectory per user so two accounts on
-  /// one device never share budget snapshots or the outbox FIFO.
-  /// `nil`/empty (signed out) maps to a deliberately empty placeholder.
-  ///
-  /// The leaf is `<sanitized-prefix>-<hash8>` where `hash8` is the first 8
-  /// hex chars of SHA256(accountID) (CryptoKit; FNV-1a fallback where
-  /// CryptoKit is unavailable). The hash — not the sanitized name — is the
-  /// identity: pure sanitizing collides (`a/b` vs `a_b`) and leaves `.`/`..`
-  /// unsafe, so the raw ID never touches the filesystem.
+  /// Account-scoped container (single source of truth:
+  /// `HouseholdPaths.directory(for:)`). `nil`/empty maps to `__signedOut`.
   public static func directory(for accountID: String?) -> URL {
-    let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-    guard let raw = accountID, !raw.isEmpty else {
-      return base.appendingPathComponent("__signedOut", isDirectory: true)
-    }
-    let sanitized = sanitizeAccountID(raw)
-    let stem = sanitized.isEmpty ? "acct" : String(sanitized.prefix(32))
-    return base.appendingPathComponent("\(stem)-\(shortHash(raw))", isDirectory: true)
-  }
-
-  private static func sanitizeAccountID(_ raw: String) -> String {
-    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_.@"))
-    return raw.unicodeScalars.map { allowed.contains($0) ? String($0) : "_" }.joined()
-  }
-
-  /// Stable 8-hex-char fingerprint of the raw account ID. CryptoKit SHA256
-  /// where available; FNV-1a otherwise (still collision-safe for directory
-  /// purposes — the point is only that distinct IDs map to distinct leaves).
-  private static func shortHash(_ raw: String) -> String {
-    let bytes = Array(raw.utf8)
-    #if canImport(CryptoKit)
-      let digest = SHA256.hash(data: Data(bytes))
-      return digest.prefix(4).map { String(format: "%02x", $0) }.joined()
-    #else
-      var hash: UInt64 = 0xcbf2_9ce4_8422_2325
-      for byte in bytes {
-        hash ^= UInt64(byte)
-        hash &*= 0x100_0000_01b3
-      }
-      return String(format: "%08x", UInt32(truncatingIfNeeded: hash))
-    #endif
+    HouseholdPaths.directory(for: accountID)
   }
 
   /// Swap in fresh stores for `accountID`/`monthKey` (sign-in/out, account
@@ -196,6 +155,10 @@ public struct DollarDenApp: App {
   /// on the main actor; on timeout the swap still proceeds so the UI never
   /// wedges (the stale completion then touches only the detached old
   /// instances, never the new ones).
+  ///
+  /// After every rebuild the deferred queue for the new month is replayed
+  /// (applies + clears) so cross-month envelopes pulled while another month
+  /// was open land as soon as that month is viewed.
   private func rebuild(accountID: String?, monthKey newMonth: String) {
     let oldEngine = engine
     guard oldEngine.isSyncing else {
@@ -220,8 +183,14 @@ public struct DollarDenApp: App {
       baseURL: Config.shimBaseURL, tokenProvider: { currentToken })
     monthKey = newMonth
     outbox = box
-    store = BudgetStore(monthKey: newMonth, directory: directory, outbox: box)
-    engine = SyncEngine(client: client, outbox: box, accountID: accountID)
+    let newStore = BudgetStore(monthKey: newMonth, directory: directory, outbox: box)
+    store = newStore
+    let newEngine = SyncEngine(client: client, outbox: box, accountID: accountID)
+    engine = newEngine
+    // Replay any deferred cross-month payloads for the month just opened.
+    Task { @MainActor in
+      _ = try? await newEngine.replayDeferred(monthKey: newMonth, store: newStore)
+    }
   }
 
   public var body: some Scene {
@@ -235,11 +204,12 @@ public struct DollarDenApp: App {
       }
       .environment(\.syncEngine, engine)
       .task {
-        // Ensure local identity off the init path, then rebuild stores for
-        // it so the E2E key + directory are guaranteed before first paint.
+        // Single rebuild path: ensure identity off the init path, then
+        // rebuild stores for it (E2E key + directory guaranteed before
+        // first paint), replay deferred, and mark ready.
         let id = Self.ensureLocalIdentity()
         householdID = id
-        rebuild(accountID: id, monthKey: MonthKey.current)
+        rebuild(accountID: id.isEmpty ? nil : id, monthKey: MonthKey.current)
         ready = true
       }
       .onChange(of: scenePhase) { _, newPhase in
@@ -248,12 +218,14 @@ public struct DollarDenApp: App {
         guard newPhase == .active else { return }
         let current = MonthKey.current
         guard current != monthKey else { return }
-        rebuild(accountID: householdID, monthKey: current)
+        rebuild(accountID: householdID.isEmpty ? nil : householdID, monthKey: current)
       }
       .onChange(of: householdID) { _, newID in
         // QR join switches households — swap in fresh stores for the new
         // identity (same pattern as the legacy account observers below).
-        rebuild(accountID: newID, monthKey: MonthKey.current)
+        // Rebuilds only on change (`onChange` never fires for equal values).
+        rebuild(
+          accountID: newID.isEmpty ? nil : newID, monthKey: MonthKey.current)
       }
       .onReceive(NotificationCenter.default.publisher(for: DeviceEnrollmentView.didJoinNotification)) { note in
         if let id = note.userInfo?["householdID"] as? String, !id.isEmpty {
@@ -264,12 +236,16 @@ public struct DollarDenApp: App {
         // Legacy JWT sign-out/in only affects the sync token path; the
         // budget stays open on the local household. Rebuild so the engine
         // picks up the current token.
-        rebuild(accountID: householdID, monthKey: MonthKey.current)
+        rebuild(
+          accountID: householdID.isEmpty ? nil : householdID,
+          monthKey: MonthKey.current)
       }
       .onChange(of: session.accountID) { _, _ in
         // Same-user re-login keeps `isSignedIn` true; a changed legacy
         // account still needs a fresh sync cursor.
-        rebuild(accountID: householdID, monthKey: MonthKey.current)
+        rebuild(
+          accountID: householdID.isEmpty ? nil : householdID,
+          monthKey: MonthKey.current)
       }
     }
   }

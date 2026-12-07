@@ -53,18 +53,43 @@ export async function enrollDevice(req, env) {
     return err('invalid-payload');
   }
 
-  const existing = await env.DB.prepare(
+  let existing = await env.DB.prepare(
     'SELECT device_id, public_key, revoked_at FROM devices WHERE device_id = ?',
   )
     .bind(deviceId)
     .first();
   if (!existing) {
-    await env.DB.prepare(
-      'INSERT INTO devices (device_id, public_key, display_name) VALUES (?, ?, ?)',
+    // Atomic claim: concurrent enrolls of the same device each attempt the
+    // INSERT, but only the first row wins -- SELECT-then-INSERT would race
+    // and fault the loser on the PK. ON CONFLICT ... DO NOTHING turns the
+    // loser into a 0-change write; re-read the winner's row below and apply
+    // the usual 200/409/410 rules to it.
+    const claimed = await env.DB.prepare(
+      `INSERT INTO devices (device_id, public_key, display_name)
+       VALUES (?, ?, ?) ON CONFLICT(device_id) DO NOTHING`,
     )
       .bind(deviceId, publicKey, displayName)
       .run();
-    return json({ status: 'ok', data: { deviceId } }, 201);
+    if ((claimed.meta?.changes ?? 0) === 1) {
+      return json({ status: 'ok', data: { deviceId } }, 201);
+    }
+    // Lost the race (or the row appeared between our read and our write):
+    // re-read the winner instead of dereferencing the stale null.
+    existing = await env.DB.prepare(
+      'SELECT device_id, public_key, revoked_at FROM devices WHERE device_id = ?',
+    )
+      .bind(deviceId)
+      .first();
+    if (!existing) {
+      // Unreachable: there is no delete path, so a 0-change insert implies
+      // a row exists. Retry once rather than misreporting.
+      await env.DB.prepare(
+        'INSERT INTO devices (device_id, public_key, display_name) VALUES (?, ?, ?)',
+      )
+        .bind(deviceId, publicKey, displayName)
+        .run();
+      return json({ status: 'ok', data: { deviceId } }, 201);
+    }
   }
   if (existing.revoked_at !== null) return err('device-revoked', 410);
   if (existing.public_key !== publicKey) return err('device-key-mismatch', 409);

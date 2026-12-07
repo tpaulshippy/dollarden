@@ -57,6 +57,26 @@ function fail(message) {
   throw { status: 400, message };
 }
 
+// Canonical envelope timestamps: EXACT `YYYY-MM-DDTHH:mm:ss.sssZ` (regex +
+// Date.parse validity + toISOString() round-trip equality, which also
+// rejects rollover dates like Feb 30 and `+00:00`/missing-millis spellings).
+// Bounded below at 2000-01-01 and above at now + 1h (far-future bound).
+// iOS already sends this form.
+const UPDATED_AT_RE = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/;
+const UPDATED_AT_MIN_MS = Date.UTC(2000, 0, 1);
+const UPDATED_AT_FUTURE_SLOP_MS = 3_600_000;
+
+function validateUpdatedAt(s) {
+  if (typeof s !== 'string' || !UPDATED_AT_RE.test(s)) {
+    fail('invalid-envelope');
+  }
+  const ms = Date.parse(s);
+  if (Number.isNaN(ms)) fail('invalid-envelope');
+  if (new Date(ms).toISOString() !== s) fail('invalid-envelope');
+  if (ms < UPDATED_AT_MIN_MS) fail('invalid-envelope');
+  if (ms > Date.now() + UPDATED_AT_FUTURE_SLOP_MS) fail('invalid-envelope');
+}
+
 // Throws {status:400} on any schema violation; returns the envelope as-is.
 export function validateEnvelope(env) {
   if (!env || typeof env !== 'object' || Array.isArray(env)) {
@@ -72,12 +92,7 @@ export function validateEnvelope(env) {
   }
   if (typeof env.id !== 'string' || !UUID_RE.test(env.id)) fail('invalid-envelope');
   if (env.entity !== 'outbox') fail('invalid-envelope');
-  if (
-    typeof env.updatedAt !== 'string' ||
-    Number.isNaN(Date.parse(env.updatedAt))
-  ) {
-    fail('invalid-envelope');
-  }
+  validateUpdatedAt(env.updatedAt);
   if (typeof env.deviceId !== 'string' || !UUID_RE.test(env.deviceId)) {
     fail('invalid-envelope');
   }

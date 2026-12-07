@@ -134,19 +134,59 @@ public struct DeviceEnrollmentView: View {
       .accessibilityLabel("Invite code text")
   }
 
+  /// Short fingerprints for the out-of-band compare: `kid` + first 8 hex of
+  /// the household hash, for both the parsed invite and this device.
+  private func fingerprints(
+    inviteHouseholdId: String, inviteCode: Data
+  ) -> (invite: String, local: String) {
+    let inviteKid = HouseholdIdentity.kid(for: inviteCode)
+    let inviteHash8 = String(
+      HouseholdIdentity.householdHash(syncCode: inviteCode, householdId: inviteHouseholdId)
+        .prefix(8))
+    let invite = "\(inviteKid) · \(inviteHash8)"
+    var local = "none"
+    if let current = HouseholdIdentity.storedHouseholdId, !current.isEmpty,
+      let code = try? HouseholdIdentity.loadSyncCode(householdId: current)
+    {
+      let kid = HouseholdIdentity.kid(for: code)
+      let hash8 = String(
+        HouseholdIdentity.householdHash(syncCode: code, householdId: current).prefix(8))
+      local = "\(kid) · \(hash8)"
+    }
+    return (invite, local)
+  }
+
   private func join() {
     guard !joinCode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
     let candidate = joinCode
+    let parsed: (householdId: String, syncCode: Data, hint: String?)
     do {
-      let parsed = try E2EKeyManager.parseCompact(candidate)
+      parsed = try E2EKeyManager.parseCompact(candidate)
+    } catch {
+      // Parse failure: the text is not an invite at all, or it looks like
+      // one but fails verification (mistyped/tampered).
+      pendingSwitchCode = nil
+      joinSucceeded = false
+      let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
+      if trimmed.hasPrefix(E2EKeyManager.compactPrefix) {
+        joinMessage = "Code does not match — it was mistyped or tampered with."
+      } else {
+        joinMessage = "That text is not a Dollar Den invite."
+      }
+      return
+    }
+    do {
       let current = HouseholdIdentity.storedHouseholdId ?? ""
       if !current.isEmpty, parsed.householdId != current, pendingSwitchCode != candidate {
         // First tap for a different household: arm the explicit gate and
-        // stop before touching anything destructive.
+        // stop before touching anything destructive. Show fingerprints so
+        // the user can compare out-of-band before the erase-and-switch tap.
+        let (invite, local) = fingerprints(
+          inviteHouseholdId: parsed.householdId, inviteCode: parsed.syncCode)
         pendingSwitchCode = candidate
         joinSucceeded = false
         joinMessage =
-          "This code is for a different household. Joining erases this device's local budget data."
+          "This code is for a different household. Compare out-of-band — invite \(invite) vs this device \(local) — then tap Join again to erase this device's local budget data and switch."
         return
       }
       let oldID = HouseholdIdentity.storedHouseholdId
@@ -162,52 +202,62 @@ public struct DeviceEnrollmentView: View {
       onJoin?(newID)
       pendingSwitchCode = nil
       joinSucceeded = true
+      // A successful switch invalidates any displayed host invite.
+      inviteText = nil
+      qrImage = nil
+      error = nil
       joinMessage =
         "Device joined! This device now shares the household budget. If the budget looks empty, pull to refresh or tap Sync now — then restart the app."
-    } catch {
+    } catch let keyError as E2EKeyManager.KeyError where keyError == .invalidInvite {
       pendingSwitchCode = nil
       joinSucceeded = false
-      let trimmed = candidate.trimmingCharacters(in: .whitespacesAndNewlines)
-      if trimmed.hasPrefix(E2EKeyManager.compactPrefix) {
-        joinMessage = "Code does not match — it was mistyped or tampered with."
-      } else {
-        joinMessage = "That text is not a Dollar Den invite."
-      }
+      joinMessage = "Code does not match — it was mistyped or tampered with."
+    } catch {
+      // Keychain/storage failure (locked Keychain, I/O): distinct from a
+      // parse failure — the code may be fine, the save failed.
+      pendingSwitchCode = nil
+      joinSucceeded = false
+      joinMessage = "Could not save the new household on this device. Try again."
     }
   }
 
   /// Erase the OLD household's local data after a household switch: delete
-  /// its budget/outbox files and reset its sync cursor keys so the next sync
-  /// for that household starts clean. The new household's stores are rebuilt
+  /// its budget/outbox/deferred files, its Keychain secret + file key, and
+  /// its v1 + v2 cursor/applied UserDefaults keys so the next sync for that
+  /// household starts clean. The new household's stores are rebuilt
   /// by the app root on `didJoinNotification`.
   private func wipeLocalData(forHousehold oldID: String) {
-    let directory = Self.directory(forOldHousehold: oldID)
+    // Derive the old v2 hash BEFORE deleting Keychain material.
+    var oldHash: String?
+    if let secret = try? HouseholdIdentity.loadSyncCode(householdId: oldID) {
+      oldHash = HouseholdIdentity.householdHash(syncCode: secret, householdId: oldID)
+    }
+    let directory = HouseholdPaths.directory(for: oldID)
     if let files = try? FileManager.default.contentsOfDirectory(
       at: directory, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)
     {
       for url in files
       where url.lastPathComponent.hasPrefix("budget-")
-        || url.lastPathComponent.hasPrefix("outbox.json")
+        || url.lastPathComponent == "outbox.json"
+        || url.lastPathComponent.hasPrefix("deferred-")
       {
         try? FileManager.default.removeItem(at: url)
       }
     }
+    // Keychain: old household secret + file key.
+    E2EKeyManager.deleteFileKey(fileID: HouseholdIdentity.accountName(for: oldID))
+    E2EKeyManager.deleteFileKey(fileID: oldID)
+    // V1 cursors.
     UserDefaults.standard.removeObject(forKey: SyncEngine.sinceKey(for: oldID))
     UserDefaults.standard.removeObject(forKey: SyncEngine.merkleKey(for: oldID))
-  }
-
-  /// Account-scoped container for a household being left behind. Mirrors
-  /// `DollarDenApp.directory(for:)` (which lives in the app target and is
-  /// not visible here): `<sanitized-prefix>-<hash8>` where `hash8` is the
-  /// first 8 hex chars of SHA256(accountID).
-  private static func directory(forOldHousehold raw: String) -> URL {
-    let base = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-    let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_.@"))
-    let sanitized = raw.unicodeScalars.map { allowed.contains($0) ? String($0) : "_" }.joined()
-    let stem = sanitized.isEmpty ? "acct" : String(sanitized.prefix(32))
-    let digest = SHA256.hash(data: Data(raw.utf8))
-    let hash8 = digest.prefix(4).map { String(format: "%02x", $0) }.joined()
-    return base.appendingPathComponent("\(stem)-\(hash8)", isDirectory: true)
+    // V2 cursors/applied: per-hash keys — removable only when the hash was
+    // derivable before the Keychain delete. Otherwise they age out unused
+    // (per-hash namespaced, never read again).
+    if let oldHash {
+      UserDefaults.standard.removeObject(forKey: SyncEngine.v2SinceKey(for: oldHash))
+      UserDefaults.standard.removeObject(forKey: SyncEngine.v2SeqKey(for: oldHash))
+      UserDefaults.standard.removeObject(forKey: SyncEngine.v2AppliedKey(for: oldHash))
+    }
   }
 
   /// Build the kc3 compact export for the host (householdId + 32-byte
@@ -219,11 +269,10 @@ public struct DeviceEnrollmentView: View {
       let householdId = try HouseholdIdentity.ensureIdentity()
       UserDefaults.standard.set(householdId, forKey: "den.dollar.householdID")
       let syncCode = try HouseholdIdentity.loadSyncCode(householdId: householdId)
-      // Seed the file key from the household secret when absent so
-      // seal/open works immediately on the host.
-      if (try? E2EKeyManager.loadFileKey(fileID: householdId)) == nil {
-        try? E2EKeyManager.storeRawKey(syncCode, fileID: householdId)
-      }
+      // Align the file key FROM the syncCode (overwrite): the host seals
+      // with the file key, so it must equal the secret the invite carries.
+      // A Keychain failure propagates — no unusable invite is shown.
+      try E2EKeyManager.storeRawKey(syncCode, fileID: householdId)
       let code = E2EKeyManager.exportCompact(
         householdId: householdId, syncCode: syncCode, hint: nil)
       guard !code.isEmpty, let payload = code.data(using: .utf8) else {
@@ -233,6 +282,9 @@ public struct DeviceEnrollmentView: View {
       qrImage = renderQRImage(data: payload)
       self.error = nil
     } catch {
+      // Never leave a stale invite visible after a failure.
+      inviteText = nil
+      qrImage = nil
       self.error = "Could not generate an invite on this device."
     }
   }

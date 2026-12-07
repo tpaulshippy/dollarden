@@ -193,20 +193,62 @@ public struct SyncClient {
     }
   }
 
-  /// Decode a GET response body into envelopes.
-  public static func decodeListResponse(from data: Data) throws -> [E2EEnvelope] {
+  /// Decode a GET response body (worker `ok()` wrapper
+  /// `{status,data:{envelopes,lastSeq,hasMore}}`) into its parts.
+  /// Shape mismatches surface as `SyncError.decode` (underlying kept).
+  public struct E2EListData: Decodable {
+    public var envelopes: [E2EEnvelope]
+    public var lastSeq: Int64
+    public var hasMore: Bool
+  }
+
+  public struct E2EListWrapper: Decodable {
+    public var status: String
+    public var data: E2EListData
+  }
+
+  public struct E2EListResult: Equatable {
+    public var envelopes: [E2EEnvelope]
+    public var lastSeq: Int64
+    public var hasMore: Bool
+
+    public init(envelopes: [E2EEnvelope], lastSeq: Int64, hasMore: Bool) {
+      self.envelopes = envelopes
+      self.lastSeq = lastSeq
+      self.hasMore = hasMore
+    }
+  }
+
+  public static func decodeListResponse(from data: Data) throws -> E2EListResult {
     do {
-      return try JSONDecoder().decode([E2EEnvelope].self, from: data)
+      let wrapper = try JSONDecoder().decode(E2EListWrapper.self, from: data)
+      return E2EListResult(
+        envelopes: wrapper.data.envelopes, lastSeq: wrapper.data.lastSeq,
+        hasMore: wrapper.data.hasMore)
     } catch {
       throw SyncError.decode(error)
     }
   }
 
+  /// Signed path for device auth: the worker verifies the routed path, so
+  /// strip ONE leading `/api` segment (production base `.../api`) before
+  /// signing. Paths without the prefix — and any second `/api` — are kept.
+  public static func signedPath(for url: URL) -> String {
+    var path = url.path
+    if path == "/api" {
+      path = "/"
+    } else if path.hasPrefix("/api/") {
+      path = String(path.dropFirst("/api".count))
+    }
+    var pathAndQuery = path
+    if let query = url.query, !query.isEmpty { pathAndQuery += "?\(query)" }
+    return pathAndQuery
+  }
+
   private func deviceHeaders(
     method: String, url: URL, ts: String, body: Data, device: DeviceAuth.Credentials
   ) throws -> (pathAndQuery: String, signature: String) {
-    var pathAndQuery = url.path
-    if let query = url.query, !query.isEmpty { pathAndQuery += "?\(query)" }
+    let pathAndQuery = Self.signedPath(for: url)
     let canonical = DeviceAuth.canonicalString(
       method: method, pathAndQuery: pathAndQuery, ts: ts, body: body)
     let sig = try device.privateKey.signature(for: Data(canonical.utf8))
@@ -222,12 +264,27 @@ public struct SyncClient {
     }
   }
 
-  /// GET `{baseURL}/v2/sync/:hash?since=ISO` → `[E2EEnvelope]`.
-  public func e2eList(hash: String, since: String?) async throws -> [E2EEnvelope] {
+  /// GET `{baseURL}/v2/sync/:hash?since=ISO&afterSeq=N&limit=K` →
+  /// `(envelopes,lastSeq,hasMore)` from the worker `ok()` wrapper.
+  /// `afterSeq` present → rowid filter, else `since` (updatedAt) filter;
+  /// rows return in rowid ASC. `ts` stays UNIX millis on signed writes.
+  public func e2eList(
+    hash: String, since: String? = nil, afterSeq: Int64? = nil, limit: Int? = nil
+  ) async throws -> E2EListResult {
     var url = baseURL.appendingPathComponent("v2/sync/\(hash)")
+    var items: [URLQueryItem] = []
     if let since, !since.isEmpty {
+      items.append(URLQueryItem(name: "since", value: since))
+    }
+    if let afterSeq {
+      items.append(URLQueryItem(name: "afterSeq", value: String(afterSeq)))
+    }
+    if let limit {
+      items.append(URLQueryItem(name: "limit", value: String(limit)))
+    }
+    if !items.isEmpty {
       var comps = URLComponents(url: url, resolvingAgainstBaseURL: false)
-      comps?.queryItems = [URLQueryItem(name: "since", value: since)]
+      comps?.queryItems = items
       if let withQuery = comps?.url { url = withQuery }
     }
     var request = URLRequest(url: url)

@@ -6,6 +6,7 @@ import Foundation
 /// immediately (offline-first) and append an opaque envelope to the outbox;
 /// `SyncEngine` drains the outbox through `POST /sync` so the changelog /
 /// merkle on the shim stays correct (plan.md §4).
+@MainActor
 public final class BudgetStore: ObservableObject {
   @Published public private(set) var month: BudgetMonth
   @Published public private(set) var transactions: [BudgetTransaction]
@@ -15,8 +16,14 @@ public final class BudgetStore: ObservableObject {
   private let fileURL: URL
   private let outbox: OutboxStore
 
+  /// Household directory owning `budget-<monthKey>.json` (also hosts
+  /// `outbox.json` and `deferred-<monthKey>.json`). Exposed so `SyncEngine`
+  /// can route/replay deferred month payloads without re-deriving paths.
+  public let directoryURL: URL
+
   public init(monthKey: String, directory: URL, outbox: OutboxStore) {
     self.fileURL = directory.appendingPathComponent("budget-\(monthKey).json")
+    self.directoryURL = directory
     self.outbox = outbox
     self.month = BudgetMonth(monthKey: monthKey)
     self.transactions = []
@@ -68,38 +75,68 @@ public final class BudgetStore: ObservableObject {
   /// - `.income` sets absolute (last-writer-wins, v1).
   /// - `.plan` sets absolute when the category exists (unknown ids ignored).
   /// - `.cover` reuses the local defensive clamp; already-applied moves
-  ///   clamp to a no-op naturally.
+  ///   clamp to a no-op naturally. Cover idempotency across re-delivery is
+  ///   guaranteed by the engine's applied version-map — each envelope id
+  ///   applies once, so a re-delivered cover never double-moves.
   /// - `.transaction` dedupes by id (already-present ids are skipped, so a
   ///   re-delivered envelope never double-counts `spent`).
   /// A `monthKey` that does not match this store's month is ignored (each
-  /// `BudgetStore` owns one month file).
+  /// `BudgetStore` owns one month file; cross-month payloads go to the
+  /// engine's deferred queue).
   public func applyRemoteChange(monthKey: String, change: OutboxChange) {
-    guard monthKey == month.monthKey else { return }
+    guard applyOneInMemory(monthKey: monthKey, change: change) else { return }
+    persistSnapshot()
+  }
+
+  /// Apply a batch of remote changes for `monthKey` in memory, then persist
+  /// the snapshot ONCE. Only entries matching `monthKey` (and this store's
+  /// month) mutate state; others are skipped. Throws on snapshot-write
+  /// failure — the caller (engine) must then retain the envelopes and NOT
+  /// advance its cursor/applied map, so the batch retries intact.
+  public func applyRemoteBatch(
+    _ batch: [(monthKey: String, change: OutboxChange)], monthKey: String
+  ) throws {
+    var mutated = false
+    for (scope, change) in batch {
+      guard scope == monthKey else { continue }
+      if applyOneInMemory(monthKey: scope, change: change) {
+        mutated = true
+      }
+    }
+    guard mutated else { return }
+    try persistSnapshotThrowing()
+  }
+
+  /// In-memory apply without persistence. Returns true when state mutated
+  /// (caller decides whether to persist). Wrong-month entries return false.
+  @discardableResult
+  private func applyOneInMemory(monthKey: String, change: OutboxChange) -> Bool {
+    guard monthKey == month.monthKey else { return false }
     switch change {
     case .income(let cents):
       month.plannedIncome = cents
-      persistSnapshot()
+      return true
     case .plan(let categoryID, let cents):
-      guard findCategory(id: categoryID) != nil else { return }
+      guard findCategory(id: categoryID) != nil else { return false }
       mutateCategory(id: categoryID) { $0.planned = cents }
-      persistSnapshot()
+      return true
     case .cover(let from, let to, let cents):
-      guard from != to, cents > 0 else { return }
+      guard from != to, cents > 0 else { return false }
       guard let source = findCategory(id: from), let target = findCategory(id: to)
-      else { return }
+      else { return false }
       let amount = max(0, min(cents, source.remaining, max(0, target.spent - target.planned)))
-      guard amount > 0 else { return }
+      guard amount > 0 else { return false }
       mutateCategory(id: from) { $0.planned -= amount }
       mutateCategory(id: to) { $0.planned += amount }
-      persistSnapshot()
+      return true
     case .transaction(let tx):
-      guard tx.amountCents >= 0 else { return }
-      guard !transactions.contains(where: { $0.id == tx.id }) else { return }
+      guard tx.amountCents >= 0 else { return false }
+      guard !transactions.contains(where: { $0.id == tx.id }) else { return false }
       transactions.append(tx)
       if let categoryID = tx.categoryID, findCategory(id: categoryID) != nil {
         mutateCategory(id: categoryID) { $0.spent += tx.amountCents }
       }
-      persistSnapshot()
+      return true
     }
   }
 
@@ -107,12 +144,16 @@ public final class BudgetStore: ObservableObject {
 
   private func persistSnapshot() {
     do {
-      let data = try JSONEncoder().encode(Snapshot(month: month, transactions: transactions))
-      try data.write(to: fileURL, options: .atomic)
+      try persistSnapshotThrowing()
     } catch {
       // Offline-first: keep in-memory state; a production build would
       // surface this via logging/telemetry.
     }
+  }
+
+  private func persistSnapshotThrowing() throws {
+    let data = try JSONEncoder().encode(Snapshot(month: month, transactions: transactions))
+    try data.write(to: fileURL, options: .atomic)
   }
 
   private struct Snapshot: Codable {
@@ -175,6 +216,12 @@ public final class OutboxStore: ObservableObject {
   public var pending: [OutboxChange] { enveloped.map(\.change) }
   /// Month scope parallel to `pending` (same indices).
   public var monthKeys: [String] { enveloped.map(\.monthKey) }
+  /// Stable envelope ids parallel to `pending` (same indices). Assigned at
+  /// `append` (and backfilled for legacy entries); `SyncEngine.seal` reuses
+  /// them so a retry re-sends identical ids instead of minting dupes.
+  public var envelopeIds: [UUID] { enveloped.map(\.envelopeIdValue) }
+  /// Full envelopes (month scope + change + stable id) in FIFO order.
+  public var envelopes: [EnvelopedChange] { enveloped }
 
   private let fileURL: URL
 
@@ -188,8 +235,21 @@ public final class OutboxStore: ObservableObject {
   }
 
   public func append(_ change: OutboxChange, monthKey: String) {
-    enveloped.append(EnvelopedChange(monthKey: monthKey, change: change))
+    enveloped.append(
+      EnvelopedChange(monthKey: monthKey, change: change, envelopeId: UUID()))
     persist()
+  }
+
+  /// Backfill stable ids for legacy entries decoded without one (pre-id
+  /// outbox files). Persists only when something changed. `seal` calls this
+  /// first so retries reuse identical ids (no server dupes).
+  public func assignEnvelopeIdsIfMissing() {
+    var changed = false
+    for i in enveloped.indices where enveloped[i].envelopeId == nil {
+      enveloped[i].envelopeId = UUID()
+      changed = true
+    }
+    if changed { persist() }
   }
 
   public func removeFirst(_ count: Int) {
@@ -230,13 +290,35 @@ public enum OutboxChange: Codable, Equatable {
 
 /// Month/file scope for an outbox entry: which budget file the change belongs
 /// to. Persisted as the envelope around the opaque `OutboxChange`.
+/// `envelopeId` is the stable blind-sync id: assigned at `append`,
+/// backfilled for legacy entries, reused by `seal` so retries are idempotent
+/// (optional for back-compat decode of pre-id files).
 public struct EnvelopedChange: Codable, Equatable {
   public var monthKey: String
   public var change: OutboxChange
+  public var envelopeId: UUID?
 
-  public init(monthKey: String, change: OutboxChange) {
+  public init(monthKey: String, change: OutboxChange, envelopeId: UUID? = nil) {
     self.monthKey = monthKey
     self.change = change
+    self.envelopeId = envelopeId
+  }
+
+  /// Stable id, defaulting to a fresh UUID only for in-memory legacy rows
+  /// that somehow bypassed `assignEnvelopeIdsIfMissing` (never persisted).
+  var envelopeIdValue: UUID {
+    envelopeId ?? UUID()
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case monthKey, change, envelopeId
+  }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    monthKey = try c.decode(String.self, forKey: .monthKey)
+    change = try c.decode(OutboxChange.self, forKey: .change)
+    envelopeId = try c.decodeIfPresent(UUID.self, forKey: .envelopeId)
   }
 }
 

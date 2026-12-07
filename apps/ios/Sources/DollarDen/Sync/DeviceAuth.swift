@@ -177,7 +177,8 @@ public enum DeviceAuth {
 
   /// POST `{baseURL}/v2/devices` with `{deviceId, publicKey}`. Open endpoint.
   /// 200/201 → ok. 409/410 → rotate deviceId (+ fresh keypair) and retry
-  /// once. Anything else → `AuthError.http(status)`.
+  /// once; only 200/201 return — a rejected retry throws
+  /// `AuthError.http(retry)`. Anything else → `AuthError.http(status)`.
   public static func enrollIfNeeded(baseURL: URL, session: URLSession = .shared) async throws {
     var creds = try ensureCredentials()
     let url = baseURL.appendingPathComponent("v2/devices")
@@ -199,10 +200,7 @@ public enum DeviceAuth {
       creds = try rotateCredentials()
       let retry = try await post(creds)
       switch retry {
-      case 200, 201, 409, 410:
-        // Second 409/410 still means the server rejected us, but we have
-        // already rotated once — accept the fresh identity locally rather
-        // than looping. Only a true transport/shape failure throws.
+      case 200, 201:
         return
       default:
         throw AuthError.http(retry)

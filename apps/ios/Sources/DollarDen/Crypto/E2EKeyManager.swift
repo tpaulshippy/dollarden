@@ -183,7 +183,7 @@ public enum E2EKeyManager {
     }
     let hidData = Data(bytes[2..<(2 + hidLen)])
     guard let householdId = String(data: hidData, encoding: .utf8),
-      !householdId.isEmpty
+      !householdId.isEmpty, UUID(uuidString: householdId) != nil
     else {
       throw KeyError.invalidInvite
     }
@@ -204,11 +204,6 @@ public enum E2EKeyManager {
       }
       hint = decoded
     }
-    // Diagnostics recomputed (not carried): validates the inputs end to end
-    // under the `den-den-hh-v1` domain. Pure — cannot throw; kept so parse
-    // exercises the same derivation the identity layer stores under.
-    _ = HouseholdIdentity.kid(for: syncCode)
-    _ = HouseholdIdentity.householdHash(syncCode: syncCode, householdId: householdId)
     return (householdId, syncCode, hint)
   }
 
@@ -245,19 +240,28 @@ public enum E2EKeyManager {
     // outer ASCII whitespace was stripped).
     return Data(base64Encoded: b64, options: [])
   }
-  /// Idempotent store for join: delete-then-add, so importing over an
-  /// existing entry never throws `.duplicate`. Unlike `store(key:fileID:)`
-  /// (generate path, duplicate-throws to prevent accidental overwrite), join
-  /// explicitly intends to replace. Used for both file keys and the household
+  /// Idempotent store for join: update in place when the entry exists, add
+  /// only when absent — a failed write never leaves the account keyless
+  /// (no delete-then-add window). Unlike `store(key:fileID:)` (generate path,
+  /// duplicate-throws to prevent accidental overwrite), join explicitly
+  /// intends to replace. Used for both file keys and the household
   /// `syncCode` (stored under `household.<householdId>` in the same service).
   public static func storeRawKey(_ raw: Data, fileID: String) throws {
-    let deleteQuery: [String: Any] = [
+    let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
       kSecAttrService as String: service,
       kSecAttrAccount as String: fileID,
     ]
-    SecItemDelete(deleteQuery as CFDictionary)
-    try storeRaw(raw, fileID: fileID)
+    let updateStatus = SecItemUpdate(
+      query as CFDictionary, [kSecValueData as String: raw] as CFDictionary)
+    switch updateStatus {
+    case errSecSuccess:
+      return
+    case errSecItemNotFound:
+      try storeRaw(raw, fileID: fileID)
+    default:
+      throw mapStatus(updateStatus)
+    }
   }
 
   /// Idempotent import of a file key for join (delete-then-add, never

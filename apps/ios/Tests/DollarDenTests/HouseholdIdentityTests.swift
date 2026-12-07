@@ -229,8 +229,8 @@ final class HouseholdIdentityTests: XCTestCase {
       householdId: UUID().uuidString, syncCode: try randomSyncCode(), hint: nil)
     // Standard-base64 chars and padding are outside the kc3 alphabet.
     assertInvalidInvite(code + "=")
-    assertInvalidInvite(String(code.dropFirst("kc3.".count).prefix(10)) + "+"
-      + String(code.dropFirst("kc3.".count + 10)))
+    let body = String(code.dropFirst("kc3.".count))
+    assertInvalidInvite("kc3." + String(body.prefix(10)) + "+" + String(body.dropFirst(10)))
     // Non-breaking space is NOT outer-ASCII-whitespace: it must fail even
     // at the edges.
     assertInvalidInvite("\u{A0}" + code)

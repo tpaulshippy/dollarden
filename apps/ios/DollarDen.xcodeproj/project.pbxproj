@@ -8,6 +8,7 @@
 
 /* Begin PBXBuildFile section */
 		07A6AA9F082B0AD6A1FD5014 /* PrivacyInfo.xcprivacy in Resources */ = {isa = PBXBuildFile; fileRef = DE220AF1A76F236CCE840CCE /* PrivacyInfo.xcprivacy */; };
+		1CFE54B0D98858A00A3E997F /* HouseholdPaths.swift in Sources */ = {isa = PBXBuildFile; fileRef = 04567069782A14C36E42E583 /* HouseholdPaths.swift */; };
 		213002EAC72F5FA093FB89E7 /* Config.swift in Sources */ = {isa = PBXBuildFile; fileRef = C863ECC049DEDAB1A5687DE3 /* Config.swift */; };
 		3D1E56D7C594ECDF3A09B0CC /* DollarDenApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B92148A30F468FBBDB19BD3C /* DollarDenApp.swift */; };
 		4B79C1D70E447C4A1892DF65 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F20BDF7369901C184775AB48 /* Assets.xcassets */; };
@@ -27,6 +28,7 @@
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
+		04567069782A14C36E42E583 /* HouseholdPaths.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HouseholdPaths.swift; sourceTree = "<group>"; };
 		15A0210BE547681A9C6193E5 /* BudgetStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BudgetStore.swift; sourceTree = "<group>"; };
 		30BDED4DA297D89BDF5138DA /* SessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionManager.swift; sourceTree = "<group>"; };
 		3264E603B4644B0940800680 /* SignInView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SignInView.swift; sourceTree = "<group>"; };
@@ -126,6 +128,7 @@
 			isa = PBXGroup;
 			children = (
 				6E8D92D8591DB977C66A60BA /* HouseholdIdentity.swift */,
+				04567069782A14C36E42E583 /* HouseholdPaths.swift */,
 				30BDED4DA297D89BDF5138DA /* SessionManager.swift */,
 			);
 			path = Auth;
@@ -239,6 +242,7 @@
 				3D1E56D7C594ECDF3A09B0CC /* DollarDenApp.swift in Sources */,
 				6340592E9C8454CCA18CD4A9 /* E2EKeyManager.swift in Sources */,
 				D9C91BE4EE6E93E5D635D0AE /* HouseholdIdentity.swift in Sources */,
+				1CFE54B0D98858A00A3E997F /* HouseholdPaths.swift in Sources */,
 				EE130D46F1C37E30E167F5F9 /* Models.swift in Sources */,
 				53868118ECDF9AAB301477D3 /* MonthlyPlanView.swift in Sources */,
 				4D99F838BAD6014658A7E116 /* SessionManager.swift in Sources */,
