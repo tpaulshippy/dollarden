@@ -196,8 +196,10 @@ public final class SyncEngine: ObservableObject {
   /// are preserved and never reprocessed.
   private var entityAppliers: [String: EntityBatchApplier] = [:]
 
-  /// Register a batch applier for a (future) entity. Registered appliers
-  /// take precedence over the built-in transaction/budget store routing.
+  /// Register a batch applier for a household-scoped (future) entity.
+  /// Registered appliers take precedence over the built-in month-scoped
+  /// store routing (`SyncEntity.isMonthScoped`: transaction, budget,
+  /// income-expectation, fund, fund-assignment).
   public func registerEntityApplier(_ entity: String, applier: @escaping EntityBatchApplier) {
     entityAppliers[entity] = applier
   }
@@ -444,8 +446,10 @@ public final class SyncEngine: ObservableObject {
     return queued.count
   }
 
-  /// Built-in batch routing for the two month-scoped entities: both fold
-  /// into `store` for `monthKey` (single snapshot write per entity group).
+  /// Built-in batch routing for month-scoped entities (transaction, budget,
+  /// income-expectation, fund, fund-assignment — see
+  /// `SyncEntity.isMonthScoped`): all fold into `store` for `monthKey`
+  /// (single snapshot write per entity group).
   private func storeBatchApplier(store: BudgetStore, monthKey: String) -> EntityBatchApplier {
     { items in
       try store.applyRemoteBatch(

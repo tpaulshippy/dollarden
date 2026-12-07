@@ -388,16 +388,19 @@ final class AccountsTests: XCTestCase {
       accountID: a))
     let lastUsed = await store.defaultAccountID()
     XCTAssertEqual(lastUsed, a, "most recently referenced open account wins")
-    // Same-dated transactions tie-break deterministically on id (cubic
-    // PR #11): the winner is the larger uuid, and repeated calls agree, so
-    // synced devices choose the same account. Dated past every earlier row
-    // so the tie pair — not X/Y — decides.
+    // Same-dated transactions tie-break deterministically on the
+    // TRANSACTION id (cubic PR #11): the winner is the larger transaction
+    // uuid, and repeated calls agree, so synced devices choose the same
+    // account. Dated past every earlier row so the tie pair — not X/Y —
+    // decides.
     let sameDate = Date().addingTimeInterval(30)
-    await store.addTransaction(BudgetTransaction(
-      date: sameDate, payee: "Tie A", amountCents: 1, accountID: a))
-    await store.addTransaction(BudgetTransaction(
-      date: sameDate, payee: "Tie B", amountCents: 1, accountID: b))
-    let tieWinner = a.uuidString > b.uuidString ? a : b
+    let tieA = BudgetTransaction(
+      date: sameDate, payee: "Tie A", amountCents: 1, accountID: a)
+    let tieB = BudgetTransaction(
+      date: sameDate, payee: "Tie B", amountCents: 1, accountID: b)
+    await store.addTransaction(tieA)
+    await store.addTransaction(tieB)
+    let tieWinner = tieA.id.uuidString > tieB.id.uuidString ? a : b
     let first = await store.defaultAccountID()
     let second = await store.defaultAccountID()
     XCTAssertEqual(first, tieWinner)

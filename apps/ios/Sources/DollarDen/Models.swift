@@ -35,7 +35,12 @@ public struct CategoryGroup: Codable, Equatable, Identifiable {
   /// Income activity is money IN (received), never spending: envelope math
   /// excludes these groups from `totalSpent`/`overspentCategories`, and the
   /// Budget tab renders received wording for them.
-  public var isIncomeGroup: Bool {
+  public var isIncomeGroup: Bool { Self.isIncomeGroupName(name) }
+
+  /// Shared income-group predicate (cubic PR #12): every path — math,
+  /// migration, selection, validation — trims and folds case identically,
+  /// so a legacy `"  Income "` group never leaks into expense handling.
+  public static func isIncomeGroupName(_ name: String) -> Bool {
     name.trimmingCharacters(in: .whitespacesAndNewlines)
       .localizedCaseInsensitiveCompare("Income") == .orderedSame
   }
