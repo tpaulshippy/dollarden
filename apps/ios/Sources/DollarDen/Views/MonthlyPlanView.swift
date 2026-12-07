@@ -38,6 +38,7 @@ public struct MonthlyPlanView: View {
   /// month store via `onSelectMonth`.
   var coordinator: MonthStore?
   var onSelectMonth: ((String) -> Void)?
+  @StateObject private var router = DenRouter()
 
   public init(
     store: BudgetStore, outbox: OutboxStore, session: SessionManager,
@@ -51,18 +52,37 @@ public struct MonthlyPlanView: View {
   }
 
   public var body: some View {
-    TabView {
+    TabView(selection: $router.tab) {
+      TodayView(store: store, coordinator: coordinator, router: router)
+        .tabItem { Label("Today", systemImage: "sunrise") }
+        .tag(DenTab.today)
       BudgetHomeView(
         store: store, outbox: outbox, coordinator: coordinator,
         onSelectMonth: onSelectMonth
       )
       .tabItem { Label("Budget", systemImage: "chart.pie") }
-      TransactionsView(store: store)
+      .tag(DenTab.budget)
+      TransactionsView(store: store, router: router)
         .tabItem { Label("Track", systemImage: "arrow.left.arrow.right") }
+        .tag(DenTab.track)
       AccountListView(store: store)
         .tabItem { Label("Accounts", systemImage: "banknote") }
+        .tag(DenTab.accounts)
+      InsightsView(store: store, coordinator: coordinator, router: router)
+        .tabItem { Label("Insights", systemImage: "chart.line.uptrend.xyaxis") }
+        .tag(DenTab.insights)
       SettingsView(store: store, outbox: outbox, session: session)
         .tabItem { Label("Settings", systemImage: "gear") }
+        .tag(DenTab.settings)
+    }
+    .onChange(of: router.monthKey) { _, key in
+      // Month jump from Insights trends / Today rollover drafts (plan 14):
+      // swap the visible month, show Budget, clear the request.
+      if let key {
+        router.monthKey = nil
+        onSelectMonth?(key)
+        router.tab = .budget
+      }
     }
   }
 }
