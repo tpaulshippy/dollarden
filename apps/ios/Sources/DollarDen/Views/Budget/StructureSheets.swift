@@ -43,6 +43,12 @@ public struct AddGroupSheet: View {
     name.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
+  /// Generic adders stay out of the Income group (its categories back
+  /// paycheck expectations via the Add-income flow).
+  private var targetGroups: [CategoryGroup] {
+    store.month.groups.filter { !$0.isIncomeGroup }
+  }
+
   private var error: String? {
     if trimmed.isEmpty { return nil }
     if CategoryGroup.isIncomeGroupName(trimmed),
@@ -110,6 +116,12 @@ public struct AddCategorySheet: View {
     name.trimmingCharacters(in: .whitespacesAndNewlines)
   }
 
+  /// Generic adders stay out of the Income group (its categories back
+  /// paycheck expectations via the Add-income flow).
+  private var targetGroups: [CategoryGroup] {
+    store.month.groups.filter { !$0.isIncomeGroup }
+  }
+
   private var plannedCents: Int? {
     let t = plannedText.trimmingCharacters(in: .whitespacesAndNewlines)
     if t.isEmpty { return 0 }
@@ -120,14 +132,14 @@ public struct AddCategorySheet: View {
     NavigationStack {
       Form {
         Section("Group") {
-          if store.month.groups.isEmpty {
+          if targetGroups.isEmpty {
             Text("No groups yet — add a group first.")
               .font(.footnote)
               .foregroundStyle(.secondary)
           } else {
             Picker("Group", selection: $groupID) {
               Text("Choose a group").tag(nil as UUID?)
-              ForEach(store.month.groups) { group in
+              ForEach(targetGroups) { group in
                 Text(group.name).tag(group.id as UUID?)
               }
             }
@@ -143,7 +155,9 @@ public struct AddCategorySheet: View {
       .navigationTitle("Add category")
       .onAppear {
         if groupID == nil {
-          groupID = initialGroupID ?? store.month.groups.first?.id
+          let fallback = targetGroups.first(where: { $0.id == initialGroupID })
+            ?? targetGroups.first
+          groupID = fallback?.id
         }
       }
       .toolbar {
@@ -167,18 +181,23 @@ public struct AddCategorySheet: View {
   }
 }
 
-// MARK: Rename (group or category)
-
+// MARK: Rename (group, category, or institution). `allowBlank` clears to
+// "" (institution); names stay non-blank by default.
 public struct RenameSheet: View {
   public var title: String
   public var initialName: String
+  public var allowBlank: Bool
   public var onSave: (String) -> Void
   @Environment(\.dismiss) private var dismiss
   @State private var name: String
 
-  public init(title: String, initialName: String, onSave: @escaping (String) -> Void) {
+  public init(
+    title: String, initialName: String, allowBlank: Bool = false,
+    onSave: @escaping (String) -> Void
+  ) {
     self.title = title
     self.initialName = initialName
+    self.allowBlank = allowBlank
     self.onSave = onSave
     self._name = State(initialValue: initialName)
   }
@@ -199,15 +218,13 @@ public struct RenameSheet: View {
         ToolbarItem(placement: .confirmationAction) {
           Button("Save") {
             let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty, trimmed != initialName else {
-              dismiss()
-              return
+            if trimmed != initialName || (allowBlank && trimmed.isEmpty) {
+              onSave(trimmed)
             }
-            onSave(trimmed)
             dismiss()
           }
           .disabled(
-            name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            !allowBlank && name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         }
       }
     }
