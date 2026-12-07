@@ -77,6 +77,24 @@ final class AmountParserTests: XCTestCase {
     XCTAssertNil(centsFromDollars("nan"))
   }
 
+  func testSignedParsesNegatives() {
+    // Unsigned callers still reject signs; the starting-balance field opts in.
+    XCTAssertNil(centsFromDollars("-5"))
+    XCTAssertEqual(centsFromDollars("-5", signed: true), -500)
+    XCTAssertEqual(centsFromDollars("-0\(sep)01", signed: true), -1)
+    XCTAssertEqual(centsFromDollars("+12\(sep)50", signed: true), 1_250)
+    XCTAssertEqual(centsFromDollars(" -250\(sep)00 ", signed: true), -25_000)
+    XCTAssertEqual(centsFromDollars("-0", signed: true), 0)
+    XCTAssertEqual(centsFromDollars("25", signed: true), 2_500)
+    // Signs compose with grouping but never double up or trail.
+    XCTAssertEqual(centsFromDollars("-1\(grp)234", signed: true), -123_400)
+    XCTAssertNil(centsFromDollars("--5", signed: true))
+    XCTAssertNil(centsFromDollars("- 5 -", signed: true))
+    XCTAssertNil(centsFromDollars("5-", signed: true))
+    XCTAssertNil(centsFromDollars("-", signed: true))
+    XCTAssertNil(centsFromDollars("-abc", signed: true))
+  }
+
   func testCapBoundary() {
     XCTAssertEqual(centsFromDollars("99999999\(sep)99"), 9_999_999_999)
     XCTAssertNil(centsFromDollars("100000000\(sep)00"))

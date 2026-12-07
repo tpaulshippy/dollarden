@@ -367,10 +367,19 @@ final class AccountsTests: XCTestCase {
     let a = try XCTUnwrap(aOpt)
     let b = try XCTUnwrap(bOpt)
     // Account creation writes opening entries, so history always exists
-    // past this point — the default is one of the two open accounts.
+    // past this point. The default is the most recent OPENING entry under
+    // the documented rule — recomputed here from the visible rows (dates +
+    // ids) so the test asserts the exact fallback, not "any open account".
     let initial = await store.defaultAccountID()
     let initialID = try XCTUnwrap(initial)
-    XCTAssertTrue(initialID == a || initialID == b)
+    let txsAfterCreate = await store.transactions
+    let expectedInitial = txsAfterCreate
+      .filter { $0.accountID == a || $0.accountID == b }
+      .max(by: {
+        if $0.date != $1.date { return $0.date < $1.date }
+        return $0.id.uuidString < $1.id.uuidString
+      })?.accountID
+    XCTAssertEqual(initialID, expectedInitial)
     await store.addTransaction(BudgetTransaction(
       date: Date().addingTimeInterval(10), payee: "X", amountCents: 10,
       accountID: b))
@@ -379,6 +388,20 @@ final class AccountsTests: XCTestCase {
       accountID: a))
     let lastUsed = await store.defaultAccountID()
     XCTAssertEqual(lastUsed, a, "most recently referenced open account wins")
+    // Same-dated transactions tie-break deterministically on id (cubic
+    // PR #11): the winner is the larger uuid, and repeated calls agree, so
+    // synced devices choose the same account. Dated past every earlier row
+    // so the tie pair — not X/Y — decides.
+    let sameDate = Date().addingTimeInterval(30)
+    await store.addTransaction(BudgetTransaction(
+      date: sameDate, payee: "Tie A", amountCents: 1, accountID: a))
+    await store.addTransaction(BudgetTransaction(
+      date: sameDate, payee: "Tie B", amountCents: 1, accountID: b))
+    let tieWinner = a.uuidString > b.uuidString ? a : b
+    let first = await store.defaultAccountID()
+    let second = await store.defaultAccountID()
+    XCTAssertEqual(first, tieWinner)
+    XCTAssertEqual(second, tieWinner)
     // Explicit nils survive the store (no backfill): "No account" is real.
     await store.addTransaction(BudgetTransaction(payee: "Z", amountCents: 5))
     let explicitNil = await store.transactions.last?.accountID
@@ -397,8 +420,12 @@ final class AccountsTests: XCTestCase {
     let legacy = BudgetTransaction(payee: "Legacy", amountCents: 40)
     XCTAssertNil(legacy.accountID)
     await store.applyRemoteChange(monthKey: "2026-12", change: .transaction(legacy))
-    let stored = await store.transactions.first?.accountID
-    XCTAssertNil(stored, "nil-safe back-compat for legacy payloads")
+    // Unwrap the stored row (not just the first accountID): the assertion
+    // must fail if the remote row never applied at all (cubic PR #11).
+    let storedTxs = await store.transactions
+    let stored = try XCTUnwrap(storedTxs.first(where: { $0.id == legacy.id }))
+    XCTAssertEqual(stored.id, legacy.id)
+    XCTAssertNil(stored.accountID, "nil-safe back-compat for legacy payloads")
   }
 
   // MARK: - Sync
@@ -489,11 +516,13 @@ final class AccountsTests: XCTestCase {
     _ = try await engineA.applyRemoteEnvelopes(envB, hash: hash, householdId: hid, store: storeA)
     _ = try await engineB.applyRemoteEnvelopes(envA, hash: hash, householdId: hid, store: storeB)
     // Newest row wins whole-row LWW: B's close stands, with A's rename folded
-    // only if A's envelope were newer (it is not).
-    let closedA = await storeA.closedAccounts.map(\.id)
-    let closedBList = await storeB.closedAccounts.map(\.id)
+    // only if A's envelope were newer (it is not). Compare the full closed
+    // rows — ids alone would pass with divergent nicknames (cubic PR #11).
+    let closedA = await storeA.closedAccounts
+    let closedBList = await storeB.closedAccounts
+    XCTAssertEqual(closedA.map(\.id), closedBList.map(\.id))
     XCTAssertEqual(closedA, closedBList)
-    XCTAssertEqual(closedA, [a])
+    XCTAssertEqual(closedA.map(\.id), [a])
   }
 
   func testDeleteVsEditConverges() async throws {
@@ -609,5 +638,219 @@ final class AccountsTests: XCTestCase {
     XCTAssertFalse(refusedPlain)
     let refusedUnknown = await store.deleteTransfer(id: UUID())
     XCTAssertFalse(refusedUnknown)
+  }
+
+  // MARK: - Cubic PR #11 review regressions
+
+  func testOpeningRowEditCannotMoveTotals() async throws {
+    let foodID = UUID()
+    let month = BudgetMonth(
+      monthKey: "2026-12", plannedIncome: 50_000,
+      groups: [CategoryGroup(
+        name: "G", categories: [BudgetCategory(id: foodID, name: "Food", planned: 10_000)])])
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    let aOpt = await store.addAccount(kind: .banking, nickname: "A", startingBalance: 10_000)
+    let a = try XCTUnwrap(aOpt)
+    let openingOpt = await store.transactions.first(where: \.isOpeningBalance)
+    var opening = try XCTUnwrap(openingOpt)
+
+    // A hostile edit: attach a category, change the amount, rename the link.
+    opening.categoryID = foodID
+    opening.amountCents = 99_999
+    opening.transferID = UUID()
+    opening.accountID = nil
+    await store.updateTransaction(opening)
+
+    let storedOpt = await store.transactions.first(where: { $0.id == opening.id })
+    let stored = try XCTUnwrap(storedOpt)
+    XCTAssertTrue(stored.isOpeningBalance, "opening-ness is immutable")
+    XCTAssertNil(stored.categoryID, "opening rows never carry spend")
+    XCTAssertEqual(stored.amountCents, 10_000, "baseline amount is pinned to creation")
+    XCTAssertNil(stored.transferID, "opening rows never join a transfer pair")
+    XCTAssertEqual(stored.accountID, a, "opening rows never detach from their account")
+    // Totals + derived balance untouched.
+    let spent = await store.month.groups.flatMap(\.categories).map(\.spent)
+    XCTAssertEqual(spent, [0])
+    let summary = EnvelopeMath.totalSpentIncludingUnassigned(
+      await store.month, transactions: await store.transactions)
+    XCTAssertEqual(summary, 0)
+    let balanceAfterEdit = await store.currentBalance(accountID: a)
+    XCTAssertEqual(balanceAfterEdit, 10_000)
+  }
+
+  func testTransferLegEditMirrorsPartner() async throws {
+    let foodID = UUID()
+    let month = BudgetMonth(
+      monthKey: "2026-12", plannedIncome: 50_000,
+      groups: [CategoryGroup(
+        name: "G", categories: [BudgetCategory(id: foodID, name: "Food", planned: 10_000)])])
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    let aOpt = await store.addAccount(kind: .banking, nickname: "A", startingBalance: 10_000)
+    let bOpt = await store.addAccount(kind: .banking, nickname: "B")
+    let a = try XCTUnwrap(aOpt)
+    let b = try XCTUnwrap(bOpt)
+    let ok = await store.createTransfer(from: a, to: b, cents: 4_000, date: Date(), payee: "Move")
+    XCTAssertTrue(ok)
+    let legs = await store.transactions.filter { $0.transferID != nil }
+    XCTAssertEqual(legs.count, 2)
+    var outLeg = try XCTUnwrap(legs.first(where: { $0.amountCents > 0 }))
+    let partnerID = try XCTUnwrap(outLeg.transferID)
+
+    // A hostile edit: new amount + a category + re-pointed accounts.
+    outLeg.amountCents = 1_500
+    outLeg.categoryID = foodID
+    outLeg.accountID = b
+    outLeg.transferAccountID = b
+    outLeg.payee = "Renamed"
+    await store.updateTransaction(outLeg)
+
+    let rows = await store.transactions
+    let storedOutOpt = rows.first(where: { $0.id == outLeg.id })
+    let storedOut = try XCTUnwrap(storedOutOpt)
+    let storedInOpt = rows.first(where: { $0.id == partnerID })
+    let storedIn = try XCTUnwrap(storedInOpt)
+    XCTAssertNil(storedOut.categoryID)
+    XCTAssertNil(storedIn.categoryID)
+    XCTAssertEqual(storedOut.accountID, a, "leg account pointers are preserved")
+    XCTAssertEqual(storedOut.amountCents, 1_500)
+    XCTAssertEqual(storedIn.amountCents, -1_500, "partner mirrors equal-magnitude opposite-sign")
+    XCTAssertEqual(storedIn.payee, "Renamed", "descriptors propagate to the partner")
+    XCTAssertEqual(storedIn.transferID, storedOut.id)
+    // Pair still nets to zero in balances and never touches spent.
+    let balanceA = await store.currentBalance(accountID: a)
+    let balanceB = await store.currentBalance(accountID: b)
+    XCTAssertEqual(balanceA, 10_000 - 1_500)
+    XCTAssertEqual(balanceB, 1_500)
+    let spent = await store.month.groups.flatMap(\.categories).map(\.spent)
+    XCTAssertEqual(spent, [0])
+  }
+
+  func testTrashAndRestoreTransferTrashBothLegs() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try await seedStore(dir: dir)
+    let aOpt = await store.addAccount(kind: .banking, nickname: "A", startingBalance: 10_000)
+    let bOpt = await store.addAccount(kind: .banking, nickname: "B")
+    let a = try XCTUnwrap(aOpt)
+    let b = try XCTUnwrap(bOpt)
+    let ok = await store.createTransfer(from: a, to: b, cents: 4_000, date: Date(), payee: "Move")
+    XCTAssertTrue(ok)
+    let legs = await store.transactions.filter { $0.transferID != nil }
+    let firstID = try XCTUnwrap(legs.first?.id)
+
+    await store.trashTransaction(id: firstID)
+    let trashed = await store.transactions.filter { $0.transferID != nil && $0.deletedAt != nil }
+    XCTAssertEqual(trashed.count, 2, "trashing one leg trashes the partner")
+    await store.restoreTransaction(id: firstID)
+    let restored = await store.transactions.filter { $0.transferID != nil && $0.deletedAt == nil }
+    XCTAssertEqual(restored.count, 2, "restoring one leg restores the partner")
+    // Balances whole again.
+    let balanceA = await store.currentBalance(accountID: a)
+    let balanceB = await store.currentBalance(accountID: b)
+    XCTAssertEqual(balanceA, 10_000 - 4_000)
+    XCTAssertEqual(balanceB, 4_000)
+  }
+
+  func testExpungeSkipsOpeningAndTransferMarkers() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try await seedStore(dir: dir)
+    let aOpt = await store.addAccount(kind: .banking, nickname: "A", startingBalance: 10_000)
+    let bOpt = await store.addAccount(kind: .banking, nickname: "B")
+    let a = try XCTUnwrap(aOpt)
+    let b = try XCTUnwrap(bOpt)
+    let ok = await store.createTransfer(from: a, to: b, cents: 4_000, date: Date(), payee: "Move")
+    XCTAssertTrue(ok)
+
+    let openingOpt = await store.transactions.first(where: \.isOpeningBalance)
+    let opening = try XCTUnwrap(openingOpt)
+    await store.trashTransaction(id: opening.id)
+    let legs = await store.transactions.filter { $0.transferID != nil }
+    await store.trashTransaction(id: try XCTUnwrap(legs.first?.id))
+    await store.emptyTrash()
+    // Neither the opening baseline nor the transfer pair credits the
+    // unassigned-spend ledger.
+    let ledger = await store.expungedUnassignedCents
+    XCTAssertEqual(ledger, 0)
+    let summary = EnvelopeMath.totalSpentIncludingUnassigned(
+      await store.month, transactions: await store.transactions)
+    XCTAssertEqual(summary, 0)
+  }
+
+  func testTotalSpentExcludesPartialTransferLeg() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try await seedStore(dir: dir)
+    // A lone leg with no partner (partially applied / malformed sync): it
+    // must never move the spending total.
+    let lone = BudgetTransaction(
+      payee: "Half transfer", amountCents: 5_000, transferID: UUID(),
+      transferAccountID: UUID())
+    await store.applyRemoteChange(monthKey: "2026-12", change: .transaction(lone))
+    let stored = await store.transactions
+    XCTAssertTrue(stored.contains(where: { $0.id == lone.id }))
+    let summary = EnvelopeMath.totalSpentIncludingUnassigned(
+      await store.month, transactions: stored)
+    XCTAssertEqual(summary, 0)
+    // Remote deletes cascade to the partner, so a single tombstone cannot
+    // strand half a pair either.
+    let aOpt = await store.addAccount(kind: .banking, nickname: "A", startingBalance: 10_000)
+    let bOpt = await store.addAccount(kind: .banking, nickname: "B")
+    let a = try XCTUnwrap(aOpt)
+    let b = try XCTUnwrap(bOpt)
+    let ok = await store.createTransfer(from: a, to: b, cents: 2_000, date: Date(), payee: "Move")
+    XCTAssertTrue(ok)
+    // Pairs are identified by MUTUAL linkage (the lone leg's transferID
+    // points at a random id with no row in the store).
+    let afterCreate = await store.transactions
+    let pairLegs = afterCreate.filter { leg in
+      leg.transferID.map { pid in afterCreate.contains(where: { $0.id == pid }) } ?? false
+    }
+    XCTAssertEqual(pairLegs.count, 2)
+    let victim = try XCTUnwrap(pairLegs.first)
+    await store.applyRemoteChange(
+      monthKey: "2026-12",
+      change: .deleteTransaction(id: victim.id, at: Date().addingTimeInterval(60)))
+    let afterDelete = await store.transactions
+    let remaining = afterDelete.filter { leg in
+      leg.transferID.map { pid in afterDelete.contains(where: { $0.id == pid }) } ?? false
+    }
+    XCTAssertTrue(remaining.isEmpty, "remote single-leg delete cascades to the partner")
+    // The unrelated lone leg is untouched by the pair's tombstone.
+    XCTAssertTrue(afterDelete.contains(where: { $0.id == lone.id }))
+  }
+
+  func testAccountDecodeNormalizesTaxonomy() throws {
+    let decoder = JSONDecoder()
+    // Cash with a subtype and an institution: decode coerces both away.
+    // (Dates encode as epoch doubles under the default strategy, so the
+    // fixture uses numbers, not ISO strings.)
+    let cashJSON = """
+      {"id":"\(UUID().uuidString)","kind":"cash","subtype":"savings",\
+      "institutionName":"Bank","nickname":"Wallet","startingBalance":0,\
+      "offBudget":false,"closedAt":null,"tombstone":false,\
+      "updatedAt":799632000}
+      """.data(using: .utf8)!
+    let cash = try decoder.decode(Account.self, from: cashJSON)
+    XCTAssertNil(cash.subtype)
+    XCTAssertEqual(cash.institutionName, "")
+    // Banking without a subtype: decode fills .other.
+    let bankJSON = """
+      {"id":"\(UUID().uuidString)","kind":"banking",\
+      "institutionName":"Bank","nickname":"Checking","startingBalance":0,\
+      "offBudget":false,"closedAt":null,"tombstone":false,\
+      "updatedAt":799632000}
+      """.data(using: .utf8)!
+    let bank = try decoder.decode(Account.self, from: bankJSON)
+    XCTAssertEqual(bank.subtype, .other)
+    XCTAssertEqual(bank.institutionName, "Bank")
+    // Round-trip: encode → decode preserves a valid row.
+    let row = Account(kind: .banking, subtype: .checking, nickname: "C")
+    let roundTripped = try decoder.decode(Account.self, from: JSONEncoder().encode(row))
+    XCTAssertEqual(roundTripped, row)
   }
 }

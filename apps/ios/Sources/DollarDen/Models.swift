@@ -393,6 +393,32 @@ public struct Account: Codable, Equatable, Identifiable {
 
   public var isOpen: Bool { closedAt == nil && !tombstone }
   public var isAlive: Bool { !tombstone }
+
+  private enum CodingKeys: String, CodingKey {
+    case id, kind, subtype, institutionName, nickname, startingBalance,
+      offBudget, closedAt, tombstone, updatedAt
+  }
+
+  /// Validating decoder (cubic PR #11): the synthesized `Decodable` would
+  /// assign `kind`/`subtype`/`institutionName` directly, letting ledger loads
+  /// and remote applies persist invalid combinations (cash with a subtype,
+  /// banking with none). Routing through the memberwise `init` re-applies
+  /// the taxonomy normalization, so every `Account` in memory is valid no
+  /// matter which path materialized it. `encode` stays synthesized.
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    self.init(
+      id: try c.decode(UUID.self, forKey: .id),
+      kind: try c.decode(AccountKind.self, forKey: .kind),
+      subtype: try c.decodeIfPresent(BankingSubtype.self, forKey: .subtype),
+      institutionName: try c.decodeIfPresent(String.self, forKey: .institutionName) ?? "",
+      nickname: try c.decode(String.self, forKey: .nickname),
+      startingBalance: try c.decodeIfPresent(Int.self, forKey: .startingBalance) ?? 0,
+      offBudget: try c.decodeIfPresent(Bool.self, forKey: .offBudget) ?? false,
+      closedAt: try c.decodeIfPresent(Date.self, forKey: .closedAt),
+      tombstone: try c.decodeIfPresent(Bool.self, forKey: .tombstone) ?? false,
+      updatedAt: try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast)
+  }
 }
 
 /// Deterministic entity ids for synthesized rows (plan 03 §3).
@@ -447,12 +473,16 @@ public enum EnvelopeMath {
   /// `spent` by `BudgetStore.addTransaction`, so only `categoryID == nil`
   /// entries are added on top (no double-counting). Opening-balance markers
   /// (`isOpeningBalance`) are excluded — they are ledger baselines, not
-  /// spend. Transfer legs (plan 04+) net to zero and ride along.
+  /// spend. Transfer legs (`transferID != nil`, plan 04+) are excluded too:
+  /// they net to zero when both legs are present, but a partially applied
+  /// or malformed single leg must never move the spending total.
   public static func totalSpentIncludingUnassigned(
     _ month: BudgetMonth, transactions: [BudgetTransaction]
   ) -> Int {
     totalSpent(month)
-      + transactions.filter { $0.categoryID == nil && !$0.isOpeningBalance }
+      + transactions.filter {
+        $0.categoryID == nil && !$0.isOpeningBalance && $0.transferID == nil
+      }
       .reduce(0) { $0 + $1.amountCents }
   }
 
