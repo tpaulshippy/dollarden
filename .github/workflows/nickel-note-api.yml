@@ -71,24 +71,11 @@ jobs:
           ")"
           if [ -z "$DB_ID" ]; then
             echo "D1 database '$DB_NAME' not found -- creating on first run..."
-            CREATE_JSON="$(npx -y wrangler@4.171.0 d1 create "$DB_NAME" --json)"
-            DB_ID="$(echo "$CREATE_JSON" | node -e "
-              let s = '';
-              process.stdin.on('data', (d) => (s += d)).on('end', () => {
-                try {
-                  const a = JSON.parse(s);
-                  const cands = [
-                    a.uuid, a.id,
-                    a.result && a.result.uuid,
-                    Array.isArray(a.d1_databases) && a.d1_databases[0] && a.d1_databases[0].uuid,
-                  ].filter(Boolean);
-                  process.stdout.write(cands[0] || '');
-                } catch (e) { /* fall through to uuid grep */ }
-              });
-            ")"
-            if [ -z "$DB_ID" ]; then
-              DB_ID="$(echo "$CREATE_JSON" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -n 1)"
-            fi
+            # NOTE: `wrangler d1 create` has no --json flag (list does).
+            # Parse the database UUID out of the human-readable output.
+            CREATE_OUT="$(npx -y wrangler@4.171.0 d1 create "$DB_NAME" 2>&1)" || { echo "$CREATE_OUT"; exit 1; }
+            echo "$CREATE_OUT"
+            DB_ID="$(echo "$CREATE_OUT" | grep -oE '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}' | head -n 1)"
           fi
           if [ -z "$DB_ID" ]; then
             echo "::error::Could not resolve a D1 database id for '$DB_NAME'."
