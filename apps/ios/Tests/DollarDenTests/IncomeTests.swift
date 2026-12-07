@@ -779,8 +779,10 @@ final class IncomeTests: XCTestCase {
     rows = await store.liveExpectations
     XCTAssertEqual(
       rows.first(where: { $0.id == second })?.incomeCategoryID, bonus)
-    // Two creates enqueued; the refused ops added nothing.
-    XCTAssertEqual(outbox.pending.count, 2)
+    // Two creates enqueued, plus the structure write from
+    // `ensureIncomeCategory` (plan 11 announces new categories so the
+    // linked expectation resolves on peers); refused ops added nothing.
+    XCTAssertEqual(outbox.pending.count, 3)
   }
 
   func testRemoteMalformedRowsAreSkipped() async throws {

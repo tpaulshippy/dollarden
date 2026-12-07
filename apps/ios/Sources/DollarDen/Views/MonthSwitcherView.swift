@@ -1,20 +1,42 @@
 import SwiftUI
 
-/// Minimal month switcher (plan 10 §2; the full switcher UX is plan 11's
-/// lane): previous/next chevrons across addressable months with a state
-/// badge (Draft / Locked). Selection pre-opens the month (deferred replay
-/// runs on first open); the coordinator owns the snapshots.
+/// Month switcher (plan 11 §4.1): dropdown jump across created months +
+/// create-next-month draft entry, wired to `MonthStore`. Previous/next
+/// chevrons stay for one-thumb stepping; the title menu lists every
+/// addressable month with its state badge. Without a coordinator (previews,
+/// single-month contexts) it degrades to the title + optional state badge.
+///
+/// Selection pre-opens the month (deferred replay runs on first open); the
+/// coordinator owns the snapshots, so this view never touches files.
 public struct MonthSwitcherView: View {
   @ObservedObject var coordinator: MonthStore
   @Binding var monthKey: String
+  public var onSelect: ((String) -> Void)?
 
-  public init(coordinator: MonthStore, monthKey: Binding<String>) {
+  public init(
+    coordinator: MonthStore, monthKey: Binding<String>,
+    onSelect: ((String) -> Void)? = nil
+  ) {
     self.coordinator = coordinator
     self._monthKey = monthKey
+    self.onSelect = onSelect
   }
 
   private var state: MonthState? {
     coordinator.descriptor(for: monthKey)?.state
+  }
+
+  private var sortedKeys: [String] {
+    coordinator.sortedMonthKeys
+  }
+
+  private var nextKey: String? {
+    MonthKeys.next(monthKey)
+  }
+
+  private var canCreateNext: Bool {
+    guard let next = nextKey else { return false }
+    return coordinator.descriptor(for: next) == nil
   }
 
   public var body: some View {
@@ -27,11 +49,46 @@ public struct MonthSwitcherView: View {
       .disabled(MonthKeys.previous(monthKey) == nil)
       .accessibilityLabel("Previous month")
       Spacer()
-      VStack(spacing: 2) {
-        Text(monthTitle(monthKey))
-          .font(.headline)
-        stateBadge
+      Menu {
+        ForEach(sortedKeys, id: \.self) { key in
+          Button {
+            select(key)
+          } label: {
+            Label {
+              Text(monthTitle(key))
+            } icon: {
+              if key == monthKey {
+                Image(systemName: "checkmark")
+              } else if let state = coordinator.descriptor(for: key)?.state {
+                Image(systemName: stateIcon(state))
+              }
+            }
+          }
+        }
+        if canCreateNext, let next = nextKey {
+          Divider()
+          Button {
+            createNext()
+          } label: {
+            Label(
+              "Start \(monthTitle(next))",
+              systemImage: "plus.circle")
+          }
+        }
+      } label: {
+        VStack(spacing: 2) {
+          HStack(spacing: 4) {
+            Text(monthTitle(monthKey))
+              .font(.headline)
+            Image(systemName: "chevron.up.chevron.down")
+              .font(.caption2)
+              .foregroundStyle(.secondary)
+          }
+          stateBadge
+        }
       }
+      .accessibilityLabel("Month, \(monthTitle(monthKey)), \(stateText)")
+      .accessibilityHint("Change month or start the next one")
       Spacer()
       Button {
         select(MonthKeys.next(monthKey))
@@ -42,14 +99,31 @@ public struct MonthSwitcherView: View {
       .accessibilityLabel("Next month")
     }
     .padding(.horizontal)
-    .accessibilityElement(children: .combine)
-    .accessibilityLabel("\(monthTitle(monthKey)), \(stateText)")
   }
 
   private func select(_ key: String?) {
     guard let key else { return }
     monthKey = key
     Task { _ = try? await coordinator.open(key) }
+    onSelect?(key)
+  }
+
+  private func createNext() {
+    Task { @MainActor in
+      guard let created = try? await coordinator.createNextMonth(from: monthKey) else {
+        return
+      }
+      monthKey = created.month.monthKey
+      onSelect?(created.month.monthKey)
+    }
+  }
+
+  private func stateIcon(_ state: MonthState) -> String {
+    switch state {
+    case .draft: return "pencil.circle"
+    case .closed: return "lock.fill"
+    case .open: return "circle"
+    }
   }
 
   @ViewBuilder

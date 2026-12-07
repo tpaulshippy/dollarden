@@ -28,6 +28,13 @@ public final class BudgetStore: ObservableObject {
   /// every expunge (local `emptyTrash` and remote tombstones alike);
   /// surfaced in the summary as historical spend. Persisted in the snapshot.
   public private(set) var expungedUnassignedCents: Int = 0
+  /// Structure clock + delete tombstones (plan 11): whole-month LWW for
+  /// group/category membership/names/order/planned/hidden. Bumped on every
+  /// local structure or planned-amount mutation; remote `.structure` pages
+  /// adopt only when newer. Persisted in the snapshot.
+  public private(set) var structureVersion: Date = .distantPast
+  public private(set) var deletedGroupIDs: Set<UUID> = []
+  public private(set) var deletedCategoryIDs: Set<UUID> = []
   /// Set when the on-disk snapshot fails to decode (file moved aside, see `load()`).
   @Published public private(set) var lastLoadError: String?
   /// Canonical payees + raw-name aliases (plan 03). Household-shared data
@@ -66,6 +73,217 @@ public final class BudgetStore: ObservableObject {
     rebuildSearchIndex()
   }
 
+  // MARK: - Budget structure CRUD (plan 11)
+
+  /// Visible groups in order (hidden categories stay on their group; the
+  /// list UI sections them separately).
+  public var visibleGroups: [CategoryGroup] { month.groups }
+
+  /// Current structure payload for enqueue (tombstone sets included so
+  /// deletes converge; spent rides along but is never authoritative).
+  private func currentStructurePayload(clock: Date) -> MonthStructure {
+    MonthStructure(
+      groups: month.groups,
+      deletedGroupIDs: Array(deletedGroupIDs),
+      deletedCategoryIDs: Array(deletedCategoryIDs),
+      updatedAt: clock)
+  }
+
+  /// Publish a local structure mutation: bump the clock, persist, enqueue
+  /// one `.structure` envelope on the shared budget pipeline.
+  private func touchStructure(clock: Date = Date()) {
+    let at = max(clock, structureVersion.addingTimeInterval(0.001))
+    structureVersion = at
+    outbox.append(.structure(currentStructurePayload(clock: at)), monthKey: month.monthKey)
+    persistSnapshot()
+  }
+
+  /// Adopt a remote structure payload (LWW whole-month): newer wins;
+  /// ties-or-older are a no-op. Membership/names/order/planned/hidden come
+  /// from the payload; `spent` is preserved by id from the current month
+  /// (event-sourced, never clobbered by a structure page); ids in either
+  /// tombstone set stay filtered. Fund/income rows keyed by adopted-away
+  /// ids keep riding (liveFunds/liveExpectations skip missing categories).
+  /// Returns whether state mutated.
+  @discardableResult
+  public func applyStructurePayload(_ payload: MonthStructure) -> Bool {
+    guard applyStructurePayloadInMemory(payload) else { return false }
+    persistSnapshot()
+    return true
+  }
+
+  /// In-memory core (batch path persists once via `applyRemoteBatch`).
+  @discardableResult
+  private func applyStructurePayloadInMemory(_ payload: MonthStructure) -> Bool {
+    guard payload.updatedAt > structureVersion else { return false }
+    let spentByID = Dictionary(
+      uniqueKeysWithValues: month.groups.flatMap(\.categories).map { ($0.id, $0.spent) })
+    deletedGroupIDs.formUnion(payload.deletedGroupIDs)
+    deletedCategoryIDs.formUnion(payload.deletedCategoryIDs)
+    month.groups = payload.groups.compactMap { group in
+      guard !deletedGroupIDs.contains(group.id) else { return nil }
+      var next = group
+      next.categories = group.categories.compactMap { cat in
+        guard !deletedCategoryIDs.contains(cat.id) else { return nil }
+        var adopted = cat
+        adopted.spent = spentByID[cat.id] ?? 0
+        return adopted
+      }
+      return next
+    }
+    structureVersion = payload.updatedAt
+    return true
+  }
+
+  /// Add a group. Blank names are a no-op (`nil`). The Income name is
+  /// reserved by convention (case-insensitive): creating a second income
+  /// group is refused so envelope math keeps its single-income-group rule.
+  @discardableResult
+  public func addGroup(name: String) -> UUID? {
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty else { return nil }
+    if CategoryGroup.isIncomeGroupName(trimmed),
+      month.groups.contains(where: \.isIncomeGroup)
+    { return nil }
+    let group = CategoryGroup(name: trimmed)
+    month.groups.append(group)
+    touchStructure()
+    return group.id
+  }
+
+  /// Rename a group. Unknown ids and blank names are a no-op. Renaming
+  /// toward "Income" while another income group exists is refused (same
+  /// single-income-group rule as add).
+  public func renameGroup(id: UUID, name: String) {
+    guard let idx = month.groups.firstIndex(where: { $0.id == id }) else { return }
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, month.groups[idx].name != trimmed else { return }
+    if CategoryGroup.isIncomeGroupName(trimmed),
+      month.groups.contains(where: { $0.id != id && $0.isIncomeGroup })
+    { return }
+    month.groups[idx].name = trimmed
+    touchStructure()
+  }
+
+  /// Delete a group and its categories (spent history stays on transactions;
+  /// fund/expectation rows keyed by removed ids go quiet via live-lookups).
+  /// Unknown ids are a no-op. Returns the removed group for view-level undo.
+  @discardableResult
+  public func deleteGroup(id: UUID) -> CategoryGroup? {
+    guard let idx = month.groups.firstIndex(where: { $0.id == id }) else { return nil }
+    let removed = month.groups.remove(at: idx)
+    deletedGroupIDs.insert(removed.id)
+    deletedCategoryIDs.formUnion(removed.categories.map(\.id))
+    touchStructure()
+    return removed
+  }
+
+  /// Restore a group removed via `deleteGroup` (view-level undo): tombstones
+  /// clear, the group returns at `index` (clamped). Ids already present are
+  /// a no-op (never duplicate).
+  public func restoreGroup(_ group: CategoryGroup, at index: Int? = nil) {
+    guard !month.groups.contains(where: { $0.id == group.id }) else { return }
+    deletedGroupIDs.remove(group.id)
+    deletedCategoryIDs.subtract(group.categories.map(\.id))
+    let at = min(max(index ?? month.groups.count, 0), month.groups.count)
+    month.groups.insert(group, at: at)
+    touchStructure()
+  }
+
+  /// Move a group to `index` (clamped). Unknown ids and no-op moves skip
+  /// the write. Reorder persistence is covered by structure tests.
+  public func moveGroup(id: UUID, to index: Int) {
+    guard let from = month.groups.firstIndex(where: { $0.id == id }) else { return }
+    let at = min(max(index, 0), month.groups.count - 1)
+    guard from != at else { return }
+    let group = month.groups.remove(at: from)
+    month.groups.insert(group, at: at)
+    touchStructure()
+  }
+
+  /// Add a category to a group. Unknown groups and blank names are a no-op
+  /// (`nil`). Tombstoned ids never resurrect here (fresh ids only).
+  @discardableResult
+  public func addCategory(groupID: UUID, name: String, planned: Int = 0) -> UUID? {
+    guard let gi = month.groups.firstIndex(where: { $0.id == groupID }) else { return nil }
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, planned >= 0 else { return nil }
+    let cat = BudgetCategory(name: trimmed, planned: planned)
+    month.groups[gi].categories.append(cat)
+    touchStructure()
+    return cat.id
+  }
+
+  /// Rename a category. Unknown ids and blank names are a no-op.
+  public func renameCategory(id: UUID, name: String) {
+    guard let (gi, ci) = locateCategory(id: id) else { return }
+    let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, month.groups[gi].categories[ci].name != trimmed else { return }
+    month.groups[gi].categories[ci].name = trimmed
+    touchStructure()
+  }
+
+  /// Hide/unhide a category (plan 11 §6: hiding warns but allows a nonzero
+  /// balance — the flag never touches totals). Unknown ids and no-op
+  /// toggles skip the write.
+  public func setCategoryHidden(id: UUID, hidden: Bool) {
+    guard let (gi, ci) = locateCategory(id: id) else { return }
+    guard month.groups[gi].categories[ci].isHidden != hidden else { return }
+    month.groups[gi].categories[ci].isHidden = hidden
+    touchStructure()
+  }
+
+  /// Delete a category (spent stays historical on the row's transactions).
+  /// Unknown ids are a no-op. Returns the removed row + home for undo.
+  @discardableResult
+  public func deleteCategory(id: UUID) -> (groupID: UUID, index: Int, category: BudgetCategory)? {
+    guard let (gi, ci) = locateCategory(id: id) else { return nil }
+    let removed = month.groups[gi].categories.remove(at: ci)
+    deletedCategoryIDs.insert(removed.id)
+    touchStructure()
+    return (month.groups[gi].id, ci, removed)
+  }
+
+  /// Restore a category removed via `deleteCategory` (view-level undo):
+  /// clears the tombstone, returns the row to its group at `index`
+  /// (clamped; falls back to the first group carrying the id, else index 0
+  /// of group 0 — never crashes on concurrent structure moves).
+  public func restoreCategory(groupID: UUID, index: Int, category: BudgetCategory) {
+    guard locateCategory(id: category.id) == nil else { return }
+    deletedCategoryIDs.remove(category.id)
+    let gi =
+      month.groups.firstIndex(where: { $0.id == groupID })
+      ?? month.groups.startIndex
+    guard month.groups.indices.contains(gi) else { return }
+    let at = min(max(index, 0), month.groups[gi].categories.count)
+    month.groups[gi].categories.insert(category, at: at)
+    touchStructure()
+  }
+
+  /// Move a category within/across groups (drag reorder). Unknown ids or
+  /// groups are a no-op; the index clamps. Cross-group moves keep every
+  /// field (spent/fund flags ride the id).
+  public func moveCategory(id: UUID, toGroup groupID: UUID, at index: Int) {
+    guard let (fromGI, fromCI) = locateCategory(id: id),
+      let toGI = month.groups.firstIndex(where: { $0.id == groupID })
+    else { return }
+    let moving = month.groups[fromGI].categories.remove(at: fromCI)
+    let at = min(max(index, 0), month.groups[toGI].categories.count)
+    month.groups[toGI].categories.insert(moving, at: at)
+    // Same-spot move still writes (cheap, keeps LWW clock fresh for drags).
+    touchStructure()
+  }
+
+  /// Locate a category: (group index, category index).
+  private func locateCategory(id: UUID) -> (Int, Int)? {
+    for (gi, group) in month.groups.enumerated() {
+      if let ci = group.categories.firstIndex(where: { $0.id == id }) {
+        return (gi, ci)
+      }
+    }
+    return nil
+  }
+
   // MARK: - Mutations (offline-first: persist + enqueue)
 
   public func setPlannedIncome(_ cents: Int) {
@@ -101,6 +319,9 @@ public final class BudgetStore: ObservableObject {
 
   public func setPlanned(categoryID: UUID, cents: Int) {
     mutateCategory(id: categoryID) { $0.planned = cents }
+    // Planned edits ride the same LWW clock as structure (plan 11): a stale
+    // whole-structure page must not clobber a newer planned amount.
+    structureVersion = max(Date(), structureVersion.addingTimeInterval(0.001))
     save(enqueue: .plan(categoryID: categoryID, cents: cents))
   }
 
@@ -117,6 +338,7 @@ public final class BudgetStore: ObservableObject {
     guard amount > 0 else { return }
     mutateCategory(id: sourceID) { $0.planned -= amount }
     mutateCategory(id: targetID) { $0.planned += amount }
+    structureVersion = max(Date(), structureVersion.addingTimeInterval(0.001))
     save(enqueue: .cover(from: sourceID, to: targetID, cents: amount))
   }
 
@@ -2049,14 +2271,14 @@ public final class BudgetStore: ObservableObject {
     }) {
       let cat = BudgetCategory(name: trimmed)
       month.groups[gi].categories.append(cat)
-      persistSnapshot()
+      touchStructure()
       return cat.id
     }
     var group = CategoryGroup(name: "Income")
     let cat = BudgetCategory(name: trimmed)
     group.categories.append(cat)
     month.groups.insert(group, at: 0)
-    persistSnapshot()
+    touchStructure()
     return cat.id
   }
 
@@ -2306,6 +2528,9 @@ public final class BudgetStore: ObservableObject {
   ///   converge deterministically on both devices.
   /// - `.deleteTransaction` records a tombstone and drops the row (idempotent;
   ///   `spent` is historical and untouched — flags never move totals).
+  /// - `.structure` adopts the whole-month payload when newer than
+  ///   `structureVersion` (ties keep stored), preserving local `spent` by id
+  ///   and filtering tombstoned ids — same idempotent contract as above.
   /// A `monthKey` that does not match this store's month is ignored (each
   /// `BudgetStore` owns one month file; cross-month payloads go to the
   /// engine's deferred queue).
@@ -2409,10 +2634,12 @@ public final class BudgetStore: ObservableObject {
       // Derived wins when rows exist (a legacy scalar must not clobber
       // line items); pure-scalar months keep the absolute set.
       reconcileDerivedIncome()
+      structureVersion = max(Date(), structureVersion.addingTimeInterval(0.001))
       return true
     case .plan(let categoryID, let cents):
       guard findCategory(id: categoryID) != nil else { return false }
       mutateCategory(id: categoryID) { $0.planned = cents }
+      structureVersion = max(Date(), structureVersion.addingTimeInterval(0.001))
       return true
     case .cover(let from, let to, let cents):
       guard from != to, cents > 0 else { return false }
@@ -2422,7 +2649,10 @@ public final class BudgetStore: ObservableObject {
       guard amount > 0 else { return false }
       mutateCategory(id: from) { $0.planned -= amount }
       mutateCategory(id: to) { $0.planned += amount }
+      structureVersion = max(Date(), structureVersion.addingTimeInterval(0.001))
       return true
+    case .structure(let payload):
+      return applyStructurePayloadInMemory(payload)
     case .transaction(var tx):
       // Transfer in-legs carry negative amounts (signed pair, plan 04/08);
       // ordinary rows stay non-negative.
@@ -2589,6 +2819,9 @@ public final class BudgetStore: ObservableObject {
     expectations = []
     fundStates = []
     fundAssignments = []
+    structureVersion = Date()
+    deletedGroupIDs = []
+    deletedCategoryIDs = []
     persistSnapshot()
   }
 
@@ -2631,7 +2864,10 @@ public final class BudgetStore: ObservableObject {
         month: month, transactions: transactions, tombstones: tombstones,
         expungedUnassignedCents: expungedUnassignedCents,
         expectations: expectations, fundStates: fundStates,
-        fundAssignments: fundAssignments, closed: isClosed))
+        fundAssignments: fundAssignments, closed: isClosed,
+        structureVersion: structureVersion,
+        deletedGroupIDs: Array(deletedGroupIDs),
+        deletedCategoryIDs: Array(deletedCategoryIDs)))
     try data.write(to: fileURL, options: .atomic)
   }
 
@@ -2650,13 +2886,19 @@ public final class BudgetStore: ObservableObject {
     var fundAssignments: [FundAssignment]
     /// Added in plan 10; missing in older files → false (open).
     var closed: Bool
+    /// Added in plan 11; missing in older files → distantPast (any structure
+    /// page wins once) with empty tombstone sets.
+    var structureVersion: Date
+    var deletedGroupIDs: [UUID]
+    var deletedCategoryIDs: [UUID]
 
     init(
       month: BudgetMonth, transactions: [BudgetTransaction],
       tombstones: [UUID: Date] = [:], expungedUnassignedCents: Int = 0,
       expectations: [IncomeExpectation] = [],
       fundStates: [FundState] = [], fundAssignments: [FundAssignment] = [],
-      closed: Bool = false
+      closed: Bool = false, structureVersion: Date = .distantPast,
+      deletedGroupIDs: [UUID] = [], deletedCategoryIDs: [UUID] = []
     ) {
       self.month = month
       self.transactions = transactions
@@ -2666,11 +2908,15 @@ public final class BudgetStore: ObservableObject {
       self.fundStates = fundStates
       self.fundAssignments = fundAssignments
       self.closed = closed
+      self.structureVersion = structureVersion
+      self.deletedGroupIDs = deletedGroupIDs
+      self.deletedCategoryIDs = deletedCategoryIDs
     }
 
     private enum CodingKeys: String, CodingKey {
       case month, transactions, tombstones, expungedUnassignedCents, expectations,
-        fundStates, fundAssignments, closed
+        fundStates, fundAssignments, closed, structureVersion, deletedGroupIDs,
+        deletedCategoryIDs
     }
 
     init(from decoder: Decoder) throws {
@@ -2687,6 +2933,12 @@ public final class BudgetStore: ObservableObject {
       fundAssignments =
         try c.decodeIfPresent([FundAssignment].self, forKey: .fundAssignments) ?? []
       closed = try c.decodeIfPresent(Bool.self, forKey: .closed) ?? false
+      structureVersion =
+        try c.decodeIfPresent(Date.self, forKey: .structureVersion) ?? .distantPast
+      deletedGroupIDs =
+        try c.decodeIfPresent([UUID].self, forKey: .deletedGroupIDs) ?? []
+      deletedCategoryIDs =
+        try c.decodeIfPresent([UUID].self, forKey: .deletedCategoryIDs) ?? []
     }
   }
 
@@ -2710,6 +2962,9 @@ public final class BudgetStore: ObservableObject {
       fundStates = snapshot.fundStates
       fundAssignments = snapshot.fundAssignments
       isClosed = snapshot.closed
+      structureVersion = snapshot.structureVersion
+      deletedGroupIDs = Set(snapshot.deletedGroupIDs)
+      deletedCategoryIDs = Set(snapshot.deletedCategoryIDs)
     } catch {
       // Preserve the corrupt file for forensics; the next successful save
       // replaces only the live file, never the `.corrupt-*` copy.
@@ -2776,7 +3031,7 @@ public enum SyncEntity {
     switch change {
     case .transaction, .deleteTransaction:
       return transaction
-    case .income, .plan, .cover:
+    case .income, .plan, .cover, .structure:
       return budget
     case .payee:
       return payee
@@ -2927,6 +3182,13 @@ public enum OutboxChange: Codable, Equatable {
   case income(Int)
   case plan(categoryID: UUID, cents: Int)
   case cover(from: UUID, to: UUID, cents: Int)
+  /// Whole-month structure upsert (plan 11): group/category membership,
+  /// names, order, planned amounts, hidden flags. LWW on the payload's
+  /// `updatedAt` against the snapshot's `structureVersion`; spent is
+  /// preserved by id on adopt (never authoritative here). Deletes converge
+  /// via the in-payload tombstone id sets. Month-scoped, `budget` entity —
+  /// same pipeline as income/plan/cover, no new sync machinery.
+  case structure(MonthStructure)
   case transaction(BudgetTransaction)
   /// Tombstone write from `emptyTrash` (plan 02): permanently drop `id`.
   /// `at` is the tombstone clock — LWW against concurrent live versions.

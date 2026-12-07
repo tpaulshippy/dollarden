@@ -33,17 +33,30 @@ public struct MonthlyPlanView: View {
   @ObservedObject var store: BudgetStore
   @ObservedObject var outbox: OutboxStore
   @ObservedObject var session: SessionManager
+  /// Multi-month coordinator (plan 11): when present the header becomes a
+  /// month switcher (jump + create-next-month) and selection swaps the
+  /// month store via `onSelectMonth`.
+  var coordinator: MonthStore?
+  var onSelectMonth: ((String) -> Void)?
 
-  public init(store: BudgetStore, outbox: OutboxStore, session: SessionManager) {
+  public init(
+    store: BudgetStore, outbox: OutboxStore, session: SessionManager,
+    coordinator: MonthStore? = nil, onSelectMonth: ((String) -> Void)? = nil
+  ) {
     self.store = store
     self.outbox = outbox
     self.session = session
+    self.coordinator = coordinator
+    self.onSelectMonth = onSelectMonth
   }
 
   public var body: some View {
     TabView {
-      BudgetHomeView(store: store, outbox: outbox)
-        .tabItem { Label("Budget", systemImage: "chart.pie") }
+      BudgetHomeView(
+        store: store, outbox: outbox, coordinator: coordinator,
+        onSelectMonth: onSelectMonth
+      )
+      .tabItem { Label("Budget", systemImage: "chart.pie") }
       TransactionsView(store: store)
         .tabItem { Label("Track", systemImage: "arrow.left.arrow.right") }
       SettingsView(store: store, outbox: outbox, session: session)
@@ -62,6 +75,8 @@ public struct MonthlyPlanView: View {
 public struct BudgetHomeView: View {
   @ObservedObject var store: BudgetStore
   @ObservedObject var outbox: OutboxStore
+  var coordinator: MonthStore?
+  var onSelectMonth: ((String) -> Void)?
   @State private var editingIncome = false
   @State private var editingCategory: BudgetCategory?
   @State private var coveringCategory: BudgetCategory?
@@ -71,10 +86,35 @@ public struct BudgetHomeView: View {
   @State private var selectedExpectation: IncomeExpectation?
   @State private var fundDetailCategory: BudgetCategory?
   @State private var assignFundsAccount: Account?
+  // Plan 11: lens + structure CRUD + undo + detail.
+  @State private var lens: BudgetLens = .planned
+  @State private var isReordering = false
+  @State private var showingAddGroup = false
+  @State private var addingToGroup: CategoryGroup?
+  @State private var renamingGroup: CategoryGroup?
+  @State private var confirmingDeleteGroup: CategoryGroup?
+  @State private var detailCategory: BudgetCategory?
+  @State private var detailHome: (groupID: UUID, index: Int)?
+  @State private var deletedBackup: DeletedBackup?
+  @State private var collapsedHidden = true
+  @State private var draftPreview: RolloverPreview?
+  @State private var monthMenuKey = ""
 
-  public init(store: BudgetStore, outbox: OutboxStore) {
+  public init(
+    store: BudgetStore, outbox: OutboxStore, coordinator: MonthStore? = nil,
+    onSelectMonth: ((String) -> Void)? = nil
+  ) {
     self.store = store
     self.outbox = outbox
+    self.coordinator = coordinator
+    self.onSelectMonth = onSelectMonth
+  }
+
+  /// View-level undo payload (plan 11 §4.2): the last deleted group or
+  /// category with its home index, restorable via the store's restore APIs.
+  enum DeletedBackup {
+    case group(CategoryGroup, Int)
+    case category(groupID: UUID, index: Int, category: BudgetCategory)
   }
 
   /// First unsettled failure across the snapshot and outbox stores, if any.
@@ -84,27 +124,87 @@ public struct BudgetHomeView: View {
 
   public var body: some View {
     NavigationStack {
-      ScrollView {
-        VStack(spacing: 16) {
-          if let message = syncErrorMessage, !errorBannerDismissed {
-            errorBanner(message)
-          }
-          leftToBudgetBanner
-          summaryCard
-          incomeCard
-          if store.month.groups.isEmpty {
-            emptyPlanCard
-          } else {
-            overspentCard
-            ForEach(store.month.groups) { group in
-              groupCard(group)
+      ScrollViewReader { proxy in
+        ScrollView {
+          VStack(spacing: 16) {
+            headerBlock
+            draftCard
+            if let message = syncErrorMessage, !errorBannerDismissed {
+              errorBanner(message)
+            }
+            pendingSyncNote
+            LeftToAssignHero(
+              left: EnvelopeMath.leftToAssign(store.month),
+              hasPlan: hasPlan,
+              onAddIncome: { showingAddIncome = true },
+              onFixOverspend: {
+                withAnimation {
+                  proxy.scrollTo("overspent", anchor: .top)
+                }
+              }
+            )
+            summaryCard
+            LensToggle(lens: $lens)
+              .padding(.horizontal, 4)
+              .onChange(of: lens) { _, newLens in
+                LensMemory.save(newLens, monthKey: store.month.monthKey)
+              }
+            incomeCard
+            if store.month.groups.isEmpty {
+              emptyPlanCard
+            } else {
+              overspentCard
+                .id("overspent")
+              ForEach(store.month.groups) { group in
+                groupCard(group)
+              }
+              hiddenSection
+            }
+            balancerSection
+            if let deletedBackup {
+              undoBanner(deletedBackup)
             }
           }
-          balancerSection
+          .padding()
         }
-        .padding()
       }
       .navigationTitle(monthTitle(store.month.monthKey))
+      .toolbar {
+        ToolbarItem(placement: .primaryAction) {
+          Menu {
+            Button { showingAddGroup = true } label: {
+              Label("Add group", systemImage: "folder.badge.plus")
+            }
+            Button {
+              addingToGroup = store.month.groups.first
+            } label: {
+              Label("Add category", systemImage: "plus.circle")
+            }
+            .disabled(store.month.groups.isEmpty)
+            Button { showingAddIncome = true } label: {
+              Label("Add income", systemImage: "dollarsign.circle")
+            }
+          } label: {
+            Image(systemName: "plus")
+          }
+          .accessibilityLabel("Add to budget")
+          .disabled(isLocked)
+        }
+        ToolbarItem(placement: .secondaryAction) {
+          if !store.month.groups.isEmpty {
+            Button(isReordering ? "Done" : "Reorder") {
+              isReordering.toggle()
+            }
+            .disabled(isLocked)
+            .accessibilityLabel(isReordering ? "Finish reordering" : "Reorder groups and categories")
+          }
+        }
+      }
+      .task(id: store.month.monthKey) {
+        lens = LensMemory.load(monthKey: store.month.monthKey)
+        monthMenuKey = store.month.monthKey
+        await loadDraftPreview()
+      }
       .onChange(of: syncErrorMessage) { _, _ in errorBannerDismissed = false }
       .sheet(isPresented: $editingIncome) {
         EditIncomeSheet(store: store)
@@ -121,7 +221,264 @@ public struct BudgetHomeView: View {
       .sheet(item: $assignFundsAccount) { account in
         AssignFundsSheet(store: store, accountID: account.id)
       }
+      .sheet(isPresented: $showingAddGroup) {
+        AddGroupSheet(store: store)
+      }
+      .sheet(item: $addingToGroup) { group in
+        AddCategorySheet(store: store, initialGroupID: group.id)
+      }
+      .sheet(item: $renamingGroup) { group in
+        RenameSheet(title: "Rename group", initialName: group.name) { newName in
+          store.renameGroup(id: group.id, name: newName)
+        }
+      }
+      .sheet(item: $detailCategory) { category in
+        BudgetItemDetailSheet(store: store, categoryID: category.id) { deleted in
+          if let home = detailHome {
+            deletedBackup = .category(
+              groupID: home.groupID, index: home.index, category: deleted)
+          }
+        }
+      }
+      .confirmationDialog(
+        "Delete this group?",
+        isPresented: deleteGroupDialog,
+        titleVisibility: .visible
+      ) {
+        Button("Delete group", role: .destructive) {
+          if let group = confirmingDeleteGroup,
+            let idx = store.month.groups.firstIndex(where: { $0.id == group.id })
+          {
+            BudgetHaptics.light()
+            deletedBackup = .group(group, idx)
+            store.deleteGroup(id: group.id)
+          }
+          confirmingDeleteGroup = nil
+        }
+        Button("Cancel", role: .cancel) { confirmingDeleteGroup = nil }
+      } message: {
+        Text(
+          "Its categories and their planned money go away; past transactions keep their history."
+        )
+      }
     }
+  }
+
+  /// Closed months are read-only (plan 10): no adds, edits, covers, or
+  /// deletes — the lock badge explains why.
+  private var isLocked: Bool { store.isClosed }
+
+  /// Month switcher header (plan 11 §4.1): dropdown jump + create-next-month
+  /// when a coordinator is present; plain title row otherwise.
+  @ViewBuilder
+  private var headerBlock: some View {
+    if let coordinator {
+      MonthSwitcherView(
+        coordinator: coordinator, monthKey: monthBinding,
+        onSelect: { key in onSelectMonth?(key) }
+      )
+    }
+  }
+
+  /// Rollover-draft review card (plan 10 → 11): one-tap confirm for drafts
+  /// created from the previous month.
+  @ViewBuilder
+  private var draftCard: some View {
+    if let preview = draftPreview, let coordinator {
+      RolloverPreviewCard(preview: preview) {
+        try? coordinator.confirmDraft(store.month.monthKey)
+        draftPreview = nil
+      }
+    }
+  }
+
+  private var hasPlan: Bool {
+    !store.month.groups.isEmpty || store.month.plannedIncome != 0
+  }
+
+  private var monthBinding: Binding<String> {
+    Binding(
+      get: { monthMenuKey.isEmpty ? store.month.monthKey : monthMenuKey },
+      set: { monthMenuKey = $0 }
+    )
+  }
+
+  private func openDetail(_ category: BudgetCategory) {
+    if let (groupID, index) = locateHome(of: category.id) {
+      detailHome = (groupID, index)
+    } else {
+      detailHome = nil
+    }
+    detailCategory = category
+  }
+
+  private func locateHome(of categoryID: UUID) -> (UUID, Int)? {
+    for group in store.month.groups {
+      if let idx = group.categories.firstIndex(where: { $0.id == categoryID }) {
+        return (group.id, idx)
+      }
+    }
+    return nil
+  }
+
+  private func groupID(containing categoryID: UUID) -> UUID? {
+    store.month.groups.first(where: { group in
+      group.categories.contains(where: { $0.id == categoryID })
+    })?.id
+  }
+
+  private var deleteGroupDialog: Binding<Bool> {
+    Binding(
+      get: { confirmingDeleteGroup != nil },
+      set: { if !$0 { confirmingDeleteGroup = nil } }
+    )
+  }
+
+  /// Draft badge support (plan 10 → 11): when the open month is a rollover
+  /// draft, show the reviewable preview with a one-tap confirm.
+  private func loadDraftPreview() async {
+    draftPreview = nil
+    guard let coordinator,
+      coordinator.descriptor(for: store.month.monthKey)?.state == .draft,
+      let from = coordinator.descriptor(for: store.month.monthKey)?.rolloverFrom
+    else { return }
+    draftPreview = try? await coordinator.previewRollover(from: from)
+  }
+
+  /// Pending-sync state (plan 11 §3.1): surfaces outbox depth, never blocks.
+  @ViewBuilder
+  private var pendingSyncNote: some View {
+    let depth = outbox.pending.count
+    if depth > 0 {
+      Label(
+        "\(depth) change\(depth == 1 ? "" : "s") waiting to sync",
+        systemImage: "cloud.fill"
+      )
+      .font(.caption)
+      .foregroundStyle(.secondary)
+      .frame(maxWidth: .infinity, alignment: .leading)
+      .accessibilityLabel("\(depth) changes waiting to sync")
+    }
+  }
+
+  /// Delete-undo banner (plan 11 §4.2): restores the last deleted group or
+  /// category to its home via the store's restore APIs.
+  private func undoBanner(_ backup: DeletedBackup) -> some View {
+    HStack {
+      Image(systemName: "trash")
+        .foregroundStyle(.secondary)
+      Text(undoMessage(backup))
+        .font(.footnote)
+      Spacer()
+      Button("Undo") {
+        switch backup {
+        case .group(let group, let idx):
+          store.restoreGroup(group, at: idx)
+        case .category(let groupID, let idx, let category):
+          store.restoreCategory(groupID: groupID, index: idx, category: category)
+        }
+        deletedBackup = nil
+      }
+      .font(.footnote.bold())
+      Button {
+        deletedBackup = nil
+      } label: {
+        Image(systemName: "xmark")
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      }
+      .buttonStyle(.plain)
+      .accessibilityLabel("Dismiss")
+    }
+    .padding()
+    .background(
+      RoundedRectangle(cornerRadius: 12)
+        .fill(Color.secondary.opacity(0.12))
+    )
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel("\(undoMessage(backup)). Undo available.")
+  }
+
+  private func undoMessage(_ backup: DeletedBackup) -> String {
+    switch backup {
+    case .group(let group, _):
+      return "Deleted group “\(group.name)”"
+    case .category(_, _, let category):
+      return "Deleted category “\(category.name)”"
+    }
+  }
+
+  /// Hidden categories (plan 11 §6): collapsed by default, always in
+  /// totals, unhide inline. Income-group rows never hide here (they have no
+  /// hide affordance).
+  @ViewBuilder
+  private var hiddenSection: some View {
+    let hidden = store.month.groups.filter { !$0.isIncomeGroup }.flatMap { group in
+      group.categories.filter(\.isHidden).map { (group, $0) }
+    }
+    if !hidden.isEmpty {
+      VStack(alignment: .leading, spacing: 0) {
+        Button {
+          collapsedHidden.toggle()
+        } label: {
+          HStack {
+            Image(systemName: collapsedHidden ? "chevron.right" : "chevron.down")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+              .frame(width: 16)
+            Text("Hidden (\(hidden.count))")
+              .font(.subheadline)
+              .foregroundStyle(.secondary)
+            Spacer()
+          }
+          .padding()
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(
+          "\(collapsedHidden ? "Expand" : "Collapse") hidden categories, \(hidden.count)"
+        )
+        if !collapsedHidden {
+          Divider().padding(.horizontal)
+          ForEach(hidden, id: \.1.id) { _, category in
+            hiddenRow(category)
+            if category.id != hidden.last?.1.id {
+              Divider().padding(.leading)
+            }
+          }
+        }
+      }
+      .background(
+        RoundedRectangle(cornerRadius: 12)
+          .fill(Color.secondary.opacity(0.08))
+      )
+    }
+  }
+
+  private func hiddenRow(_ category: BudgetCategory) -> some View {
+    HStack {
+      VStack(alignment: .leading, spacing: 2) {
+        Text(category.name)
+          .font(.subheadline)
+          .foregroundStyle(.secondary)
+        Text(
+          "spent \(Money.string(cents: category.spent)) · \(Money.string(cents: category.remaining)) left"
+        )
+        .font(.caption)
+        .monospacedDigit()
+        .foregroundStyle(.secondary)
+      }
+      Spacer()
+      Button("Unhide") {
+        store.setCategoryHidden(id: category.id, hidden: false)
+      }
+      .font(.footnote.bold())
+      .foregroundStyle(.green)
+    }
+    .padding(.horizontal)
+    .padding(.vertical, 8)
+    .accessibilityLabel("\(category.name), hidden")
+    .accessibilityHint("Unhide this category")
   }
 
   // MARK: Account balancer (plan 06 Part C).
@@ -267,6 +624,8 @@ public struct BudgetHomeView: View {
   }
 
   // MARK: Hero banner — the zero-based answer: plannedIncome - totalPlanned.
+  // (Hero UI now lives in `LeftToAssignHero` — `Views/Budget/` — with empty,
+  // assigned, and over states plus one-tap guidance.)
 
   /// Dismissible failure banner (snapshot/outbox load or persist error).
   /// Dismissal is view-local state; the underlying store error is untouched.
@@ -291,42 +650,6 @@ public struct BudgetHomeView: View {
       RoundedRectangle(cornerRadius: 12)
         .fill(Color.red.opacity(0.12))
     )
-  }
-
-  private var leftToBudgetBanner: some View {
-    let left = EnvelopeMath.leftToAssign(store.month)
-    return VStack(spacing: 4) {
-      Text("Left to Budget")
-        .font(.subheadline)
-        .foregroundStyle(.secondary)
-      Text(Money.string(cents: left))
-        .font(.largeTitle.bold())
-        .monospacedDigit()
-        .foregroundStyle(bannerColor(left))
-        .accessibilityLabel("Left to budget, \(Money.string(cents: left))")
-      Text(bannerMessage(left))
-        .font(.footnote)
-        .foregroundStyle(.secondary)
-        .multilineTextAlignment(.center)
-    }
-    .frame(maxWidth: .infinity)
-    .padding(.vertical, 20)
-    .background(
-      RoundedRectangle(cornerRadius: 12)
-        .fill(Color.secondary.opacity(0.12))
-    )
-  }
-
-  private func bannerColor(_ left: Int) -> Color {
-    if left == 0 { return .green }
-    if left > 0 { return .orange }
-    return .red
-  }
-
-  private func bannerMessage(_ left: Int) -> String {
-    if left == 0 { return "Every dollar has a job 🎉" }
-    if left > 0 { return "\(Money.string(cents: left)) still needs a job" }
-    return "Over-assigned by \(Money.string(cents: -left)) — move money to cover it"
   }
 
   // MARK: Planned / Spent / Remaining + overall progress.
@@ -400,6 +723,7 @@ public struct BudgetHomeView: View {
           .padding()
         }
         .buttonStyle(.plain)
+        .disabled(isLocked)
         .accessibilityHint("Edit planned income")
         Divider().padding(.horizontal)
         Button { showingAddIncome = true } label: {
@@ -411,6 +735,7 @@ public struct BudgetHomeView: View {
           .padding()
         }
         .buttonStyle(.plain)
+        .disabled(isLocked)
         .accessibilityHint("Add the first expected paycheck")
       }
       .background(
@@ -523,6 +848,18 @@ public struct BudgetHomeView: View {
       .contentShape(Rectangle())
     }
     .buttonStyle(.plain)
+    .contextMenu {
+      if !isLocked {
+        Button(
+          expectation.heldForNextMonth ? "Unhold for this month" : "Hold for next month"
+        ) {
+          store.setHeldForNextMonth(id: expectation.id, held: !expectation.heldForNextMonth)
+        }
+        Button("Delete paycheck", role: .destructive) {
+          store.deleteIncomeExpectation(id: expectation.id)
+        }
+      }
+    }
     .accessibilityLabel(
       "\(expectation.name), received \(Money.string(cents: received)) of \(Money.string(cents: expectation.expectedAmount)), \(Money.string(cents: remaining)) left"
     )
@@ -575,46 +912,100 @@ public struct BudgetHomeView: View {
   // MARK: Collapsible category groups.
 
   private func groupCard(_ group: CategoryGroup) -> some View {
-    let planned = group.categories.reduce(0) { $0 + $1.planned }
-    let spent = group.categories.reduce(0) { $0 + $1.spent }
+    let visible = group.categories.filter { !$0.isHidden }
+    let planned = visible.reduce(0) { $0 + $1.planned }
+    let spent = visible.reduce(0) { $0 + $1.spent }
     let collapsed = collapsedGroups.contains(group.id)
     return VStack(alignment: .leading, spacing: 0) {
-      Button {
-        if collapsed { collapsedGroups.remove(group.id) } else { collapsedGroups.insert(group.id) }
-      } label: {
-        HStack {
-          Image(systemName: collapsed ? "chevron.right" : "chevron.down")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .frame(width: 16)
-          Text(group.name)
-            .font(.headline)
-            .foregroundStyle(.primary)
-          Spacer()
-          VStack(alignment: .trailing, spacing: 2) {
-            Text(Money.string(cents: planned))
-              .font(.subheadline.bold())
-              .monospacedDigit()
-              .foregroundStyle(.primary)
-            Text(group.isIncomeGroup ? "received \(Money.string(cents: spent))" : "spent \(Money.string(cents: spent))")
-              .font(.caption)
-              .monospacedDigit()
+      HStack(spacing: 8) {
+        Button {
+          if collapsed { collapsedGroups.remove(group.id) } else { collapsedGroups.insert(group.id) }
+        } label: {
+          HStack {
+            Image(systemName: collapsed ? "chevron.right" : "chevron.down")
+              .font(.footnote)
               .foregroundStyle(.secondary)
+              .frame(width: 16)
+            Text(group.name)
+              .font(.headline)
+              .foregroundStyle(.primary)
+            Spacer()
+            VStack(alignment: .trailing, spacing: 2) {
+              Text(Money.string(cents: planned))
+                .font(.subheadline.bold())
+                .monospacedDigit()
+                .foregroundStyle(.primary)
+              Text(group.isIncomeGroup ? "received \(Money.string(cents: spent))" : "spent \(Money.string(cents: spent))")
+                .font(.caption)
+                .monospacedDigit()
+                .foregroundStyle(.secondary)
+            }
+          }
+          .padding()
+          .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(collapsed ? "Expand \(group.name)" : "Collapse \(group.name)")
+        if isReordering {
+          groupReorderButtons(group)
+        } else if !isLocked {
+          Menu {
+            Button("Add category here") { addingToGroup = group }
+            Button("Rename group") { renamingGroup = group }
+            Button("Delete group", role: .destructive) {
+              confirmingDeleteGroup = group
+            }
+          } label: {
+            Image(systemName: "ellipsis.circle")
+              .font(.subheadline)
+              .foregroundStyle(.secondary)
+              .padding(.trailing, 12)
+              .padding(.vertical, 12)
+          }
+          .accessibilityLabel("Actions for \(group.name)")
+        }
+      }
+      .contextMenu {
+        if !isLocked {
+          Button("Add category here") { addingToGroup = group }
+          Button("Rename group") { renamingGroup = group }
+          Button("Delete group", role: .destructive) {
+            confirmingDeleteGroup = group
           }
         }
-        .padding()
-        .contentShape(Rectangle())
       }
-      .buttonStyle(.plain)
-      .accessibilityHint(collapsed ? "Expand \(group.name)" : "Collapse \(group.name)")
 
       if !collapsed {
         Divider().padding(.horizontal)
-        ForEach(group.categories) { category in
-          categoryRow(category, income: group.isIncomeGroup)
-          if category.id != group.categories.last?.id {
+        let list = group.isIncomeGroup ? group.categories : visible
+        ForEach(list) { category in
+          categoryRow(category, income: group.isIncomeGroup, group: group)
+            .onDrag {
+              NSItemProvider(object: category.id.uuidString as NSString)
+            }
+            .onDrop(
+              of: [.text],
+              delegate: CategoryDropDelegate(
+                store: store, groupID: group.id,
+                targetCategoryID: category.id)
+            )
+          if category.id != list.last?.id {
             Divider().padding(.leading)
           }
+        }
+        if !group.isIncomeGroup, !isLocked {
+          Divider().padding(.horizontal)
+          Button {
+            addingToGroup = group
+          } label: {
+            Label("Add category", systemImage: "plus.circle")
+              .font(.footnote)
+              .foregroundStyle(.green)
+              .padding(.horizontal)
+              .padding(.vertical, 10)
+          }
+          .buttonStyle(.plain)
+          .accessibilityLabel("Add category to \(group.name)")
         }
       }
     }
@@ -624,75 +1015,252 @@ public struct BudgetHomeView: View {
     )
   }
 
+  /// Group up/down movers (edit mode): reorder affordance that works with
+  /// VoiceOver where drag handles don't.
+  private func groupReorderButtons(_ group: CategoryGroup) -> some View {
+    let ids = store.month.groups.map(\.id)
+    guard let idx = ids.firstIndex(of: group.id) else { return AnyView(EmptyView()) }
+    return AnyView(
+      VStack(spacing: 2) {
+        Button {
+          store.moveGroup(id: group.id, to: idx - 1)
+        } label: {
+          Image(systemName: "chevron.up")
+            .font(.caption)
+        }
+        .disabled(idx == 0)
+        .accessibilityLabel("Move \(group.name) up")
+        Button {
+          store.moveGroup(id: group.id, to: idx + 1)
+        } label: {
+          Image(systemName: "chevron.down")
+            .font(.caption)
+        }
+        .disabled(idx == ids.count - 1)
+        .accessibilityLabel("Move \(group.name) down")
+      }
+      .foregroundStyle(.secondary)
+      .padding(.trailing, 12)
+    )
+  }
+
   /// Income rows (plan 05) show received wording and no assign affordance
   /// (income planned lives on expectations); expense rows keep the
   /// spent/remaining lens with inline assign/cover, plus a Fund pill
   /// (plan 06) opening Fund Details.
-  private func categoryRow(_ category: BudgetCategory, income: Bool = false) -> some View {
+  ///
+  /// Plan 11 lens readings: Planned edits the goal pill; Spent foregrounds
+  /// actuals with a spent ring; Remaining foregrounds leftover math with a
+  /// blue progress bar. The hero stays pinned across all three.
+  private func categoryRow(
+    _ category: BudgetCategory, income: Bool = false, group: CategoryGroup? = nil
+  ) -> some View {
     let progress = category.planned > 0 ? Double(category.spent) / Double(category.planned) : 0
+    let remaining = category.remaining
+    let remainingProgress =
+      category.planned > 0 ? Double(remaining) / Double(category.planned) : 0
     return VStack(alignment: .leading, spacing: 6) {
       HStack {
-        VStack(alignment: .leading, spacing: 2) {
-          HStack(spacing: 6) {
-            Text(category.name)
-              .font(.subheadline)
-            if !income, let fund = store.fundState(for: category.id), fund.isAlive {
-              if fund.isFavorite {
-                Image(systemName: "star.fill")
-                  .font(.caption2)
-                  .foregroundStyle(.yellow)
-                  .accessibilityLabel("Favorite fund")
+        Button {
+          openDetail(category)
+        } label: {
+          VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 6) {
+              Text(category.name)
+                .font(.subheadline)
+                .foregroundStyle(.primary)
+              if !income, let fund = store.fundState(for: category.id), fund.isAlive {
+                if fund.isFavorite {
+                  Image(systemName: "star.fill")
+                    .font(.caption2)
+                    .foregroundStyle(.yellow)
+                    .accessibilityLabel("Favorite fund")
+                }
               }
+              dueChip(for: category)
             }
-          }
-          if income {
-            Text("received \(Money.string(cents: category.spent))")
-              .font(.caption)
-              .monospacedDigit()
-              .foregroundStyle(.secondary)
-          } else {
-            Text("spent \(Money.string(cents: category.spent)) · \(Money.string(cents: category.remaining)) left")
-              .font(.caption)
-              .monospacedDigit()
-              .foregroundStyle(category.isOverspent ? .red : .secondary)
+            lensCaption(category, income: income)
           }
         }
+        .buttonStyle(.plain)
+        .accessibilityHint("Show details for \(category.name)")
         Spacer()
         if !income {
           fundPill(for: category)
         }
-        if income {
-          Text(Money.string(cents: category.spent))
-            .font(.subheadline.bold())
-            .monospacedDigit()
-            .foregroundStyle(.green)
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
-            .accessibilityLabel("\(category.name), received \(Money.string(cents: category.spent))")
-        } else {
-          Button {
-            if category.isOverspent { coveringCategory = category } else { editingCategory = category }
-          } label: {
-            Text(Money.string(cents: category.planned))
-              .font(.subheadline.bold())
-              .monospacedDigit()
-              .foregroundStyle(category.isOverspent ? .red : .primary)
-              .padding(.horizontal, 10)
-              .padding(.vertical, 6)
-              .background(
-                RoundedRectangle(cornerRadius: 8)
-                  .fill(Color.secondary.opacity(0.15))
-              )
-          }
-          .buttonStyle(.plain)
-          .accessibilityHint(category.isOverspent ? "Move money to cover \(category.name)" : "Edit planned amount for \(category.name)")
-        }
+        lensValue(category, income: income, progress: progress)
       }
-      ProgressView(value: min(max(income && category.planned == 0 && category.spent > 0 ? 1 : progress, 0), 1))
-        .tint(income ? .green : (category.isOverspent ? .red : .green))
+      switch lens {
+      case .planned:
+        ProgressView(value: min(max(income && category.planned == 0 && category.spent > 0 ? 1 : progress, 0), 1))
+          .tint(income ? .green : (category.isOverspent ? .red : .green))
+      case .spent:
+        BudgetProgressBar(
+          progress: progress,
+          tint: category.isOverspent ? .red : .green
+        )
+      case .remaining:
+        BudgetProgressBar(
+          progress: remainingProgress,
+          tint: category.isOverspent ? .red : .blue
+        )
+      }
     }
     .padding(.horizontal)
     .padding(.vertical, 8)
+    .contextMenu {
+      if !isLocked {
+        Button("Details") { openDetail(category) }
+        if !income {
+          if category.isOverspent {
+            Button("Move money to cover") { coveringCategory = category }
+          } else {
+            Button("Edit planned amount") { editingCategory = category }
+          }
+          Button(category.isHidden ? "Unhide" : "Hide") {
+            store.setCategoryHidden(id: category.id, hidden: !category.isHidden)
+          }
+          if let group {
+            Button("Move up") {
+              moveCategory(category, in: group, by: -1)
+            }
+            Button("Move down") {
+              moveCategory(category, in: group, by: 1)
+            }
+          }
+          Button("Rename") { openDetail(category) }
+          Button("Delete", role: .destructive) {
+            if let home = locateHome(of: category.id) {
+              deletedBackup = .category(
+                groupID: home.0, index: home.1, category: category)
+            }
+            store.deleteCategory(id: category.id)
+          }
+        }
+      }
+    }
+    .accessibilityElement(children: .combine)
+    .accessibilityLabel(
+      "\(category.name), \(lensAccessibility(category, income: income))"
+    )
+  }
+
+  /// Due-date chip for funds (plan 11 §2): quiet countdown next to the name.
+  @ViewBuilder
+  private func dueChip(for category: BudgetCategory) -> some View {
+    if let fund = store.fundState(for: category.id), fund.isAlive,
+      let due = fund.dueDate
+    {
+      Text("Due \(due.formatted(.dateTime.month(.abbreviated).day()))")
+        .font(.caption2.bold())
+        .padding(.horizontal, 6)
+        .padding(.vertical, 2)
+        .background(
+          RoundedRectangle(cornerRadius: 6)
+            .fill(Color.blue.opacity(0.15))
+        )
+        .foregroundStyle(.blue)
+        .accessibilityLabel(
+          "\(category.name) fund due \(due.formatted(.dateTime.month(.wide).day()))")
+    }
+  }
+
+  private func moveCategory(_ category: BudgetCategory, in group: CategoryGroup, by delta: Int) {
+    guard let idx = group.categories.firstIndex(where: { $0.id == category.id }) else {
+      return
+    }
+    store.moveCategory(id: category.id, toGroup: group.id, at: idx + delta)
+  }
+
+  /// Caption line under the name per lens (plan 11 §2).
+  private func lensCaption(_ category: BudgetCategory, income: Bool) -> some View {
+    Group {
+      if income {
+        Text("received \(Money.string(cents: category.spent))")
+          .foregroundStyle(.secondary)
+      } else {
+        switch lens {
+        case .planned:
+          Text("spent \(Money.string(cents: category.spent)) · \(Money.string(cents: category.remaining)) left")
+            .foregroundStyle(category.isOverspent ? .red : .secondary)
+        case .spent:
+          Text("of \(Money.string(cents: category.planned)) planned")
+            .foregroundStyle(.secondary)
+        case .remaining:
+          Text("spent \(Money.string(cents: category.spent)) of \(Money.string(cents: category.planned))")
+            .foregroundStyle(category.isOverspent ? .red : .secondary)
+        }
+      }
+    }
+    .font(.caption)
+    .monospacedDigit()
+  }
+
+  /// Trailing value per lens: planned pill (tap to edit/cover), spent
+  /// actual, or remaining math.
+  @ViewBuilder
+  private func lensValue(
+    _ category: BudgetCategory, income: Bool, progress: Double
+  ) -> some View {
+    if income {
+      Text(Money.string(cents: category.spent))
+        .font(.subheadline.bold())
+        .monospacedDigit()
+        .foregroundStyle(.green)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 6)
+        .accessibilityLabel("\(category.name), received \(Money.string(cents: category.spent))")
+    } else {
+      switch lens {
+      case .planned:
+        Button {
+          if isLocked { return }
+          if category.isOverspent { coveringCategory = category } else { editingCategory = category }
+        } label: {
+          Text(Money.string(cents: category.planned))
+            .font(.subheadline.bold())
+            .monospacedDigit()
+            .foregroundStyle(category.isOverspent ? .red : .primary)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+            .background(
+              RoundedRectangle(cornerRadius: 8)
+                .fill(Color.secondary.opacity(0.15))
+            )
+        }
+        .buttonStyle(.plain)
+        .disabled(isLocked)
+        .accessibilityHint(category.isOverspent ? "Move money to cover \(category.name)" : "Edit planned amount for \(category.name)")
+      case .spent:
+        Text(Money.string(cents: category.spent))
+          .font(.subheadline.bold())
+          .monospacedDigit()
+          .foregroundStyle(category.isOverspent ? .red : .primary)
+          .padding(.horizontal, 10)
+          .padding(.vertical, 6)
+      case .remaining:
+        Text(Money.string(cents: category.remaining))
+          .font(.subheadline.bold())
+          .monospacedDigit()
+          .foregroundStyle(category.isOverspent ? .red : .blue)
+          .padding(.horizontal, 10)
+          .padding(.vertical, 6)
+      }
+    }
+  }
+
+  private func lensAccessibility(_ category: BudgetCategory, income: Bool) -> String {
+    if income {
+      return "received \(Money.string(cents: category.spent))"
+    }
+    switch lens {
+    case .planned:
+      return "planned \(Money.string(cents: category.planned)), spent \(Money.string(cents: category.spent)), remaining \(Money.string(cents: category.remaining))"
+    case .spent:
+      return "spent \(Money.string(cents: category.spent)) of \(Money.string(cents: category.planned)) planned"
+    case .remaining:
+      return "\(Money.string(cents: category.remaining)) remaining of \(Money.string(cents: category.planned)) planned"
+    }
   }
 
   /// Fund pill (plan 06): green while flagged (opens Fund Details), quiet
@@ -718,16 +1286,24 @@ public struct BudgetHomeView: View {
   // MARK: Empty state.
 
   private var emptyPlanCard: some View {
-    VStack(spacing: 8) {
+    VStack(spacing: 10) {
       Image(systemName: "list.bullet.rectangle")
         .font(.largeTitle)
         .foregroundStyle(.secondary)
       Text("Assign your first dollar")
         .font(.headline)
-      Text("Set your planned income above, then add categories in the web app and give every dollar a job.")
+      Text("Set your planned income, add a group, then give every dollar a job.")
         .font(.footnote)
         .foregroundStyle(.secondary)
         .multilineTextAlignment(.center)
+      HStack(spacing: 12) {
+        Button("Add income") { showingAddIncome = true }
+          .buttonStyle(.borderedProminent)
+        Button("Add group") { showingAddGroup = true }
+          .buttonStyle(.bordered)
+      }
+      .font(.footnote.bold())
+      .padding(.top, 4)
     }
     .frame(maxWidth: .infinity)
     .padding(.vertical, 24)
@@ -736,6 +1312,41 @@ public struct BudgetHomeView: View {
       RoundedRectangle(cornerRadius: 12)
         .fill(Color.secondary.opacity(0.12))
     )
+  }
+}
+
+/// Drag reorder within a group (plan 11 §4.4): dropping a category row onto
+/// another inserts it before the target. Cross-group moves use the row's
+/// context menu (Move up/down across group order is not meaningful, so
+/// drops stay in-group); the store's `moveCategory` covers both.
+struct CategoryDropDelegate: DropDelegate {
+  var store: BudgetStore
+  var groupID: UUID
+  var targetCategoryID: UUID
+
+  func validateDrop(info: DropInfo) -> Bool {
+    info.hasItemsConforming(to: [.text])
+  }
+
+  func performDrop(info: DropInfo) -> Bool {
+    guard let provider = info.itemProviders(for: [.text]).first else {
+      return false
+    }
+    provider.loadObject(ofClass: NSString.self) { value, _ in
+      guard let raw = (value as? NSString) as String?,
+        let id = UUID(uuidString: raw)
+      else { return }
+      Task { @MainActor in
+        guard let group = store.month.groups.first(where: { $0.id == groupID }),
+          group.categories.contains(where: { $0.id == id }),
+          let target = group.categories.firstIndex(where: {
+            $0.id == targetCategoryID
+          })
+        else { return }
+        store.moveCategory(id: id, toGroup: groupID, at: target)
+      }
+    }
+    return true
   }
 }
 
@@ -1574,6 +2185,7 @@ public struct MoveMoneySheet: View {
           Button("Move") {
             if let sourceID, let cents = moveCents, cents > 0, cents <= moveCap {
               store.coverOverspending(from: sourceID, to: target.id, cents: cents)
+              BudgetHaptics.success()
               dismiss()
             }
           }
