@@ -15,17 +15,13 @@ routes = [{ pattern = "dollarden.app/api/*", zone_name = "dollarden.app" }]
 # Token lifetime for issued session JWTs (also the D1 sessions row TTL).
 SESSION_TTL_SECONDS = "31536000"
 
-# Phase 1.5: single hourly cron fanning out over opted-in files (plan §5).
-# Free-tier budget per tick: one enabled-accounts probe, then per account one
-# `to:`-scoped Gmail list + at most MAX_EMAILS_PER_RUN (20) message fetches
-# tick-wide (see handleEmailCron), plus file-scoped indexed D1 writes. Email
-# credentials are Worker env secrets (never logged, never in code):
-#   GMAIL_API_TOKEN   - Gmail REST OAuth token used by the cron fetch
-#   GMAIL_ADDRESS     - mailbox the token belongs to (informational)
-# LLM parser-wizard keys (OpenRouter/OpenCode Zen) are BYO and on-demand
-# only -- never set them here for cron; see README.md.
-[triggers]
-crons = ["0 * * * *"]
+# Phase 1.5: hourly email-sync cron is DISABLED until the account leaves the
+# Workers Free cron-trigger limit (5/account, already fully used). The
+# [triggers] block below stays commented so `wrangler deploy` succeeds; the
+# worker's scheduled() handler is a no-op without it. To re-enable (after a
+# Workers Paid upgrade or after freeing a cron slot), uncomment and deploy:
+# [triggers]
+# crons = ["0 * * * *"]
 
 [[d1_databases]]
 binding = "DB"
