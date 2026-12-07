@@ -89,8 +89,12 @@ jobs:
         run: |
           # Fail on real errors (bad credentials, wrong account, Cloudflare
           # outage); only the documented already-exists case continues.
+          # NOTE: the runner uses `bash -e`, so a failing command
+          # substitution would exit before STATUS=$? runs -- guard with set +e.
+          set +e
           CREATE_OUT="$(npx -y wrangler@4.171.0 r2 bucket create dollarden-blobs 2>&1)"
           STATUS=$?
+          set -e
           if [ $STATUS -ne 0 ] && ! echo "$CREATE_OUT" | grep -qi 'already exists'; then
             echo "$CREATE_OUT"
             exit 1
