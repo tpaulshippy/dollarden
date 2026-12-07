@@ -1,0 +1,22 @@
+apps/ios/Sources/DollarDen/Store/BudgetStore.swift
+  h_6bbd00fe0a456a 2560-2564,2568-2616,2634,2651-2652,2658-2659,2668,2673,2689,2712,2759-2761,2793-2794,2956-2960
+apps/ios/Sources/DollarDen/Store/MonthStore.swift
+  h_6bbd00fe0a456a 1-588
+apps/ios/Sources/DollarDen/Views/MonthSwitcherView.swift
+  h_6bbd00fe0a456a 1-144
+apps/ios/Tests/DollarDenTests/MonthHistoryTests.swift
+  h_6bbd00fe0a456a 1-624
+upcoming-release-notes/dollar-den-month-history.md
+  h_6bbd00fe0a456a 1-6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "18bd7effbb260d0752b6f0a32989c139d2a22310",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
