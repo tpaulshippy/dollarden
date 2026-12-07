@@ -1,0 +1,26 @@
+apps/ios/Sources/DollarDen/Models.swift
+  h_6bbd00fe0a456a 38-43
+apps/ios/Sources/DollarDen/Store/BudgetStore.swift
+  h_6bbd00fe0a456a 1131-1137,1180-1182,1184-1195,1199-1200,1204,1206-1212,1216-1239,1241-1250,1260-1283,1285-1294,1296,1303-1306,1312,1320,1360,1367,1585-1588,1590-1592
+apps/ios/Sources/DollarDen/Sync/SyncEngine.swift
+  h_6bbd00fe0a456a 199-202,449-452
+apps/ios/Sources/DollarDen/Views/MonthlyPlanView.swift
+  h_6bbd00fe0a456a 232-249,251-263,265-268,750-753,765-785,789,802-805,807-808,811-821,827-833,844-850,863,865-866,945-952,958-960,966-970,977
+apps/ios/Tests/DollarDenTests/AccountsTests.swift
+  h_6bbd00fe0a456a 391-395,397-403
+apps/ios/Tests/DollarDenTests/IncomeTests.swift
+  h_6bbd00fe0a456a 503-504,506,609,646-847
+upcoming-release-notes/dollar-den-planned-income.md
+  h_6bbd00fe0a456a 6
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "0344a2d004fffdd53710eb94c87bb5ff5a9fa41b",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
