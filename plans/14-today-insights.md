@@ -93,10 +93,9 @@ public enum InsightRange { case month, last3, last6 }
 - A11y: every chart has a labelled list equivalent; dynamic-type and
   reduced-motion passes.
 
-## 6. Open questions
+## 6. Decisions (locked)
 
-- Should insights include forecasting (scheduled autopost preview)?
-  Recommend read-only schedule overlay in v2 of this lane (uses existing
-  schedule machinery, no auto-post changes).
-- Digest personalization (hide cards)? Recommend per-device card order in
-  a follow-up, local-only until saved-views sync exists (09 phase 4).
+- Forecasting: include read-only scheduled-autopost preview overlay in
+  this lane (uses existing schedule machinery, no auto-post changes).
+- Digest personalization: per-device card order is a follow-up,
+  local-only until saved-views sync exists (09 phase 4).
