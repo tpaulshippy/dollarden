@@ -1,0 +1,36 @@
+api/README.md
+  h_6bbd00fe0a456a 257
+api/src/deviceAuth.js
+  h_6bbd00fe0a456a 112-118,122,125
+api/src/worker.js
+  h_6bbd00fe0a456a 953-956,961,1002
+api/test/e2e-v2.test.js
+  h_6bbd00fe0a456a 278-310,426,436,464-494
+apps/ios/Sources/DollarDen/Auth/HouseholdPaths.swift
+  h_6bbd00fe0a456a 6-11
+apps/ios/Sources/DollarDen/Crypto/E2EKeyManager.swift
+  h_6bbd00fe0a456a 32-37,162-165,268-270
+apps/ios/Sources/DollarDen/Sync/SyncEngine.swift
+  h_6bbd00fe0a456a 19-26,74-80,217-280,359,363,367-372,376-379,383,405-408,430,435-436,444-445,449,462,467,482-485,530-540,544,561-564,586-591,610-617,630-631,633-636
+apps/ios/Sources/DollarDen/Views/DeviceEnrollmentView.swift
+  h_6bbd00fe0a456a 55,225-229,243,256-257
+apps/ios/Sources/DollarDenApp/DollarDenApp.swift
+  h_6bbd00fe0a456a 28-31,46,79,88,92-97,100-119,121-125,212-228,233-248,255
+apps/ios/Tests/DollarDenTests/HouseholdPathsTests.swift
+  h_6bbd00fe0a456a 1-43
+apps/ios/Tests/DollarDenTests/SyncEngineV2Tests.swift
+  h_6bbd00fe0a456a 110,336-428
+apps/ios/Tests/DollarDenTests/V2SyncTests.swift
+  h_6bbd00fe0a456a 342-344
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "bfcdf0481e6f232163138c176fc1fef4ed9eb2e2",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
