@@ -483,8 +483,8 @@ final class IncomeTests: XCTestCase {
     XCTAssertEqual(applied, 1)
     let live = await store.liveExpectations
     XCTAssertTrue(live.isEmpty, "off-month rows defer, never apply to the open month")
-    let queued = await MainActor.run {
-      engine.loadDeferredPayloads(monthKey: "2026-11", directory: dir)
+    let queued = try await MainActor.run {
+      try engine.loadDeferredPayloads(monthKey: "2026-11", directory: dir)
     }
     XCTAssertEqual(queued.count, 1)
 
