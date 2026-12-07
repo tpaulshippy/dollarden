@@ -1,0 +1,18 @@
+apps/ios/Sources/DollarDen/Views/Budget/BudgetComponents.swift
+  h_6bbd00fe0a456a 55,62,81,110-111,121-122,141-159,162-167,185-188,199-212
+apps/ios/Sources/DollarDen/Views/Budget/StructureSheets.swift
+  h_6bbd00fe0a456a 381,387,438,442,455
+apps/ios/Sources/DollarDen/Views/MonthlyPlanView.swift
+  h_6bbd00fe0a456a 96,128-130,222-251,255-294,365-371,710,877,933-934,968-985,996-997,1005,1119-1121,1130-1133,1161,1163,1166-1174,1214-1243,1375-1385,1388-1389,1777
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "523bffa9abe0e473b5d7249e6d70f7f275350f12",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
