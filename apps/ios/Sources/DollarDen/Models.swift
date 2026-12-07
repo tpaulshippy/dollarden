@@ -68,6 +68,15 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
   public var checkNumber: String? {
     didSet { checkNumber = Self.normalizeCheckNumber(checkNumber) }
   }
+  /// Cleared lifecycle (plan 02): `false` = pending confirmation against the
+  /// statement, `true` = cleared. Display + reconcile state only — never
+  /// moves any budget total. New transactions default `false`; pre-02
+  /// snapshots decode missing keys as `true` (never rewrite history).
+  public var cleared: Bool
+  /// Trash bin state (plan 02): `nil` = alive, set = in trash (restorable).
+  /// Emptying the trash removes the row and records a tombstone; a tombstone
+  /// is NOT display state — it only suppresses older-or-equal live versions.
+  public var deletedAt: Date?
   /// Last local mutation time. Set at construction for adds, bumped by
   /// `BudgetStore` on every local edit; remote apply resolves same-id races
   /// last-writer-wins on this clock (ties keep the stored row, so
@@ -77,6 +86,7 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
   public init(
     id: UUID = UUID(), date: Date = Date(), payee: String, categoryID: UUID? = nil,
     amountCents: Int, note: String = "", checkNumber: String? = nil,
+    cleared: Bool = false, deletedAt: Date? = nil,
     updatedAt: Date = Date()
   ) {
     self.id = id
@@ -86,11 +96,14 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     self.amountCents = amountCents
     self.note = note
     self.checkNumber = Self.normalizeCheckNumber(checkNumber)
+    self.cleared = cleared
+    self.deletedAt = deletedAt
     self.updatedAt = updatedAt
   }
 
   private enum CodingKeys: String, CodingKey {
-    case id, date, payee, categoryID, amountCents, note, checkNumber, updatedAt
+    case id, date, payee, categoryID, amountCents, note, checkNumber, cleared,
+      deletedAt, updatedAt
   }
 
   public init(from decoder: Decoder) throws {
@@ -105,6 +118,10 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     // envelope version bump. Unknown keys are ignored by construction.
     checkNumber = Self.normalizeCheckNumber(
       try c.decodeIfPresent(String.self, forKey: .checkNumber))
+    // Missing key (pre-02 snapshots) decodes as cleared — those transactions
+    // were never pending-tracked, so history is not rewritten.
+    cleared = try c.decodeIfPresent(Bool.self, forKey: .cleared) ?? true
+    deletedAt = try c.decodeIfPresent(Date.self, forKey: .deletedAt)
     // Pre-updatedAt snapshots sort as oldest, so any real edit wins LWW.
     updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
   }
@@ -118,6 +135,8 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
     try c.encode(amountCents, forKey: .amountCents)
     try c.encode(note, forKey: .note)
     try c.encodeIfPresent(checkNumber, forKey: .checkNumber)
+    try c.encode(cleared, forKey: .cleared)
+    try c.encodeIfPresent(deletedAt, forKey: .deletedAt)
     try c.encode(updatedAt, forKey: .updatedAt)
   }
 
@@ -125,12 +144,18 @@ public struct BudgetTransaction: Codable, Equatable, Identifiable {
   /// then trim again (a cap landing mid-whitespace must not keep trailing
   /// spaces). Leading zeros are preserved (never numeric).
   public static func normalizeCheckNumber(_ raw: String?) -> String? {
-    guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+    guard
+      let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
       !trimmed.isEmpty
     else { return nil }
     let capped = String(trimmed.prefix(32)).trimmingCharacters(in: .whitespacesAndNewlines)
     return capped.isEmpty ? nil : capped
   }
+
+  /// Alive = not in trash. Trash is display/retention state only.
+  public var isAlive: Bool { deletedAt == nil }
+  /// Pending = alive but not yet confirmed against the statement.
+  public var isPending: Bool { deletedAt == nil && !cleared }
 
   /// List search (plan 01 §2): payee and notes match case-insensitive
   /// substring; check numbers match EXACT (after trim), so a query for
