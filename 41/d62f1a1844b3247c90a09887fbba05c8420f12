@@ -1,0 +1,14 @@
+.github/scripts/dispatch-xcode-cloud.py
+  h_6bbd00fe0a456a 70-79,93
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "41d62f1a1844b3247c90a09887fbba05c8420f12",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
