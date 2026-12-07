@@ -50,6 +50,7 @@ public final class BudgetStore: ObservableObject {
     self.expungedUnassignedCents = 0
     load()
     loadPayeeLedger()
+    loadAccountLedger()
     if synthesizeMissingPayees() { persistSnapshot() }
   }
 
@@ -90,10 +91,12 @@ public final class BudgetStore: ObservableObject {
     // enqueue as household-scoped sidecars ("" scope) alongside the
     // month-scoped transaction write — one snapshot + one household write.
     let sidecars = preparePayeeLink(for: &next, fillCategory: true, clock: Date())
+    // No store-level account backfill (plan 04): `nil` is a deliberate
+    // "unassigned" (remote legacy rows keep it, and the sheet's explicit
+    // "No account" choice must survive). New-entry defaulting (last-used
+    // open account) is the entry UI's job via `defaultAccountID()`.
     transactions.append(next)
-    if let categoryID = next.categoryID {
-      mutateCategory(id: categoryID) { $0.spent += next.amountCents }
-    }
+    bumpSpent(for: next, sign: +1)
     if sidecars.isEmpty {
       save(enqueue: .transaction(next))
     } else {
@@ -109,13 +112,20 @@ public final class BudgetStore: ObservableObject {
   /// Unknown ids and negative amounts are a no-op. Bumps `updatedAt` so the
   /// edit wins LWW against concurrent remote versions, and enqueues the full
   /// row (plan 01: check-number edits ride the existing transaction envelope).
+  ///
+  /// Opening-balance rows (cubic PR #11) are ledger baselines, never spend:
+  /// `isOpeningBalance`, `amountCents`, and `categoryID` (forced nil) are
+  /// preserved from the stored row, so editing the visible opening row can
+  /// never corrupt totals or the derived balance. Transfer legs (cubic
+  /// PR #11) move atomically: linkage pointers and the leg's own account
+  /// come from the stored row (a caller cannot detach or re-point a leg), and
+  /// the partner leg mirrors date/payee/note/check/amount-magnitude in the
+  /// same write with both rows enqueued.
   public func updateTransaction(_ tx: BudgetTransaction) {
     guard let idx = transactions.firstIndex(where: { $0.id == tx.id }) else { return }
-    guard tx.amountCents >= 0 else { return }
     let old = transactions[idx]
-    if let oldCategory = old.categoryID, findCategory(id: oldCategory) != nil {
-      mutateCategory(id: oldCategory) { $0.spent -= old.amountCents }
-    }
+    guard tx.amountCents >= 0 || tx.transferID != nil || old.transferID != nil else { return }
+    bumpSpent(for: old, sign: -1)
     var next = tx
     // Monotonic local clock: wall-clock time can tie (or, on clock
     // adjustments, precede) the stored stamp, which would lose the strict
@@ -124,17 +134,66 @@ public final class BudgetStore: ObservableObject {
     // Re-canonicalize when the payee text changed (plan 03); never override
     // an explicitly chosen category on edit (the sheet fills at pick time).
     let sidecars = preparePayeeLink(for: &next, fillCategory: false, clock: next.updatedAt)
+    if old.isOpeningBalance {
+      next.isOpeningBalance = true
+      next.amountCents = old.amountCents
+      next.accountID = old.accountID
+      next.transferID = nil
+      next.transferAccountID = nil
+      next.categoryID = nil
+    } else if old.transferID != nil {
+      // Transfer legs carry no category (plan 04/08): movement, not spend.
+      next.transferID = old.transferID
+      next.transferAccountID = old.transferAccountID
+      next.accountID = old.accountID
+      next.isOpeningBalance = false
+      next.categoryID = nil
+    } else {
+      // Ordinary rows: an edit can never fabricate transfer linkage (cubic
+      // PR #11) — pairs are born whole in `createTransfer`, so a foreign
+      // `transferID` on an edit is stale/malicious input, not a new leg.
+      next.transferID = nil
+      next.transferAccountID = nil
+    }
     transactions[idx] = next
-    if let newCategory = next.categoryID, findCategory(id: newCategory) != nil {
-      mutateCategory(id: newCategory) { $0.spent += next.amountCents }
+    bumpSpent(for: next, sign: +1)
+    var writes: [(change: OutboxChange, monthKey: String)] = [(.transaction(next), month.monthKey)]
+    // Mirror the partner leg so the pair stays equal-magnitude opposite-sign
+    // with matching descriptors. `cleared` is per-statement state and does
+    // NOT propagate; linkage/account pointers are the partner's own.
+    if old.transferID != nil, let partnerID = old.transferID,
+      let pIdx = transactions.firstIndex(where: { $0.id == partnerID })
+    {
+      var partner = transactions[pIdx]
+      partner.date = next.date
+      partner.payee = next.payee
+      partner.note = next.note
+      partner.checkNumber = next.checkNumber
+      partner.amountCents = -next.amountCents
+      partner.categoryID = nil
+      partner.updatedAt = max(Date(), partner.updatedAt.addingTimeInterval(0.001))
+      transactions[pIdx] = partner
+      writes.append((.transaction(partner), month.monthKey))
     }
     if sidecars.isEmpty {
-      save(enqueue: .transaction(next))
+      outbox.append(contentsOf: writes)
+      persistSnapshot()
     } else {
       outbox.append(
-        contentsOf: sidecars.map { ($0, "") } + [(.transaction(next), month.monthKey)])
+        contentsOf: sidecars.map { ($0, "") } + writes)
       savePayeeLedger()
       persistSnapshot()
+    }
+  }
+
+  /// Fold one row into its category (spent rule, plan 04/08): transfers never
+  /// bump (movement, not spend) and opening-balance markers never bump (the
+  /// starting balance is the baseline, not spend). Unknown categories no-op,
+  /// like the original `addTransaction` inline logic this replaces.
+  private func bumpSpent(for tx: BudgetTransaction, sign: Int) {
+    guard tx.transferID == nil, !tx.isOpeningBalance else { return }
+    if let categoryID = tx.categoryID {
+      mutateCategory(id: categoryID) { $0.spent += sign * tx.amountCents }
     }
   }
 
@@ -184,26 +243,57 @@ public final class BudgetStore: ObservableObject {
   /// Move a transaction to the trash (restorable; syncs as a field edit).
   /// Already-trashed or unknown ids are a no-op. Trash-time doubles as the
   /// mutation clock and advances monotonically (see `updateTransaction`).
+  ///
+  /// Transfer pairs trash atomically (cubic PR #11): trashing one leg trashes
+  /// the partner in the same write, so `emptyTrash`/expunge can never strand
+  /// half a transfer.
   public func trashTransaction(id: UUID) {
     guard let idx = transactions.firstIndex(where: { $0.id == id }) else { return }
-    guard transactions[idx].deletedAt == nil else { return }
-    var next = transactions[idx]
-    next.deletedAt = max(Date(), next.updatedAt.addingTimeInterval(0.001))
-    next.updatedAt = next.deletedAt!
-    transactions[idx] = next
-    save(enqueue: .transaction(next))
+    var targets = [idx]
+    if let partnerID = transactions[idx].transferID,
+      let pIdx = transactions.firstIndex(where: { $0.id == partnerID }), pIdx != idx
+    {
+      targets.append(pIdx)
+    }
+    var writes: [(change: OutboxChange, monthKey: String)] = []
+    for i in targets {
+      guard transactions[i].deletedAt == nil else { continue }
+      var next = transactions[i]
+      next.deletedAt = max(Date(), next.updatedAt.addingTimeInterval(0.001))
+      next.updatedAt = next.deletedAt!
+      transactions[i] = next
+      writes.append((.transaction(next), month.monthKey))
+    }
+    guard !writes.isEmpty else { return }
+    outbox.append(contentsOf: writes)
+    persistSnapshot()
   }
 
   /// Restore a trashed transaction. Unknown ids, alive rows, and expunged
   /// (tombstoned) ids are a no-op — expunged rows are gone for good.
+  ///
+  /// Transfer pairs restore atomically (cubic PR #11): restoring one leg
+  /// restores a trashed partner in the same write.
   public func restoreTransaction(id: UUID) {
     guard let idx = transactions.firstIndex(where: { $0.id == id }) else { return }
-    guard transactions[idx].deletedAt != nil else { return }
-    var next = transactions[idx]
-    next.deletedAt = nil
-    next.updatedAt = max(Date(), next.updatedAt.addingTimeInterval(0.001))
-    transactions[idx] = next
-    save(enqueue: .transaction(next))
+    var targets = [idx]
+    if let partnerID = transactions[idx].transferID,
+      let pIdx = transactions.firstIndex(where: { $0.id == partnerID }), pIdx != idx
+    {
+      targets.append(pIdx)
+    }
+    var writes: [(change: OutboxChange, monthKey: String)] = []
+    for i in targets {
+      guard transactions[i].deletedAt != nil else { continue }
+      var next = transactions[i]
+      next.deletedAt = nil
+      next.updatedAt = max(Date(), next.updatedAt.addingTimeInterval(0.001))
+      transactions[i] = next
+      writes.append((.transaction(next), month.monthKey))
+    }
+    guard !writes.isEmpty else { return }
+    outbox.append(contentsOf: writes)
+    persistSnapshot()
   }
 
   /// Permanently remove every trashed transaction. Each removal enqueues a
@@ -225,6 +315,11 @@ public final class BudgetStore: ObservableObject {
 
   /// Drop the row for `id`, recording the tombstone and crediting any
   /// unassigned spend to the expunge ledger (its only source is the row).
+  /// Opening-balance markers are never spend, and transfer legs are movement
+  /// rather than spend (cubic PR #11) — neither credits the ledger, so a
+  /// partially applied or malformed single leg can never inflate the summary.
+  /// A transfer pair expunges as one unit: the partner leg cascades in the
+  /// same call (terminates — the partner points back at the removed row).
   /// Returns true when state mutated (row removed and/or tombstone
   /// recorded). Shared by local `emptyTrash` and remote tombstone apply so
   /// both paths preserve historical totals identically.
@@ -233,9 +328,17 @@ public final class BudgetStore: ObservableObject {
     var mutated = false
     if let idx = transactions.firstIndex(where: { $0.id == id }) {
       let tx = transactions[idx]
-      if tx.categoryID == nil { expungedUnassignedCents += tx.amountCents }
+      let partnerID = tx.transferID
+      if tx.categoryID == nil && !tx.isOpeningBalance && tx.transferID == nil {
+        expungedUnassignedCents += tx.amountCents
+      }
       transactions.remove(at: idx)
       mutated = true
+      if let partnerID, partnerID != id,
+        transactions.contains(where: { $0.id == partnerID })
+      {
+        mutated = expunge(id: partnerID, at: at) || mutated
+      }
     }
     if tombstones[id].map({ at > $0 }) ?? true {
       tombstones[id] = at
@@ -442,16 +545,19 @@ public final class BudgetStore: ObservableObject {
   /// Link `tx` to its canonical payee (plan 03 §3): resolve-or-create from the
   /// entered/imported text, stamp the link, keep the canonical display
   /// spelling, and fill the default category when asked and the sheet picked
-  /// none. The resolution key is the CURRENT display text (falling back to
-  /// `importedName` when it is blank): a link survives only while the text
-  /// still names it, so rename-by-edit drops the stale link and resolves
-  /// fresh instead of silently reverting. `importedName` tracks the latest
-  /// entered/imported text for audit. Returns household sidecars (empty for
-  /// silent synthesis).
+  /// none. System rows (opening markers, transfer legs) never link — their
+  /// display strings are ledger-generated, not merchants, and both sides
+  /// apply this same rule so convergence needs no traffic. The resolution
+  /// key is the CURRENT display text (falling back to `importedName` when it
+  /// is blank): a link survives only while the text still names it, so
+  /// rename-by-edit drops the stale link and resolves fresh instead of
+  /// silently reverting. `importedName` tracks the latest entered/imported
+  /// text for audit. Returns household sidecars (empty for silent synthesis).
   @discardableResult
   private func preparePayeeLink(
     for tx: inout BudgetTransaction, fillCategory: Bool, clock: Date, silent: Bool = false
   ) -> [OutboxChange] {
+    guard !tx.isOpeningBalance, tx.transferID == nil else { return [] }
     let display = tx.payee.trimmingCharacters(in: .whitespacesAndNewlines)
     let raw = display.isEmpty
       ? (tx.importedName ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -669,6 +775,312 @@ public final class BudgetStore: ObservableObject {
     engine.registerEntityApplier(SyncEntity.payeeAlias) { [self] items in
       try self.applyPayeeAliasBatch(items)
     }
+    engine.registerEntityApplier(SyncEntity.account) { [self] items in
+      try self.applyAccountBatch(items)
+    }
+  }
+
+  // MARK: - Manual accounts (plan 04)
+
+  /// Household account ledger file: `household-accounts.json` next to the
+  /// monthly snapshots. Accounts are household-shared; transactions link by
+  /// `accountID` and balances derive per month store (plan 10 extends this
+  /// to multi-month history).
+  @Published public private(set) var accounts: [Account] = []
+
+  private var accountLedgerURL: URL {
+    directoryURL.appendingPathComponent("household-accounts.json")
+  }
+
+  private struct AccountLedger: Codable {
+    var accounts: [Account]
+
+    private enum CodingKeys: String, CodingKey { case accounts }
+
+    init(accounts: [Account] = []) { self.accounts = accounts }
+
+    init(from decoder: Decoder) throws {
+      let c = try decoder.container(keyedBy: CodingKeys.self)
+      accounts = try c.decodeIfPresent([Account].self, forKey: .accounts) ?? []
+    }
+  }
+
+  private func loadAccountLedger() {
+    guard let data = try? Data(contentsOf: accountLedgerURL) else { return }
+    do {
+      accounts = try JSONDecoder().decode(AccountLedger.self, from: data).accounts
+    } catch {
+      lastLoadError =
+        "Could not read \(accountLedgerURL.lastPathComponent): \(error.localizedDescription)"
+      moveAside(accountLedgerURL)
+    }
+  }
+
+  private func saveAccountLedger() {
+    do {
+      try saveAccountLedgerThrowing()
+    } catch {
+      // Offline-first: keep in-memory state, matching the snapshot path.
+    }
+  }
+
+  private func saveAccountLedgerThrowing() throws {
+    let data = try JSONEncoder().encode(AccountLedger(accounts: accounts))
+    try data.write(to: accountLedgerURL, options: .atomic)
+  }
+
+  /// Live (non-tombstoned) account by id, open or closed.
+  public func account(id: UUID) -> Account? {
+    accounts.first(where: { $0.id == id && !$0.tombstone })
+  }
+
+  /// Display name for a transaction's account link.
+  public func accountName(for tx: BudgetTransaction) -> String? {
+    guard let id = tx.accountID else { return nil }
+    return account(id: id)?.nickname
+  }
+
+  /// Open accounts (default list; closed rows live under their own section).
+  public var openAccounts: [Account] {
+    accounts.filter { !$0.tombstone && $0.closedAt == nil }
+  }
+
+  /// Closed (reopenable) accounts.
+  public var closedAccounts: [Account] {
+    accounts.filter { !$0.tombstone && $0.closedAt != nil }
+  }
+
+  /// Derived balance (plan 04 §3): `startingBalance − Σ month spend` over
+  /// linked rows, with transfer legs signed (out negative, in positive).
+  /// Opening entries are markers, never deltas. `nil` for unknown or deleted
+  /// accounts. Never stored — same rule as category leftovers.
+  public func currentBalance(accountID: UUID) -> Int? {
+    guard let acct = account(id: accountID) else { return nil }
+    var balance = acct.startingBalance
+    for tx in transactions
+    where tx.accountID == accountID && !tx.isOpeningBalance {
+      balance -= tx.amountCents
+    }
+    return balance
+  }
+
+  /// Sensible default for new entries (plan 04 §6): last-used open account
+  /// (most recent linked transaction), else the first open account.
+  /// Deterministic — no stored pointer, no cross-device churn. Same-dated
+  /// transactions tie-break on `id.uuidString` (cubic PR #11) so synced
+  /// devices choose the same account.
+  public func defaultAccountID() -> UUID? {
+    let open = openAccounts
+    guard !open.isEmpty else { return nil }
+    let openIDs = Set(open.map(\.id))
+    if let last = transactions
+      .filter({ $0.accountID.map(openIDs.contains) ?? false })
+      .max(by: {
+        if $0.date != $1.date { return $0.date < $1.date }
+        return $0.id.uuidString < $1.id.uuidString
+      })?.accountID
+    {
+      return last
+    }
+    return open.first?.id
+  }
+
+  /// Create a manual account (plan 04 §4.1): validated taxonomy, opening
+  /// entry, household + month envelopes in one batch. Returns `nil` (no-op)
+  /// when the nickname is blank — the only invalid input (taxonomy
+  /// normalizes in `Account.init`, never rejects).
+  @discardableResult
+  public func addAccount(
+    kind: AccountKind, subtype: BankingSubtype? = nil, institutionName: String = "",
+    nickname: String, startingBalance: Int = 0, offBudget: Bool = false
+  ) -> UUID? {
+    let name = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !name.isEmpty else { return nil }
+    let row = Account(
+      kind: kind, subtype: subtype, institutionName: institutionName,
+      nickname: name, startingBalance: startingBalance, offBudget: offBudget)
+    accounts.append(row)
+    // Opening entry (ordinary transaction otherwise): markers ride the
+    // existing transaction path with zero special handling, so history,
+    // search, and math see one consistent ledger.
+    var opening = BudgetTransaction(
+      date: Date(), payee: name, amountCents: startingBalance,
+      note: "Starting balance", accountID: row.id, isOpeningBalance: true)
+    _ = preparePayeeLink(for: &opening, fillCategory: false, clock: Date(), silent: true)
+    opening.accountID = row.id
+    transactions.append(opening)
+    outbox.append(
+      contentsOf: [(.account(row), ""), (.transaction(opening), month.monthKey)])
+    saveAccountLedger()
+    persistSnapshot()
+    return row.id
+  }
+
+  /// Rename edits `nickname` only (plan 04 §3); blank names are a no-op and
+  /// `institutionName` never changes implicitly.
+  public func renameAccount(id: UUID, nickname: String) {
+    guard let idx = accounts.firstIndex(where: { $0.id == id && !$0.tombstone }) else {
+      return
+    }
+    let name = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !name.isEmpty, accounts[idx].nickname != name else { return }
+    accounts[idx].nickname = name
+    accounts[idx].updatedAt = Date()
+    outbox.append(.account(accounts[idx]), monthKey: "")
+    saveAccountLedger()
+  }
+
+  /// Reopen a closed account (clear the date; plan 04 §3). Unknown, open, or
+  /// deleted rows are a no-op.
+  public func reopenAccount(id: UUID) {
+    guard let idx = accounts.firstIndex(where: { $0.id == id && !$0.tombstone }),
+      accounts[idx].closedAt != nil
+    else { return }
+    accounts[idx].closedAt = nil
+    accounts[idx].updatedAt = Date()
+    outbox.append(.account(accounts[idx]), monthKey: "")
+    saveAccountLedger()
+  }
+
+  /// Close an account (plan 04 §3): leaves the default list, stays visible
+  /// under closed, reopenable. A nonzero balance must move to an open
+  /// receiving account first (transfer pair, mirroring upstream); without a
+  /// receiver — or with an invalid one — close is a clean no-op and no money
+  /// strands. Returns whether the account closed.
+  @discardableResult
+  public func closeAccount(id: UUID, receivingAccountID: UUID? = nil) -> Bool {
+    guard let idx = accounts.firstIndex(where: { $0.id == id && !$0.tombstone }),
+      accounts[idx].closedAt == nil,
+      let balance = currentBalance(accountID: id)
+    else { return false }
+    if balance != 0 {
+      guard let recv = receivingAccountID, recv != id,
+        accounts.contains(where: { $0.id == recv && !$0.tombstone && $0.closedAt == nil })
+      else { return false }
+      // Direction follows the sign: a positive balance leaves the closing
+      // account; a negative (overdrawn) balance is covered from the receiver.
+      let ok =
+        balance > 0
+        ? createTransfer(
+          from: id, to: recv, cents: balance, date: Date(), payee: "Account close")
+        : createTransfer(
+          from: recv, to: id, cents: -balance, date: Date(), payee: "Account close")
+      guard ok else { return false }
+    }
+    accounts[idx].closedAt = Date()
+    accounts[idx].updatedAt = Date()
+    outbox.append(.account(accounts[idx]), monthKey: "")
+    saveAccountLedger()
+    persistSnapshot()
+    return true
+  }
+
+  /// Explicit destructive delete (plan 04 §3): only when the derived balance
+  /// is zero (close/transfer first). Tombstone only — history rows keep their
+  /// `accountID`. Returns whether the row was tombstoned.
+  @discardableResult
+  public func deleteAccount(id: UUID) -> Bool {
+    guard let idx = accounts.firstIndex(where: { $0.id == id && !$0.tombstone }),
+      currentBalance(accountID: id) == 0
+    else { return false }
+    accounts[idx].tombstone = true
+    accounts[idx].updatedAt = Date()
+    outbox.append(.account(accounts[idx]), monthKey: "")
+    saveAccountLedger()
+    return true
+  }
+
+  /// Linked transfer pair (plan 04 §3 close flow, generalized in plan 08):
+  /// equal-magnitude opposite-sign legs in two distinct live accounts,
+  /// category-free (movement, never spend), mutual `transferID` pointers.
+  /// One month batch + one snapshot write. Returns whether the pair posted.
+  @discardableResult
+  public func createTransfer(
+    from: UUID, to: UUID, cents: Int, date: Date, payee: String, note: String = ""
+  ) -> Bool {
+    guard from != to, cents > 0,
+      accounts.contains(where: { $0.id == from && !$0.tombstone }),
+      accounts.contains(where: { $0.id == to && !$0.tombstone })
+    else { return false }
+    let name = payee.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !name.isEmpty else { return false }
+    let outID = UUID(), inID = UUID()
+    var out = BudgetTransaction(
+      id: outID, date: date, payee: name, amountCents: cents, note: note,
+      accountID: from, transferID: inID, transferAccountID: to)
+    var inn = BudgetTransaction(
+      id: inID, date: date, payee: name, amountCents: -cents, note: note,
+      accountID: to, transferID: outID, transferAccountID: from)
+    _ = preparePayeeLink(for: &out, fillCategory: false, clock: Date(), silent: true)
+    _ = preparePayeeLink(for: &inn, fillCategory: false, clock: Date(), silent: true)
+    out.accountID = from
+    inn.accountID = to
+    out.categoryID = nil
+    inn.categoryID = nil
+    transactions.append(out)
+    transactions.append(inn)
+    outbox.append(
+      contentsOf: [(.transaction(out), month.monthKey), (.transaction(inn), month.monthKey)])
+    savePayeeLedger()
+    persistSnapshot()
+    return true
+  }
+
+  /// Delete a transfer pair (plan 08 generalizes): both legs expunged with
+  /// tombstones in one batch. Unknown ids, non-transfer rows, and half-pairs
+  /// (partner already gone deletes the remainder) are handled; returns
+  /// whether anything was removed.
+  @discardableResult
+  public func deleteTransfer(id: UUID) -> Bool {
+    guard let idx = transactions.firstIndex(where: { $0.id == id }),
+      transactions[idx].transferID != nil
+    else { return false }
+    let partnerID = transactions[idx].transferID!
+    let at = Date()
+    var removed = false
+    // Partner first so indices stay valid (re-lookup each expunge).
+    if transactions.contains(where: { $0.id == partnerID }) {
+      removed = expunge(id: partnerID, at: at) || removed
+    }
+    removed = expunge(id: id, at: at) || removed
+    guard removed else { return false }
+    var writes: [(change: OutboxChange, monthKey: String)] = [
+      (.deleteTransaction(id: id, at: at), month.monthKey)
+    ]
+    if partnerID != id {
+      writes.append((.deleteTransaction(id: partnerID, at: at), month.monthKey))
+    }
+    outbox.append(contentsOf: writes)
+    persistSnapshot()
+    return true
+  }
+
+  /// LWW upsert for one account row (tombstone rides in-row). Ties keep the
+  /// stored row so re-delivery is a no-op. Unknown ids append. Close/reopen/
+  /// delete are all field edits on this same envelope — no new cases.
+  @discardableResult
+  private func applyAccountInMemory(_ row: Account) -> Bool {
+    if let idx = accounts.firstIndex(where: { $0.id == row.id }) {
+      guard row.updatedAt > accounts[idx].updatedAt else { return false }
+      accounts[idx] = row
+      return true
+    }
+    accounts.append(row)
+    return true
+  }
+
+  /// Household batch applier for `entity: "account"` (plan 04 §4.2). Same
+  /// contract as the payee appliers: LWW-upsert, single ledger write,
+  /// idempotent under full re-application. Month scope is ignored.
+  public func applyAccountBatch(_ items: [(monthKey: String?, change: OutboxChange)]) throws {
+    var mutated = false
+    for (_, change) in items {
+      if case .account(let row) = change {
+        mutated = applyAccountInMemory(row) || mutated
+      }
+    }
+    guard mutated else { return }
+    try saveAccountLedgerThrowing()
   }
 
   // MARK: - Remote apply (v2 blind sync: no outbox append)
@@ -745,7 +1157,9 @@ public final class BudgetStore: ObservableObject {
       mutateCategory(id: to) { $0.planned += amount }
       return true
     case .transaction(var tx):
-      guard tx.amountCents >= 0 else { return false }
+      // Transfer in-legs carry negative amounts (signed pair, plan 04/08);
+      // ordinary rows stay non-negative.
+      guard tx.amountCents >= 0 || tx.transferID != nil else { return false }
       // Acceptance first (cubic PR #10): a tombstoned or LWW-stale payload
       // is rejected BEFORE synthesis, so a stale legacy row can never leave
       // a phantom payee in autocomplete.
@@ -776,20 +1190,14 @@ public final class BudgetStore: ObservableObject {
       if let idx = transactions.firstIndex(where: { $0.id == tx.id }) {
         // A strictly newer remote row replaces with a spent-delta adjustment.
         let old = transactions[idx]
-        if let oldCategory = old.categoryID, findCategory(id: oldCategory) != nil {
-          mutateCategory(id: oldCategory) { $0.spent -= old.amountCents }
-        }
+        bumpSpent(for: old, sign: -1)
         transactions[idx] = tx
-        if let newCategory = tx.categoryID, findCategory(id: newCategory) != nil {
-          mutateCategory(id: newCategory) { $0.spent += tx.amountCents }
-        }
+        bumpSpent(for: tx, sign: +1)
         if tombstones[tx.id] != nil { tombstones.removeValue(forKey: tx.id) }
         return true
       }
       transactions.append(tx)
-      if let categoryID = tx.categoryID, findCategory(id: categoryID) != nil {
-        mutateCategory(id: categoryID) { $0.spent += tx.amountCents }
-      }
+      bumpSpent(for: tx, sign: +1)
       if tombstones[tx.id] != nil { tombstones.removeValue(forKey: tx.id) }
       return true
     case .deleteTransaction(let id, let at):
@@ -812,6 +1220,12 @@ public final class BudgetStore: ObservableObject {
     case .payeeAlias(let row):
       let mutated = applyPayeeAliasInMemory(row)
       if mutated { savePayeeLedger() }
+      return mutated
+    case .account(let row):
+      // Household row applied at store level (the engine routes it through
+      // the registered batch applier instead). Same LWW rule.
+      let mutated = applyAccountInMemory(row)
+      if mutated { saveAccountLedger() }
       return mutated
     }
   }
@@ -921,6 +1335,8 @@ public enum SyncEntity {
   public static let payee = "payee"
   /// Raw-name → payee alias rows (plan 03). Household-scoped.
   public static let payeeAlias = "payee-alias"
+  /// Manual account rows (plan 04). Household-scoped (monthKey nil).
+  public static let account = "account"
   /// Legacy marker: v1 payloads predate entities, so the engine derives the
   /// entity from the change instead (see `entity(for:)`).
   public static let legacyOutbox = "outbox"
@@ -935,6 +1351,8 @@ public enum SyncEntity {
       return payee
     case .payeeAlias:
       return payeeAlias
+    case .account:
+      return account
     }
   }
 }
@@ -1079,6 +1497,9 @@ public enum OutboxChange: Codable, Equatable {
   case payee(Payee)
   /// Raw-name → payee alias upsert (plan 03). Household-scoped.
   case payeeAlias(PayeeAlias)
+  /// Manual account row upsert (plan 04): close/reopen/delete are field
+  /// edits on this same envelope. Household-scoped (monthKey nil).
+  case account(Account)
 }
 
 /// V1 outbox file shape (pre-plan-07): month scope + change + optional stable

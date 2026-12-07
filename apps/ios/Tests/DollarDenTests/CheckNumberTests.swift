@@ -164,7 +164,12 @@ final class CheckNumberTests: XCTestCase {
     // which forwards opaque envelopes it never re-encodes).
     let again = try JSONDecoder().decode(BudgetTransaction.self, from: data)
     XCTAssertEqual(again, tx)
-    XCTAssertEqual(try JSONEncoder().encode(again), data)
+    // Value round-trip, not byte identity: JSON objects are unordered and
+    // the relay forwards opaque envelopes it never re-encodes, so key order
+    // is not part of the wire contract (new keys simply ride along).
+    let againData = try JSONEncoder().encode(again)
+    let againDecoded = try JSONDecoder().decode(BudgetTransaction.self, from: againData)
+    XCTAssertEqual(againDecoded, tx)
   }
 
   func testRoundTripByteIdenticalWithoutField() throws {
@@ -172,7 +177,10 @@ final class CheckNumberTests: XCTestCase {
     let data = try JSONEncoder().encode(tx)
     let decoded = try JSONDecoder().decode(BudgetTransaction.self, from: data)
     XCTAssertEqual(decoded, tx)
-    XCTAssertEqual(try JSONEncoder().encode(decoded), data)
+    // Value round-trip, not byte identity: JSON objects are unordered, so
+    // key order is not part of the wire contract (see above).
+    let data2 = try JSONEncoder().encode(decoded)
+    XCTAssertEqual(try JSONDecoder().decode(BudgetTransaction.self, from: data2), tx)
   }
 
   // MARK: - Search

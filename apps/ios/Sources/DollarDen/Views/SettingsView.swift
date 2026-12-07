@@ -143,6 +143,10 @@ public struct SettingsView: View {
         Section("About") {
           LabeledContent("Budget month", value: monthTitle(store.month.monthKey))
         }
+        // Minimal account list affordance (plan 04 §4.3; the full Accounts
+        // tab ships in plan 13's lane): balances, closed section, add flow,
+        // close/reopen/delete — plus the picker in the transaction sheet.
+        AccountsSection(store: store)
         // Legacy JWT sign-out only: hidden when there is no session (the
         // normal keep-cooking state — the budget never needs a login). Kept
         // for installs still signed in via the old username/password gate.
@@ -217,6 +221,253 @@ public struct SettingsView: View {
     } catch {
       syncMessage = "Sync failed: \(error.localizedDescription)"
       syncFailed = true
+    }
+  }
+}
+
+// MARK: - Manual accounts (plan 04, minimal list affordance)
+
+/// Manual badge + balance row. Closed accounts render under their own
+/// header; tombstoned rows never list.
+struct AccountsSection: View {
+  @ObservedObject var store: BudgetStore
+  @State private var showingAdd = false
+  @State private var selectedAccount: Account?
+
+  var body: some View {
+    Section("Accounts") {
+      if store.openAccounts.isEmpty && store.closedAccounts.isEmpty {
+        Text("No accounts yet — add a manual account to track balances here.")
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      }
+      ForEach(store.openAccounts) { account in
+        Button { selectedAccount = account } label: {
+          accountRow(account)
+        }
+        .buttonStyle(.plain)
+      }
+      if !store.closedAccounts.isEmpty {
+        Text("Closed")
+          .font(.caption)
+          .foregroundStyle(.secondary)
+        ForEach(store.closedAccounts) { account in
+          Button { selectedAccount = account } label: {
+            accountRow(account)
+          }
+          .buttonStyle(.plain)
+        }
+      }
+      Button { showingAdd = true } label: {
+        Label("Add account", systemImage: "plus")
+      }
+    }
+    .sheet(isPresented: $showingAdd) {
+      AddAccountSheet(store: store)
+    }
+    .sheet(item: $selectedAccount) { account in
+      AccountDetailSheet(store: store, accountID: account.id)
+    }
+  }
+
+  private func accountRow(_ account: Account) -> some View {
+    HStack {
+      VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 6) {
+          Text(account.nickname)
+            .font(.subheadline.bold())
+          Text("Manual")
+            .font(.caption2.bold())
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(
+              RoundedRectangle(cornerRadius: 6)
+                .fill(Color.secondary.opacity(0.2)))
+            .foregroundStyle(.secondary)
+        }
+        Text(accountSubtitle(account))
+          .font(.caption)
+          .foregroundStyle(.secondary)
+      }
+      Spacer()
+      Text(Money.string(cents: store.currentBalance(accountID: account.id) ?? 0))
+        .font(.subheadline)
+        .monospacedDigit()
+    }
+    .accessibilityLabel(
+      "\(account.nickname), manual account, balance \(Money.string(cents: store.currentBalance(accountID: account.id) ?? 0))")
+  }
+
+  private func accountSubtitle(_ account: Account) -> String {
+    switch account.kind {
+    case .banking:
+      let subtype: String = {
+        switch account.subtype ?? .other {
+        case .checking: return "Checking"
+        case .savings: return "Savings"
+        case .moneyMarket: return "Money Market"
+        case .other: return "Other"
+        }
+      }()
+      return account.institutionName.isEmpty
+        ? subtype : "\(account.institutionName) · \(subtype)"
+    case .cash:
+      return "Cash"
+    }
+  }
+}
+
+private struct AddAccountSheet: View {
+  @ObservedObject var store: BudgetStore
+  @Environment(\.dismiss) private var dismiss
+  @State private var kind: AccountKind = .banking
+  @State private var subtype: BankingSubtype = .checking
+  @State private var institutionName = ""
+  @State private var nickname = ""
+  @State private var startingBalance = ""
+
+  private var isValid: Bool {
+    !nickname.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+      && centsFromDollars(startingBalance, signed: true) != nil
+  }
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        Section("Kind") {
+          Picker("Kind", selection: $kind) {
+            Text("Banking").tag(AccountKind.banking)
+            Text("Cash").tag(AccountKind.cash)
+          }
+          .pickerStyle(.segmented)
+          if kind == .banking {
+            Picker("Subtype", selection: $subtype) {
+              Text("Checking").tag(BankingSubtype.checking)
+              Text("Savings").tag(BankingSubtype.savings)
+              Text("Money Market").tag(BankingSubtype.moneyMarket)
+              Text("Other").tag(BankingSubtype.other)
+            }
+          }
+        }
+        Section("Details") {
+          if kind == .banking {
+            TextField("Institution name", text: $institutionName)
+          }
+          TextField("Nickname", text: $nickname)
+          TextField("Starting balance", text: $startingBalance)
+            .decimalKeyboard()
+          Text("Overdrawn? Enter a negative balance (e.g. -250.00).")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+      }
+      .navigationTitle("Add account")
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Cancel") { dismiss() }
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Save") {
+            guard let cents = centsFromDollars(startingBalance, signed: true) else { return }
+            // `offBudget` stays false: the toggle is hidden until plan 04
+            // §4.4 (groups + off-budget filtering) lands, so no account can
+            // advertise an exclusion the totals do not apply (cubic PR #11).
+            let id = store.addAccount(
+              kind: kind,
+              subtype: kind == .banking ? subtype : nil,
+              institutionName: institutionName.trimmingCharacters(in: .whitespacesAndNewlines),
+              nickname: nickname,
+              startingBalance: cents)
+            if id != nil { dismiss() }
+          }
+          .disabled(!isValid)
+        }
+      }
+    }
+  }
+}
+
+/// Account detail (plan 04 §4.3): balance header, close (with receiving
+/// account when nonzero) / reopen / delete flows. Delete stays disabled
+/// until the derived balance is zero.
+private struct AccountDetailSheet: View {
+  @ObservedObject var store: BudgetStore
+  let accountID: UUID
+  @Environment(\.dismiss) private var dismiss
+  @State private var receivingID: UUID?
+  @State private var confirmingDelete = false
+
+  private var account: Account? {
+    store.accounts.first(where: { $0.id == accountID })
+  }
+
+  var body: some View {
+    NavigationStack {
+      Form {
+        if let account {
+          Section("Balance") {
+            Text(Money.string(cents: store.currentBalance(accountID: account.id) ?? 0))
+              .font(.largeTitle.bold())
+              .monospacedDigit()
+            Text(account.closedAt == nil ? "Open" : "Closed")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          }
+          if account.closedAt == nil {
+            Section("Close account") {
+              let balance = store.currentBalance(accountID: account.id) ?? 0
+              if balance != 0 {
+                Text("Balance \(Money.string(cents: balance)) must move to another open account (transfer pair).")
+                  .font(.footnote)
+                  .foregroundStyle(.secondary)
+                Picker("Receiving account", selection: $receivingID) {
+                  Text("Choose account").tag(nil as UUID?)
+                  ForEach(store.openAccounts.filter { $0.id != account.id }) { other in
+                    Text(other.nickname).tag(other.id as UUID?)
+                  }
+                }
+              }
+              Button("Close account") {
+                if store.closeAccount(id: account.id, receivingAccountID: receivingID) {
+                  dismiss()
+                }
+              }
+              .disabled(balance != 0 && receivingID == nil)
+            }
+          } else {
+            Section {
+              Button("Reopen account") {
+                store.reopenAccount(id: account.id)
+                dismiss()
+              }
+            }
+          }
+          Section {
+            Button(role: .destructive) { confirmingDelete = true } label: {
+              Label("Delete account", systemImage: "trash")
+            }
+            .disabled((store.currentBalance(accountID: account.id) ?? 0) != 0)
+            if (store.currentBalance(accountID: account.id) ?? 0) != 0 {
+              Text("Move the balance to zero (close with a transfer) before deleting.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+            }
+          }
+        }
+      }
+      .navigationTitle(account?.nickname ?? "Account")
+      .confirmationDialog(
+        "Delete this account?",
+        isPresented: $confirmingDelete,
+        titleVisibility: .visible
+      ) {
+        Button("Delete account", role: .destructive) {
+          if let account, store.deleteAccount(id: account.id) { dismiss() }
+        }
+        Button("Cancel", role: .cancel) {}
+      } message: {
+        Text("The row tombstones and syncs away. Linked transactions keep their history.")
+      }
     }
   }
 }

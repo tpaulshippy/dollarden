@@ -121,6 +121,11 @@ public struct TransactionsView: View {
                           Text(categoryName(for: tx))
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                          if let account = store.accountName(for: tx) {
+                            Text(account)
+                              .font(.caption)
+                              .foregroundStyle(.secondary)
+                          }
                           if let check = tx.checkNumber {
                             Text("Check \(check)")
                               .font(.caption)
@@ -141,7 +146,7 @@ public struct TransactionsView: View {
                     }
                     .buttonStyle(.plain)
                     .accessibilityLabel(
-                      "\(tx.payee), \(categoryName(for: tx)), \(Money.string(cents: tx.amountCents)), \(tx.cleared ? "cleared" : "pending")"
+                      "\(tx.payee), \(categoryName(for: tx)), \(Money.string(cents: tx.amountCents)), \(tx.cleared ? "cleared" : "pending"), \(store.accountName(for: tx) ?? "No account")"
                     )
                     .accessibilityHint("Edit transaction")
                     .swipeActions(edge: .trailing, allowsFullSwipe: false) {
@@ -266,6 +271,7 @@ struct AddTransactionView: View {
   @Environment(\.dismiss) private var dismiss
   @State private var payee = ""
   @State private var payeeID: UUID?
+  @State private var accountID: UUID?
   @State private var amount = ""
   @State private var categoryID: UUID?
   @State private var date = Date()
@@ -327,6 +333,7 @@ struct AddTransactionView: View {
             }
           }
         }
+        AccountPickerSection(store: store, accountID: $accountID)
         Section("When (\(monthTitle(store.month.monthKey)))") {
           if let range = monthRange {
             DatePicker("Date", selection: $date, in: range, displayedComponents: .date)
@@ -350,6 +357,14 @@ struct AddTransactionView: View {
       }
       .navigationTitle("Add transaction")
       .onAppear {
+        // Account defaulting stays on appear (plan 04): UI-side last-used
+        // default; explicit "No account" survives because the store never
+        // backfills. (Category pre-select was removed here — save-time
+        // `resolvedCategoryID` preserves the fallback without blocking
+        // payee default fill.)
+        if accountID == nil {
+          accountID = store.defaultAccountID()
+        }
         if let range = monthRange {
           date = min(max(date, range.lowerBound), range.upperBound)
         }
@@ -388,6 +403,7 @@ struct AddTransactionView: View {
                 note: note.trimmingCharacters(in: .whitespacesAndNewlines),
                 checkNumber: BudgetTransaction.normalizeCheckNumber(checkNumber),
                 payeeID: linkedID,
+                accountID: accountID,
               ))
             dismiss()
           }
@@ -488,6 +504,46 @@ func resolvedCategoryID(picked: UUID?, payeeDefault: UUID?, first: UUID?) -> UUI
   picked ?? payeeDefault ?? first
 }
 
+/// Account picker shared by the add/edit sheets (plan 04 §4.3): open
+/// accounts only; new entries default to the last-used account (set by the
+/// sheet on appear), legacy/unspecified rows keep "No account". A row linked
+/// to a since-closed account keeps that account visible as a disabled option
+/// (cubic PR #11) so the form can still show the current value while closed
+/// accounts stay unavailable for new assignments.
+struct AccountPickerSection: View {
+  @ObservedObject var store: BudgetStore
+  @Binding var accountID: UUID?
+
+  /// The bound account when it is closed (nil for open/unset/tombstoned).
+  private var heldClosedAccount: Account? {
+    guard let current = accountID,
+      let row = store.account(id: current), row.closedAt != nil
+    else { return nil }
+    return row
+  }
+
+  var body: some View {
+    Section("Account") {
+      if store.openAccounts.isEmpty && heldClosedAccount == nil {
+        Text("No accounts yet — add one in Settings → Accounts.")
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      } else {
+        Picker("Account", selection: $accountID) {
+          Text("No account").tag(nil as UUID?)
+          if let held = heldClosedAccount {
+            Text("\(held.nickname) (closed)").tag(held.id as UUID?)
+              .disabled(true)
+          }
+          ForEach(store.openAccounts) { account in
+            Text(account.nickname).tag(account.id as UUID?)
+          }
+        }
+      }
+    }
+  }
+}
+
 /// Edit sheet for an existing transaction (plan 01: payee/amount/category/
 /// date/note plus the check-number field; plan 02: cleared toggle + move to
 /// trash). Saves via `BudgetStore.updateTransaction`, which re-folds category
@@ -498,6 +554,7 @@ struct EditTransactionView: View {
   @Environment(\.dismiss) private var dismiss
   @State private var payee: String
   @State private var payeeID: UUID?
+  @State private var accountID: UUID?
   @State private var amount: String
   @State private var categoryID: UUID?
   @State private var date: Date
@@ -510,6 +567,7 @@ struct EditTransactionView: View {
     self.transactionID = transaction.id
     _payee = State(initialValue: transaction.payee)
     _payeeID = State(initialValue: transaction.payeeID)
+    _accountID = State(initialValue: transaction.accountID)
     _amount = State(initialValue: dollarsText(cents: transaction.amountCents))
     _categoryID = State(initialValue: transaction.categoryID)
     _date = State(initialValue: transaction.date)
@@ -569,6 +627,7 @@ struct EditTransactionView: View {
             }
           }
         }
+        AccountPickerSection(store: store, accountID: $accountID)
         Section("When (\(monthTitle(store.month.monthKey)))") {
           if let range = monthRange {
             DatePicker("Date", selection: $date, in: range, displayedComponents: .date)
@@ -623,6 +682,7 @@ struct EditTransactionView: View {
             } else {
               next.payeeID = payeeID
             }
+            next.accountID = accountID
             next.categoryID = categoryID
             next.amountCents = cents
             next.note = note.trimmingCharacters(in: .whitespacesAndNewlines)
