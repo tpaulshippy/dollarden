@@ -1,0 +1,14 @@
+.github/workflows/ios-testflight.yml
+  h_6bbd00fe0a456a 22
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "de146aa5c5bd2b08df61064c7a584170311293f6",
+  "prompts": {},
+  "humans": {
+    "h_6bbd00fe0a456a": {
+      "author": "Paul Shippy <pshippy@gmail.com>"
+    }
+  }
+}
