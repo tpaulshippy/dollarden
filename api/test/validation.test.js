@@ -73,6 +73,14 @@ describe('validateSyncedFile', () => {
       'file-has-new-key',
     );
   });
+
+  it('accepts the :email side channel as the same file, rejects others', () => {
+    // The dedicated email message group is not a reset: envelope-aware
+    // clients sync it explicitly through the same POST /sync path.
+    assert.equal(validateSyncedFile('g1:email', null, file()), null);
+    assert.equal(validateSyncedFile('g2:email', null, file()), 'file-has-reset');
+    assert.equal(validateSyncedFile('other', null, file()), 'file-has-reset');
+  });
 });
 
 describe('validateUploadedFile', () => {

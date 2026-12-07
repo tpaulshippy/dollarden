@@ -4,7 +4,8 @@
 //   /account/*<- app-account.js (password auth, sessions, prefs)
 // plus GET /health and GET /metrics (plan §10.5).
 // Bank-provider routes (/simplefin, /gocardless, ...), /api-keys, /secret,
-// /admin, /openid and /cors-proxy are intentionally absent (Phase 1.5+).
+// /admin, /openid and /cors-proxy are intentionally absent (Phase 1.5 adds
+// the email-sync cron + /email/* only; aggregators follow later).
 //
 // Protocol compat: unmodified upstream web client syncs against this worker.
 // The expensive protocol pieces (CRDT merge, rules engine, E2E crypto, bank
@@ -24,6 +25,7 @@ import {
   verifyPassword,
 } from './auth.js';
 import { decodeSyncRequest, encodeSyncResponse } from './proto.js';
+import { emailGroupFor, getEmailStatus, handleEmailCron } from './email.js';
 import { resetGroup, syncMessages } from './sync.js';
 import {
   isValidFileId,
@@ -46,6 +48,10 @@ const metrics = {
   syncMessagesOut: 0,
   syncErrors: 0,
   authLogins: 0,
+  emailRuns: 0,
+  emailStaged: 0,
+  emailInserted: 0,
+  emailLastRun: null,
 };
 
 export function resetMetrics() {
@@ -55,6 +61,10 @@ export function resetMetrics() {
   metrics.syncMessagesOut = 0;
   metrics.syncErrors = 0;
   metrics.authLogins = 0;
+  metrics.emailRuns = 0;
+  metrics.emailStaged = 0;
+  metrics.emailInserted = 0;
+  metrics.emailLastRun = null;
 }
 
 function json(data, status = 200) {
@@ -788,6 +798,9 @@ async function handleResetUserFile(req, env) {
     .run();
   if (groupId) {
     await resetGroup(env.DB, groupId);
+    // The :email side channel belongs to the same file: wipe it together, or
+    // bank-alert envelopes would survive the reset the user just asked for.
+    await resetGroup(env.DB, emailGroupFor(groupId));
   }
   return ok({});
 }
@@ -828,6 +841,72 @@ async function handleUserCreateKey(req, env) {
   return ok({});
 }
 
+// --- /email/* (Phase 1.5: alert-email bank sync, opt-in per file) ---
+
+async function handleEmailStatus(req, env) {
+  const { session, response } = await requireSession(req, env, null);
+  if (!session) return response;
+  const fileId = req.headers.get('x-actual-file-id');
+  if (!fileId || !isValidFileId(fileId)) return err('invalid fileId', 400);
+  const file = await getFile(env, fileId);
+  if (!file) return err('file-not-found', 400);
+  const access = fileAccessError(file, session.user_id);
+  if (access) return new Response(access, { status: 403 });
+  return ok(await getEmailStatus(env.DB, fileId));
+}
+
+async function handleEmailOptIn(req, env) {
+  const { body, invalid, tooLarge } = await readJson(req);
+  if (invalid || tooLarge) return err('invalid-payload');
+  const { session, response } = await requireSession(req, env, body);
+  if (!session) return response;
+  const { fileId, enabled = true, gmailAddress = null } = body;
+  if (typeof fileId !== 'string' || !isValidFileId(fileId)) {
+    return err('invalid fileId', 400);
+  }
+  // Strict boolean: truthiness would treat `enabled: "false"` as opted in.
+  if (typeof enabled !== 'boolean') return err('invalid-payload');
+  // The per-file mailbox is mandatory when opting IN: without it the cron
+  // cannot scope the Gmail fetch to this file's mailbox (see handleEmailCron).
+  // Disabling needs no mailbox, so `{ fileId, enabled: false }` stays light.
+  // The address is validated as a single mailbox so a crafted value cannot
+  // alter the Gmail search query (see the tick fetch + To/Cc verification),
+  // and the TRIMMED value is stored: a padded ' me@x.com' would otherwise
+  // never match the cron's To/Cc check and the file would stage nothing.
+  let mailbox = null;
+  if (enabled) {
+    // Single mailbox, RFC 5321 cap (254 chars): an unbounded value would be
+    // stored and re-sent as the Gmail `to:` query on every cron tick.
+    if (
+      typeof gmailAddress !== 'string' ||
+      gmailAddress.trim().length > 254 ||
+      !/^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/.test(
+        gmailAddress.trim(),
+      )
+    ) {
+      return err('invalid-payload');
+    }
+    mailbox = gmailAddress.trim();
+  }
+  const file = await getFile(env, fileId);
+  // Unknown files are a client error (400), matching handleEmailStatus and
+  // the key handlers -- not an access error.
+  if (!file) return err('file-not-found', 400);
+  const access = fileAccessError(file, session.user_id);
+  if (access) return new Response(access, { status: 403 });
+  // Bind null (not the unvalidated input) on the disable path so a disable
+  // request can never overwrite the stored mailbox; COALESCE then keeps it.
+  await env.DB.prepare(
+    `INSERT INTO email_accounts (file_id, enabled, gmail_address)
+     VALUES (?, ?, ?)
+     ON CONFLICT (file_id) DO UPDATE SET enabled = excluded.enabled,
+       gmail_address = COALESCE(excluded.gmail_address, email_accounts.gmail_address)`,
+  )
+    .bind(fileId, enabled ? 1 : 0, mailbox)
+    .run();
+  return ok(await getEmailStatus(env.DB, fileId));
+}
+
 // --- health / metrics ---
 
 async function handleHealth() {
@@ -843,7 +922,22 @@ async function handleMetrics() {
     syncMessagesOut: metrics.syncMessagesOut,
     syncErrors: metrics.syncErrors,
     authLogins: metrics.authLogins,
+    emailRuns: metrics.emailRuns,
+    emailStaged: metrics.emailStaged,
+    emailInserted: metrics.emailInserted,
+    emailLastRun: metrics.emailLastRun,
   });
+}
+
+// Single hourly cron (wrangler.toml [triggers]) fanning out over opted-in
+// files. Network wait (Gmail) costs no CPU; each file is file_id-scoped.
+export async function handleScheduled(env) {
+  const result = await handleEmailCron(env);
+  metrics.emailRuns += 1;
+  metrics.emailStaged += result.staged;
+  metrics.emailInserted += result.inserted;
+  metrics.emailLastRun = new Date().toISOString();
+  return result;
 }
 
 // --- router ---
@@ -913,6 +1007,8 @@ export async function handleRequest(req, env) {
     ['POST /sync/reset-user-file', handleResetUserFile],
     ['POST /sync/user-get-key', handleUserGetKey],
     ['POST /sync/user-create-key', handleUserCreateKey],
+    ['GET /email/status', handleEmailStatus],
+    ['POST /email/opt-in', handleEmailOptIn],
     ['GET /health', handleHealth],
     ['GET /metrics', handleMetrics],
   ]);
@@ -936,5 +1032,11 @@ export async function handleRequest(req, env) {
 export default {
   async fetch(req, env) {
     return handleRequest(req, env);
+  },
+  async scheduled(event, env, ctx) {
+    void event;
+    const work = handleScheduled(env);
+    if (ctx?.waitUntil) ctx.waitUntil(work);
+    else await work;
   },
 };

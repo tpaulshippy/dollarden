@@ -43,8 +43,9 @@ async function ensureMerkleRow(db, groupId) {
 }
 
 // Compare-and-swap the cached trie: returns true when no concurrent sync
-// rewrote the row between our read and this write.
-async function casMerkle(db, groupId, expectedJson, candidateJson) {
+// rewrote the row between our read and this write. Exported for the email
+// pipeline's crash-retry path (a retry must rebuild, not just skip).
+export async function casMerkle(db, groupId, expectedJson, candidateJson) {
   const r = await db
     .prepare('UPDATE merkle_nodes SET merkle = ? WHERE group_id = ? AND merkle = ?')
     .bind(candidateJson, groupId, expectedJson)
@@ -53,9 +54,10 @@ async function casMerkle(db, groupId, expectedJson, candidateJson) {
 }
 
 // Rebuild the trie from every committed row (slow path, only on CAS
-// conflict): whatever interleaving of concurrent syncs occurred, the
-// committed rows are the truth, so the rebuild converges.
-async function rebuildTrie(db, groupId) {
+// conflict or crash retry): whatever interleaving of concurrent syncs or
+// crash windows occurred, the committed rows are the truth, so the rebuild
+// converges. Exported for the email pipeline's crash-retry path.
+export async function rebuildTrie(db, groupId) {
   const rows = (
     await db
       .prepare('SELECT timestamp FROM messages WHERE group_id = ?')

@@ -14,10 +14,12 @@ normalization stay in the client (plan.md §4).
 | `src/worker.js` | Router + all route handlers (zero dependencies) |
 | `src/proto.js` | Minimal protobuf codec for `sync.proto` (requests/responses/envelopes) |
 | `src/sync.js` | D1 port of `sync-simple.ts` (indexed SELECT-since + batched INSERTs) |
+| `src/email.js` | Phase 1.5 email-alert sync: regex parser engine (Fidelity first), Gmail fetch, stage → dedup → sync-insert, hourly cron fan-out |
 | `src/auth.js` | Salted SHA-256 passwords (WebCrypto) + HS256 JWT sessions |
 | `src/validation.js` | Port of `app-sync/validation.ts` + file/group id checks |
 | `src/merkle.js`, `src/timestamp.js`, `src/murmur.js` | Ports of the crdt trie/clock/hash (must match upstream bit-for-bit) |
 | `migrations/0001_init.sql` | D1 schema: `users, sessions, files, messages, merkle_nodes, server_prefs` |
+| `migrations/0002_email_sync.sql` | Phase 1.5 D1 schema: `email_parsers, email_transactions, email_transaction_flags, email_accounts` (mirrors upstream `spending.db`) + seeded Fidelity parsers |
 | `test/` | `node:test` suites (no dev dependencies) |
 | `wrangler.toml` | Worker config (D1 + R2 bindings) |
 
@@ -49,9 +51,10 @@ Reference implementations (read-only, never modified): `packages/sync-server/src
   (D1 2 MB row / 50 MB result caps): reads are `timestamp > ?` indexed scans,
   writes are ≤100-statement batches.
 - **Out of scope for Phase 1:** `/api-keys/*`, `/secret/*`, `/admin/*`,
-  `/openid/*`, `/cors-proxy`, and all bank-provider routes
+  `/openid/*`, `/cors-proxy`, and aggregator bank-provider routes
   (`/simplefin`, `/gocardless`, `/pluggyai`, `/akahu`, `/enablebanking`) return
-  `404 not-found`. Those arrive in Phase 1.5+.
+  `404 not-found`. Phase 1.5 adds only the email-sync cron + `/email/*`
+  (below); aggregators follow later reusing the same pipeline.
 
 ## Deploy
 
@@ -74,6 +77,15 @@ wrangler d1 execute dollarden --remote --file migrations/0001_init.sql
 # change-password, and every session-authenticated route return 500 without
 # it; needs-bootstrap and login-methods stay public)
 wrangler secret put JWT_SECRET
+
+# 4b. Phase 1.5 email sync: apply the second migration, then set the Gmail
+# REST token the hourly cron fetches alert emails with (never log it, never
+# commit it). No token = cron ticks over zero files/emails and no-ops.
+wrangler d1 execute dollarden --file migrations/0002_email_sync.sql
+wrangler d1 execute dollarden --remote --file migrations/0002_email_sync.sql
+wrangler secret put GMAIL_API_TOKEN
+# Optional informational var (plain env, not secret):
+# wrangler deploy --var GMAIL_ADDRESS:"you@gmail.com"
 
 # 5. Sanity-check the bundle without uploading
 wrangler deploy --dry-run
@@ -136,7 +148,7 @@ wrangler secret put JWT_SECRET
 ```bash
 cd api
 
-# Unit + round-trip tests (zero deps, node >= 22): 58 tests, exit 0
+# Unit + round-trip tests (zero deps, node >= 22): 119 tests, exit 0
 node --test test/*.test.js
 
 # Wire-compat against the real @actual-app/crdt protobuf implementation
@@ -162,6 +174,62 @@ curl -s $BASE/health
 curl -s $BASE/metrics
 ```
 
+## Email-alert bank sync (Phase 1.5, opt-in)
+
+First bank sync is email parsing, ported from
+`tpaulshippy/actual-email-sync` (MIT, same owner): one hourly cron
+(`0 * * * *` in `wrangler.toml`, a single trigger fanning out over opted-in
+files) fetches transaction-alert emails, runs them through the regex parser
+engine (Fidelity parsers seeded; per-file rows shadow the shared library),
+stages results in D1, dedups, and inserts confirmed transactions through the
+shim's **own `POST /sync` message path** -- never direct ledger writes, so
+the changelog/merkle + E2E stay correct.
+
+Pipeline per tick: `handleEmailCron` → per-account Gmail REST fetch (`to:`
+scoped to the file's mailbox, tick-wide ≤20-email cap) → per-file
+`loadParsers` (same-name globals shadowed, one indexed query) → `stageEmail`
+(idempotency key `UNIQUE(file_id, key)` + ±2d amount/payee window) →
+`syncInsertStaged` (opaque `email-transaction` JSON envelope into the file's
+dedicated `:email` message group + `merkle_nodes`). The Phase 2 client syncs
+the `:email` group explicitly; unmodified clients syncing the file's own
+group never see the envelopes (their decoders expect protobuf `Message`
+payloads applied to client tables, which opaque JSON is not).
+
+Setup per budget file (after deploy + secrets above):
+
+```bash
+# Opt in (authenticated; fileId must belong to your user; gmailAddress is
+# required -- it scopes the Gmail fetch to this file's mailbox so one
+# file's alerts can never stage into another file):
+curl -s $BASE/email/opt-in -H "X-ACTUAL-TOKEN: $TOKEN" \
+  -d '{"fileId":"<file-id>","gmailAddress":"you@gmail.com"}'
+# Status (counts only -- the transaction subjects merchants live in the
+# sync envelopes the file's own clients fetch, never in this endpoint):
+curl -s $BASE/email/status -H "X-ACTUAL-TOKEN: $TOKEN" \
+  -H "X-ACTUAL-FILE-ID: <file-id>"
+```
+
+Parser setup: the three seeded Fidelity rows (`fidelity_card`,
+`fidelity_card_posted`, `fidelity_direct_debit`) are globals (`file_id NULL`)
+and apply to every opted-in file. A per-file `INSERT INTO email_parsers`
+with the same shape (`PARSER_TEMPLATE` in `src/email.js` documents every
+column -- set `file_id` to the target file id) shadows the same-name global
+for that file; map `account` to the file's Actual account id. Invalid regexes
+fail closed (parser skipped, cron continues).
+
+Deliberate limits:
+
+- **Gmail REST only.** Workers have no raw TCP, so upstream's IMAP path
+  cannot run here (it stays a local-script option upstream). Provide
+  `GMAIL_API_TOKEN`; without it the cron no-ops.
+- **LLM parser wizard stays BYO-key and on-demand only.** It never runs in
+  the cron hot path (free-tier CPU); wire your own OpenRouter/OpenCode Zen
+  key into a client-side tool later. Parser CRUD/test UI lives in the
+  Phase 2 client.
+- **Aggregators are the follow-up, not this phase.** SimpleFIN/Enable Banking
+  passthrough reuses the same stage → dedup → sync-insert pipeline when it
+  lands; nothing in `email.js` assumes email-only envelopes.
+
 ## Free-tier budget notes
 
 - Per `/sync`: 1 HMAC verify + 1 indexed D1 lookup (session) + 1 file lookup
@@ -173,6 +241,14 @@ curl -s $BASE/metrics
   response cursor, so this matches upstream `sync-simple.ts`, which runs the
   same unbounded SELECT.
 - Rate limiting is isolate-local (best effort); sessions/JWT expiry is global.
+- Email cron per tick: 1 enabled-accounts probe + 1 file lookup and 1 parser
+  query per processed file, ≤20 Gmail fetches total (network wait, no CPU),
+  indexed stage/dedup writes, ≤5 changelog inserts per email, one watermark
+  write per account per run. Per-file work is scoped over covering indexes
+  (ready/auth/flags/status probes); two queries are tick-wide by design --
+  the enabled-accounts probe (indexed) and the stranded-`syncing`-claim
+  reclaim (indexed on `(sync_state, claimed_at)`). Malformed parsers fail
+  closed.
 ```
 
 (Plan §4 target: `POST /sync` does verify-JWT → indexed `SELECT since` →

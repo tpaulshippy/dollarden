@@ -15,6 +15,18 @@ routes = [{ pattern = "dollarden.app/api/*", zone_name = "dollarden.app" }]
 # Token lifetime for issued session JWTs (also the D1 sessions row TTL).
 SESSION_TTL_SECONDS = "31536000"
 
+# Phase 1.5: single hourly cron fanning out over opted-in files (plan §5).
+# Free-tier budget per tick: one enabled-accounts probe, then per account one
+# `to:`-scoped Gmail list + at most MAX_EMAILS_PER_RUN (20) message fetches
+# tick-wide (see handleEmailCron), plus file-scoped indexed D1 writes. Email
+# credentials are Worker env secrets (never logged, never in code):
+#   GMAIL_API_TOKEN   - Gmail REST OAuth token used by the cron fetch
+#   GMAIL_ADDRESS     - mailbox the token belongs to (informational)
+# LLM parser-wizard keys (OpenRouter/OpenCode Zen) are BYO and on-demand
+# only -- never set them here for cron; see README.md.
+[triggers]
+crons = ["0 * * * *"]
+
 [[d1_databases]]
 binding = "DB"
 database_name = "dollarden"

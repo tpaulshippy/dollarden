@@ -311,6 +311,17 @@ describe('sync round-trip', () => {
       test: 't1',
     });
 
+    // The :email side channel is wiped together with the file's group:
+    // bank-alert envelopes must not survive the reset the user just asked for.
+    await env.DB.prepare(
+      `INSERT INTO messages (group_id, timestamp, is_encrypted, content) VALUES (?, ?, 0, ?)`,
+    )
+      .bind(
+        `${info.groupId}:email`,
+        '2026-12-06T12:00:00.000Z-0001-AAAAAAAAAAAAAAAA',
+        new Uint8Array([1]),
+      )
+      .run();
     res = await postJson('/sync/reset-user-file', env, {
       token,
       fileId: 'budget1',
@@ -321,6 +332,12 @@ describe('sync round-trip', () => {
     res = await postSync(env, token, { fileId: 'budget1', groupId: oldGroup });
     assert.equal(res.status, 400);
     assert.equal(await res.text(), 'file-needs-upload');
+    const leftover = await env.DB.prepare(
+      `SELECT COUNT(*) AS n FROM messages WHERE group_id = ?`,
+    )
+      .bind(`${oldGroup}:email`)
+      .first();
+    assert.equal(leftover.n, 0);
 
     res = await postJson('/sync/delete-user-file', env, {
       token,
