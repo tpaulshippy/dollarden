@@ -5,6 +5,11 @@ import SwiftUI
 /// (type toggle, splits, transfers — see `TransactionEntrySheet`).
 public struct TransactionsView: View {
   @ObservedObject var store: BudgetStore
+  /// Cross-tab router (plan 14): one-shot edit requests + filtered-list
+  /// deep links. Observed (never a plain `var`): same-tab deep links must
+  /// re-render `activeQuery`/the chip/`onChange` without a tab switch.
+  /// Defaults to a fresh router for previews and legacy call sites.
+  @ObservedObject var router: DenRouter
   @State private var showingAdd = false
   @State private var searchText = ""
   @State private var debouncedSearch = ""
@@ -16,11 +21,28 @@ public struct TransactionsView: View {
   @State private var selection = BulkSelection()
   @State private var lastUndo: (undo: BulkUndo, message: String)?
 
-  public init(store: BudgetStore, pendingOnly: Bool = false, searchText: String = "") {
+  public init(
+    store: BudgetStore, pendingOnly: Bool = false, searchText: String = "",
+    router: DenRouter = DenRouter()
+  ) {
     self.store = store
+    self.router = router
     _pendingOnly = State(initialValue: pendingOnly)
     _searchText = State(initialValue: searchText)
     _debouncedSearch = State(initialValue: searchText)
+  }
+
+  /// The active query (plan 14 §2): a router deep link wins transiently
+  /// (with a Clear-filter control to return to the local scope). The local
+  /// leg runs on the debounced text (plan 12 review) so keystrokes stay
+  /// cheap.
+  private var activeQuery: TransactionQuery {
+    if let linked = router.trackQuery {
+      return linked
+    }
+    return TransactionQuery(
+      text: debouncedSearch,
+      scope: pendingOnly ? .pendingOnly : .alive)
   }
 
   /// Register query (plan 09): the search field + All/Pending scope run
@@ -30,11 +52,7 @@ public struct TransactionsView: View {
   /// the last keystroke) and skips exclusion reasons per keystroke — the
   /// empty state re-queries with reasons only when it displays.
   private var searchResult: TransactionQueryResult {
-    store.runQuery(
-      TransactionQuery(
-        text: debouncedSearch,
-        scope: pendingOnly ? .pendingOnly : .alive),
-      includeExclusionReasons: false)
+    store.runQuery(activeQuery, includeExclusionReasons: false)
   }
 
   private var noMatchReasons: [QueryExclusionReason] {
@@ -103,6 +121,7 @@ public struct TransactionsView: View {
             // always switch back to All.
             VStack(spacing: 0) {
               filterBar
+              linkedFilterChip
               totalsStrip
               Group {
                 if searchResult.sections.isEmpty {
@@ -268,6 +287,8 @@ public struct TransactionsView: View {
       .sheet(item: $editingTransaction) { tx in
         TransactionEntrySheet(store: store, existing: tx)
       }
+      .onAppear(perform: consumeEditRequest)
+      .onChange(of: router.editTransactionID) { _, _ in consumeEditRequest() }
       .sheet(item: $detailTransaction) { tx in
         NavigationStack {
           TransactionDetailView(
@@ -408,6 +429,70 @@ public struct TransactionsView: View {
         .monospacedDigit()
         .foregroundStyle(tx.amountCents < 0 ? .green : .primary)
     }
+  }
+
+  /// One-shot edit request from Today recents (plan 14): opens the entry
+  /// sheet for the row, then clears the request.
+  private func consumeEditRequest() {
+    guard let id = router.consumeEditTransactionID() else { return }
+    if let tx = store.transactions.first(where: { $0.id == id }) {
+      editingTransaction = tx
+    }
+  }
+
+  /// Transient deep-link chip (plan 14 §2): explains which filter opened
+  /// this list and offers a one-tap return to the local scope.
+  @ViewBuilder
+  private var linkedFilterChip: some View {
+    if let linked = router.trackQuery {
+      Button {
+        router.trackQuery = nil
+      } label: {
+        HStack(spacing: 6) {
+          Image(systemName: "line.3.horizontal.decrease.circle.fill")
+            .foregroundStyle(.blue)
+          Text(linkedSummary(linked))
+            .font(.footnote)
+            .foregroundStyle(.primary)
+            .lineLimit(1)
+          Image(systemName: "xmark.circle.fill")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .background(
+          RoundedRectangle(cornerRadius: 16)
+            .fill(Color.blue.opacity(0.12))
+        )
+      }
+      .buttonStyle(.plain)
+      .padding(.top, 6)
+      .accessibilityLabel("Filtered list: \(linkedSummary(linked)). Clear filter.")
+    }
+  }
+
+  private func linkedSummary(_ query: TransactionQuery) -> String {
+    var parts: [String] = []
+    if !query.text.isEmpty { parts.append("“\(query.text)”") }
+    if let ids = query.categoryIDs, !ids.isEmpty {
+      let names = ids.compactMap { id in
+        store.month.groups.flatMap(\.categories).first(where: { $0.id == id })?.name
+      }
+      if !names.isEmpty { parts.append(names.joined(separator: ", ")) }
+    }
+    if let ids = query.payeeIDs, !ids.isEmpty {
+      let names = ids.compactMap { store.payee(id: $0)?.name }
+      if !names.isEmpty { parts.append(names.joined(separator: ", ")) }
+    }
+    if let ids = query.accountIDs, !ids.isEmpty {
+      let names = ids.compactMap { store.account(id: $0)?.nickname }
+      if !names.isEmpty { parts.append(names.joined(separator: ", ")) }
+    }
+    if query.scope == .pendingOnly { parts.append("Pending") }
+    if query.cleared == .pending { parts.append("Pending") }
+    if parts.isEmpty { return "Filtered" }
+    return parts.joined(separator: " · ")
   }
 
   /// All / Pending toggle (plan 02 §4): pending-only shows unconfirmed items.

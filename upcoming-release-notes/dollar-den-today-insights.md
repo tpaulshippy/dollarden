@@ -1,0 +1,1 @@
+Today digest + spending insights: time-aware greeting, month summary, top categories, attention list with deep links, recent activity, spend pace, breakdown, 6-month trend, payee leaderboard, and balances over time — all on-device.
