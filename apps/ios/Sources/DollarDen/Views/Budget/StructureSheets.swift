@@ -8,7 +8,7 @@ import SwiftUI
 // MARK: - Budget structure sheets (plan 11 §4.2–4.3)
 //
 // Add/rename/move/delete for groups and categories, plus the budget-item
-// detail sheet (Remaining hero, activity, footer). All writes go through
+// detail sheet (On hand hero, activity, footer). All writes go through
 // the plan-11 store CRUD (offline-first + `.structure` envelope); delete
 // undo is view-level state restored via the store's restore APIs.
 
@@ -233,7 +233,7 @@ public struct RenameSheet: View {
 
 // MARK: Budget-item detail
 
-/// Budget-item detail sheet (plan 11 §2): Remaining hero, spent-of-planned,
+/// Budget-item detail sheet (plan 11 §2): On hand hero, spent-of-planned,
 /// due-date chip for funds, fund toggle entry, activity this month
 /// (actuals, incl. split children) with a spent footer, and manage actions
 /// (rename, hide/unhide, delete with confirm).
@@ -327,7 +327,7 @@ public struct BudgetItemDetailSheet: View {
         Button("Cancel", role: .cancel) {}
       } message: {
         Text(
-          "Planned money for this category returns to Left to Assign. Past transactions keep their history."
+          "Planned money for this category returns to Ready to place. Past transactions keep their history."
         )
       }
     }

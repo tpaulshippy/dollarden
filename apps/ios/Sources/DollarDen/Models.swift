@@ -342,7 +342,7 @@ public struct IncomeExpectation: Codable, Equatable, Identifiable {
   /// the link; schedule-driven auto-post is a follow-up — no schedule
   /// machinery exists yet, so nothing reads this today).
   public var scheduleID: UUID?
-  /// Held for next month (mirrors upstream `buffered`): excluded from this
+  /// Set aside for next month (mirrors upstream `buffered`): excluded from this
   /// month's derived income, surfaced via `heldForNextMonthTotal` for the
   /// next month's pickup (cross-month carry is plan 10's lane).
   public var heldForNextMonth: Bool

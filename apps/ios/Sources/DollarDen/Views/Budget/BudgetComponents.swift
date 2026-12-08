@@ -30,7 +30,7 @@ public enum LensMemory {
 // MARK: Left-to-assign hero
 
 /// Persistent hero (plan 11 §2): always visible, three states — empty
-/// (nothing planned yet), fully assigned (celebrate), and over-assigned
+/// (nothing planned yet), fully placed (celebrate), and over budget
 /// (warn + guide). One-tap guidance: empty jumps to add-income, over jumps
 /// to the overspent card via the cover action.
 public struct LeftToAssignHero: View {
@@ -69,7 +69,7 @@ public struct LeftToAssignHero: View {
       // below stays a separate element so VoiceOver can activate it
       // (a container-level `.combine` would swallow it).
       VStack(spacing: 4) {
-        Text("Left to Assign")
+        Text("Ready to place")
           .font(.subheadline)
           .foregroundStyle(.secondary)
           .accessibilityAddTraits(.isHeader)
@@ -77,7 +77,7 @@ public struct LeftToAssignHero: View {
           .font(.largeTitle.bold())
           .monospacedDigit()
           .foregroundStyle(heroColor)
-          .accessibilityLabel("Left to assign, \(Money.string(cents: left))")
+          .accessibilityLabel("Ready to place, \(Money.string(cents: left))")
         Text(heroMessage)
           .font(.footnote)
           .foregroundStyle(.secondary)
@@ -85,7 +85,7 @@ public struct LeftToAssignHero: View {
       }
       .accessibilityElement(children: .combine)
       .accessibilityLabel(
-        "Left to assign, \(Money.string(cents: left)). \(heroMessage)")
+        "Ready to place, \(Money.string(cents: left)). \(heroMessage)")
       if state == .empty || state == .over {
         Button(state == .empty ? "Add planned income" : "Fix overspending") {
           if state == .empty { onAddIncome() } else { onFixOverspend() }
@@ -120,20 +120,20 @@ public struct LeftToAssignHero: View {
   private var heroMessage: String {
     switch state {
     case .empty:
-      return "Set your planned income, then give every dollar a job."
+      return "Set your planned income, then put every dollar somewhere."
     case .assigned:
-      return "Every dollar has a job 🎉"
+      return "Every dollar's spoken for 🎉"
     case .unassigned:
-      return "\(Money.string(cents: left)) still needs a job"
+      return "\(Money.string(cents: left)) still looking for a home"
     case .over:
-      return "Over-assigned by \(Money.string(cents: -left)) — move money to cover it"
+      return "Over by \(Money.string(cents: -left)) — trim a plan or cover the gap"
     }
   }
 }
 
 // MARK: Lens toggle
 
-/// Planned / Spent / Remaining segmented control (plan 11 §2). View-local
+/// Budgeted / Spent / On hand segmented control (plan 11 §2). View-local
 /// selection; the caller persists via `LensMemory`.
 public struct LensToggle: View {
   @Binding public var lens: BudgetLens
@@ -172,15 +172,15 @@ public struct LensToggle: View {
     .accessibilityElement(children: .contain)
     .accessibilityLabel("Budget lens")
     .accessibilityHint(
-      "Planned edits your goals, Spent shows actuals, Remaining shows what is left"
+      "Budgeted edits your goals, Spent shows actuals, On hand shows what is left"
     )
   }
 
   private func lensTitle(_ lens: BudgetLens) -> String {
     switch lens {
-    case .planned: return "Planned"
+    case .planned: return "Budgeted"
     case .spent: return "Spent"
-    case .remaining: return "Remaining"
+    case .remaining: return "On hand"
     }
   }
 }

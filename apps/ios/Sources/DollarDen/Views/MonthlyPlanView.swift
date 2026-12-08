@@ -693,7 +693,7 @@ public struct BudgetHomeView: View {
     )
   }
 
-  // MARK: Planned / Spent / Remaining + overall progress.
+  // MARK: Budgeted / Spent / On hand + overall progress.
 
   private var summaryCard: some View {
     let planned = EnvelopeMath.totalPlanned(store.month)
@@ -890,7 +890,7 @@ public struct BudgetHomeView: View {
     .contextMenu {
       if !isLocked {
         Button(
-          expectation.heldForNextMonth ? "Unhold for this month" : "Hold for next month"
+          expectation.heldForNextMonth ? "Keep for this month" : "Set aside for next month"
         ) {
           store.setHeldForNextMonth(id: expectation.id, held: !expectation.heldForNextMonth)
         }
@@ -1163,7 +1163,7 @@ public struct BudgetHomeView: View {
         Button("Details") { openDetail(category) }
         if !income {
           if category.isOverspent {
-            Button("Move money to cover") { coveringCategory = category }
+            Button("Cover the gap") { coveringCategory = category }
           } else {
             Button("Edit planned amount") { editingCategory = category }
           }
@@ -1318,7 +1318,7 @@ public struct BudgetHomeView: View {
         }
         .buttonStyle(.plain)
         .disabled(isLocked)
-        .accessibilityHint(category.isOverspent ? "Move money to cover \(category.name)" : "Edit planned amount for \(category.name)")
+        .accessibilityHint(category.isOverspent ? "Cover the gap in \(category.name)" : "Edit planned amount for \(category.name)")
       case .spent:
         Text(Money.string(cents: category.spent))
           .font(.subheadline.bold())
@@ -1635,7 +1635,7 @@ struct AddIncomeSheet: View {
   }
 }
 
-/// Paycheck detail (plan 05 §2): Remaining hero, received-of-expected
+/// Paycheck detail (plan 05 §2): On hand hero, received-of-expected
 /// subtitle, expected-date row, hold toggle, Activity This Month (actuals +
 /// the plan row) with a remaining footer.
 struct IncomeDetailSheet: View {
@@ -1721,7 +1721,7 @@ struct IncomeDetailSheet: View {
           // Held rows are not planned this month (cubic PR #12): label
           // the expectation accordingly instead of double-counting intent.
           Label(
-            row.heldForNextMonth ? "Held for Next Month" : "Planned This Month",
+            row.heldForNextMonth ? "Set aside for next month" : "Planned This Month",
             systemImage: "doc.plaintext")
           Spacer()
           Text(Money.string(cents: row.expectedAmount))
@@ -1729,7 +1729,7 @@ struct IncomeDetailSheet: View {
             .foregroundStyle(.secondary)
         }
         .accessibilityLabel(
-          "\(row.heldForNextMonth ? "Held for next month" : "Planned this month"), \(Money.string(cents: row.expectedAmount))")
+          "\(row.heldForNextMonth ? "Set aside for next month" : "Planned this month"), \(Money.string(cents: row.expectedAmount))")
         ForEach(store.incomeTransactions(for: row)) { tx in
           HStack {
             VStack(alignment: .leading, spacing: 1) {
