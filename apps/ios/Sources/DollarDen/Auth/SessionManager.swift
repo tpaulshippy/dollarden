@@ -89,7 +89,7 @@ public final class SessionManager: ObservableObject {
         return "Wrong username or password. Try again."
       case .network:
         return
-          "Can't reach the server. Check your connection and the server URL, then try again."
+          "Can't reach the server. Check your connection, then try again."
       case .server(let status):
         return "The server returned an unexpected response (HTTP \(status)). Try again later."
       case .decode:

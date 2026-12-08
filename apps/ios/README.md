@@ -26,7 +26,7 @@ apps/ios/
     Views/TransactionsView.swift # Track tab (list + add)
     Views/SignInView.swift       # sign-in form
     Views/DeviceEnrollmentView.swift  # invite-code QR host + join UI
-    Views/SettingsView.swift     # server URL, pending count, sync now, sign out
+    Views/SettingsView.swift     # pending count, sync now, sign out
   Sources/DollarDenApp/
     DollarDenApp.swift           # @main entry, signed-in vs sign-in routing
   Tests/DollarDenTests/
