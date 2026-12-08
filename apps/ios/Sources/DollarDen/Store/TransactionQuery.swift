@@ -124,14 +124,6 @@ public struct TransactionQuery: Equatable, Hashable {
     self.sort = sort
     self.groupBy = groupBy
   }
-
-  /// Whether any filter beyond the default alive/date-desc/day view is set.
-  public var isFiltering: Bool {
-    !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-      || accountIDs != nil || categoryIDs != nil || payeeIDs != nil
-      || onlyFavoritePayees || cleared != .all || scope != .alive
-      || dateRange != nil || amountRange != nil || !flags.isEmpty
-  }
 }
 
 /// Why a query returned nothing: every dimension that, applied ALONE on top
@@ -149,7 +141,7 @@ public enum QueryExclusionReason: String, Equatable, Hashable, CaseIterable {
   /// User-facing copy (the view appends this to the "No matches" screen).
   public var copy: String {
     switch self {
-    case .text: return "No payee, note, check, or amount matches the search text."
+    case .text: return "No payee, imported name, note, check, or amount matches the search text."
     case .accounts: return "No rows are in the selected accounts."
     case .categories: return "No rows are in the selected categories."
     case .payees: return "No rows are linked to the selected payees."
@@ -181,9 +173,6 @@ public struct TransactionQueryResult: Equatable {
   public var totalCount: Int
   public var totalCents: Int
   public var exclusionReasons: [QueryExclusionReason]
-  /// The search-index version this result ran against (freshness rule:
-  /// a snapshot apply bumps the store's version before the next query).
-  public var indexVersion: UInt64
 
   /// All matched rows in section order.
   public var allItems: [BudgetTransaction] {
@@ -191,14 +180,12 @@ public struct TransactionQueryResult: Equatable {
   }
 
   public init(
-    sections: [TransactionSection], exclusionReasons: [QueryExclusionReason] = [],
-    indexVersion: UInt64 = 0
+    sections: [TransactionSection], exclusionReasons: [QueryExclusionReason] = []
   ) {
     self.sections = sections
     self.totalCount = sections.reduce(0) { $0 + $1.items.count }
     self.totalCents = sections.reduce(0) { $0 + $1.totalCents }
     self.exclusionReasons = exclusionReasons
-    self.indexVersion = indexVersion
   }
 }
 
@@ -310,21 +297,48 @@ public struct TransactionSearchIndex {
 
   /// Candidate row ids matching EVERY query word (superset of exact matches).
   /// `nil` when the text is blank (no index use — scan everything).
-  func candidates(matching text: String) -> Set<UUID>? {
-    let words = TransactionQueryEngine.queryWords(text)
+  ///
+  /// Amount-like words (P0-1): `indexTokens` splits on non-alphanumerics, so
+  /// a dotted/signed word ("10.00", "-5") never appears as one token while
+  /// the predicate's substring match sees it whole. The amount-prefix scan
+  /// runs on the full normalized word, and the text union runs over its
+  /// alphanumeric sub-tokens AND-combined with the other words —
+  /// tokenization only splits, never deletes alnum chars, so every naive
+  /// text hit still contributes its sub-tokens here (superset restored; the
+  /// exact predicate verifies).
+  func candidates(matching text: String, locale: Locale = .current) -> Set<UUID>? {
+    let words = TransactionQueryEngine.queryWords(text, locale: locale)
     guard !words.isEmpty else { return nil }
     var result: Set<UUID>? = nil
     for word in words {
       var ids = Set<UUID>()
-      if TransactionQueryEngine.isAmountLike(word) {
+      // Words arrive canonicalized by `queryWords` (locale applied once
+      // there) — test the canonical shape, never re-normalize.
+      if TransactionQueryEngine.isCanonicalAmount(word) {
         for (id, variants) in rowAmounts where variants.contains(where: { $0.hasPrefix(word) }) {
           ids.insert(id)
         }
         // Amount words ALSO match text tokens ("1000" can appear in a note):
-        // union with the token hit below instead of replacing it.
-        for (token, tokenIDs) in tokenToIDs where token.contains(word) {
-          ids.formUnion(tokenIDs)
+        // union the sub-token hits below with the amount scan instead of
+        // replacing it. A word with no alphanumeric sub-tokens (punctuation
+        // residue like "-.") constrains nothing — skipping it keeps the
+        // superset property (the predicate still verifies).
+        let subTokens = TransactionQueryEngine.tokenize(word)
+        guard !subTokens.isEmpty else { continue }
+        var textIDs: Set<UUID>? = nil
+        for sub in subTokens {
+          var subIDs = Set<UUID>()
+          for (token, tokenIDs) in tokenToIDs where token.contains(sub) {
+            subIDs.formUnion(tokenIDs)
+          }
+          if let acc = textIDs {
+            textIDs = acc.intersection(subIDs)
+          } else {
+            textIDs = subIDs
+          }
+          if textIDs?.isEmpty == true { break }
         }
+        ids.formUnion(textIDs ?? [])
       } else {
         for (token, tokenIDs) in tokenToIDs where token.contains(word) {
           ids.formUnion(tokenIDs)
@@ -361,33 +375,43 @@ public enum TransactionQueryEngine {
     folded.split(whereSeparator: { !$0.isLetter && !$0.isNumber }).map(String.init)
   }
 
-  static func queryWords(_ text: String) -> [String] {
+  static func queryWords(_ text: String, locale: Locale = .current) -> [String] {
     let folded = fold(text.trimmingCharacters(in: .whitespacesAndNewlines))
     guard !folded.isEmpty else { return [] }
     // Amount-ish queries keep their punctuation ("10.00", "$10") — the
     // amount matcher strips it. Split mixed queries into words.
     return folded.split(whereSeparator: { $0.isWhitespace }).flatMap { part -> [String] in
       let p = String(part)
-      if isAmountLike(p) { return [normalizeAmountWord(p)] }
+      if isAmountLike(p, locale: locale) { return [normalizeAmountWord(p, locale: locale)] }
       return tokenize(p)
     }.filter { !$0.isEmpty }
   }
 
-  /// "$1,000.50" → "1000.50". Empty when nothing numeric remains.
-  static func normalizeAmountWord(_ word: String) -> String {
-    var w = word
-    w.removeAll(where: { $0 == "$" || $0 == "," || $0 == " " })
-    return w
+  /// Currency affixes stripped before amount parsing (the cents parser
+  /// rejects them — `$12` is nil there). Leading/trailing whitespace and
+  /// currency symbols go; interior symbols invalidate (text path).
+  static func stripCurrencyAffixes(_ word: String) -> String {
+    var s = word[...]
+    while let first = s.first, first.isCurrencySymbol || first.isWhitespace {
+      s = s.dropFirst()
+    }
+    while let last = s.last, last.isCurrencySymbol || last.isWhitespace {
+      s = s.dropLast()
+    }
+    return String(s)
   }
 
-  static func isAmountLike(_ word: String) -> Bool {
-    let w = normalizeAmountWord(word)
-    guard !w.isEmpty else { return false }
-    var chars = w
-    if chars.hasPrefix("-") { chars.removeFirst() }
-    guard !chars.isEmpty else { return false }
+  /// Canonical check on an ALREADY-normalized word (locale-independent):
+  /// optional leading "-", digits with at most one ".", at least one digit.
+  /// `queryWords` normalizes once with the locale; everything downstream
+  /// (candidates, predicate) tests the canonical shape only, so a word like
+  /// "10.00" never gets re-read as de-DE grouping on the second pass.
+  static func isCanonicalAmount(_ word: String) -> Bool {
+    var w = word
+    if w.hasPrefix("-") { w.removeFirst() }
+    guard !w.isEmpty, w.contains(where: { $0.isNumber }) else { return false }
     var dots = 0
-    for c in chars {
+    for c in w {
       if c == "." {
         dots += 1
         if dots > 1 { return false }
@@ -396,6 +420,36 @@ public enum TransactionQueryEngine {
       }
     }
     return true
+  }
+
+  /// Canonical amount spelling for one query word ("€10,00" → "10.00" in
+  /// de-DE). Falls back to the currency-stripped word when it is not a
+  /// valid amount — `isAmountLike` then rejects it onto the text path.
+  /// Normalizes through the shared cents parser (plan 09 §6 locked), so
+  /// grouping must validate (`12,34` is text, never an amount).
+  static func normalizeAmountWord(_ word: String, locale: Locale = .current) -> String {
+    var w = stripCurrencyAffixes(word)
+    var negative = false
+    if w.hasPrefix("-") {
+      negative = true
+      w = String(w.dropFirst())
+    }
+    guard let canonical = Money.canonicalAmountString(w, signed: false, locale: locale) else {
+      return stripCurrencyAffixes(word)
+    }
+    return negative ? "-\(canonical)" : canonical
+  }
+
+  static func isAmountLike(_ word: String, locale: Locale = .current) -> Bool {
+    var w = stripCurrencyAffixes(word)
+    if w.hasPrefix("-") { w.removeFirst() }
+    guard !w.isEmpty else { return false }
+    guard let canonical = Money.canonicalAmountString(w, signed: false, locale: locale) else {
+      return false
+    }
+    // Canonical form is digits with at most one "." — require at least one
+    // digit so punctuation residue (".", "-.") falls to the text path.
+    return canonical.contains(where: { $0.isNumber })
   }
 
   /// Searchable amount spellings for one row: dollars with cents ("10.00"),
@@ -408,12 +462,24 @@ public enum TransactionQueryEngine {
     return out
   }
 
-  /// Amount-word match: the normalized word must be a PREFIX of one spelling
-  /// (type-as-you-find: "1" finds $10.00, "10." finds $10.00 but not $100).
+  /// POSIX locale for re-parsing canonical amount spellings (always
+  /// "."-decimal, grouping-free after normalization — no locale dependence).
+  private static let posixLocale = Locale(identifier: "en_US_POSIX")
+
+  /// Amount-word match on an ALREADY-normalized word (locale-independent —
+  /// see `isCanonicalAmount`): the word parsed to cents hits exactly, OR it
+  /// is a PREFIX of one spelling (type-as-you-find: "1" finds $10.00, "10."
+  /// finds $10.00 but not $100). Parsing goes through the shared cents
+  /// parser, so "1000" (grouping) and "1.999" (rounds to 200) match like the
+  /// amount fields do.
   static func matchesAmount(cents: Int, word: String) -> Bool {
-    let w = normalizeAmountWord(word)
-    guard isAmountLike(w), !w.isEmpty else { return false }
-    return amountVariants(cents: cents).contains(where: { $0.hasPrefix(w) })
+    guard isCanonicalAmount(word), !word.isEmpty else { return false }
+    if let parsed = Money.parseCents(word, signed: true, locale: posixLocale),
+      parsed == cents
+    {
+      return true
+    }
+    return amountVariants(cents: cents).contains(where: { $0.hasPrefix(word) })
   }
 
   // MARK: Payee resolution (merge-forwarding, mirrors `BudgetStore.payee(id:)`)
@@ -551,7 +617,9 @@ public enum TransactionQueryEngine {
   }
 
   /// Single shared predicate — indexed and naive paths both verify with it.
-  /// `words` is the query's token list, computed once per run (never per row).
+  /// `words` is the query's token list, computed once per run (never per row)
+  /// and already locale-normalized by `queryWords` — the predicate itself is
+  /// locale-independent.
   static func matches(
     _ row: ResolvedRow, query: TransactionQuery, words: [String],
     context: TransactionQueryContext, monthRange: ClosedRange<Date>?
@@ -575,9 +643,14 @@ public enum TransactionQueryEngine {
     case .pending: guard !tx.cleared else { return false }
     }
     if let accounts = query.accountIDs {
-      guard let id = tx.accountID, accounts.contains(id) else { return false }
+      // An empty set matches nothing (standardized across all id filters).
+      guard !accounts.isEmpty, let id = tx.accountID, accounts.contains(id) else {
+        return false
+      }
     }
     if let categories = query.categoryIDs {
+      // An empty set matches nothing — even with `includeUnassigned`.
+      guard !categories.isEmpty else { return false }
       if tx.isSplit {
         let childCats = Set((tx.splits ?? []).compactMap(\.categoryID))
         let hit = !childCats.intersection(categories).isEmpty
@@ -593,7 +666,10 @@ public enum TransactionQueryEngine {
       }
     }
     if let payees = query.payeeIDs {
-      guard let id = row.payeeID, payees.contains(id) else { return false }
+      // An empty set matches nothing (standardized across all id filters).
+      guard !payees.isEmpty, let id = row.payeeID, payees.contains(id) else {
+        return false
+      }
     }
     if query.onlyFavoritePayees {
       guard row.isFavorite else { return false }
@@ -610,7 +686,7 @@ public enum TransactionQueryEngine {
       }
     }
     if query.flags.contains(.hasCheck) {
-      guard tx.checkNumber != nil else { return false }
+      guard let check = tx.checkNumber, !check.isEmpty else { return false }
     }
     if query.flags.contains(.isSplit) {
       guard tx.isSplit else { return false }
@@ -623,15 +699,16 @@ public enum TransactionQueryEngine {
         if row.foldedDisplay.contains(word) { continue }
         if !row.foldedImported.isEmpty, row.foldedImported.contains(word) { continue }
         if !row.foldedNote.isEmpty, row.foldedNote.contains(word) { continue }
-        if let check = row.foldedCheck, check.contains(word) { continue }
-        // Check-number legacy: exact raw match also hits (trimmed).
-        if let raw = tx.checkNumber,
-          raw.trimmingCharacters(in: .whitespacesAndNewlines) == query.text.trimmingCharacters(
-            in: .whitespacesAndNewlines)
+        // Check numbers match EXACTLY (plan 01 §6 locked: "000123" and
+        // "123" are distinct) — never substring. Amount-like words still
+        // reach check tokens through the amount lane below when the amount
+        // itself matches; the check lane stays exact.
+        if let check = row.foldedCheck, check == word { continue }
+        if isCanonicalAmount(word),
+          matchesAmount(cents: tx.amountCents, word: word)
         {
           continue
         }
-        if isAmountLike(word), matchesAmount(cents: tx.amountCents, word: word) { continue }
         return false
       }
     }
@@ -664,6 +741,9 @@ public enum TransactionQueryEngine {
   public static func monthRange(monthKey: String, calendar: Calendar) -> ClosedRange<Date>? {
     let parts = monthKey.split(separator: "-").compactMap { Int($0) }
     guard parts.count == 2 else { return nil }
+    // Fail closed downstream: reject impossible months deterministically
+    // instead of depending on per-calendar leniency.
+    guard parts[0] >= 1, (1...12).contains(parts[1]) else { return nil }
     var comps = DateComponents()
     comps.year = parts[0]
     comps.month = parts[1]
@@ -710,28 +790,50 @@ public enum TransactionQueryEngine {
 
   public static func run(
     query: TransactionQuery, context: TransactionQueryContext,
-    index: TransactionSearchIndex? = nil, indexVersion: UInt64 = 0,
-    baseLookup: Lookup? = nil
+    index: TransactionSearchIndex? = nil,
+    baseLookup: Lookup? = nil,
+    locale: Locale = .current,
+    includeExclusionReasons: Bool = true,
+    txByID: [UUID: BudgetTransaction]? = nil
   ) -> TransactionQueryResult {
     let range = monthRange(for: query.dateRange, context: context)
-    let words = queryWords(query.text)
+    // Malformed month keys fail CLOSED (empty result), never open: a
+    // `.month` filter that does not parse must not silently unbind the date
+    // dimension. Other ranges cannot be malformed (concrete values).
+    if case .month(let key) = query.dateRange,
+      monthRange(monthKey: key, calendar: context.calendar) == nil
+    {
+      var scopeLookup = baseLookup ?? Lookup(payees: context.payees)
+      let scopeOnly = TransactionQuery(
+        scope: query.scope, sort: .dateDesc, groupBy: .day)
+      let scopeNonEmpty = context.transactions.contains {
+        let row = scopeLookup.resolvedRow(for: $0)
+        return matches(
+          row, query: scopeOnly, words: [], context: context, monthRange: nil)
+      }
+      return TransactionQueryResult(
+        sections: [], exclusionReasons: scopeNonEmpty ? [.dates] : [])
+    }
+    let words = queryWords(query.text, locale: locale)
     var lookup = baseLookup ?? Lookup(payees: context.payees)
     func test(_ tx: BudgetTransaction) -> ResolvedRow? {
       let row = lookup.resolvedRow(for: tx)
-      return matches(row, query: query, words: words, context: context, monthRange: range)
+      return matches(
+        row, query: query, words: words, context: context, monthRange: range)
         ? row : nil
     }
     let rows: [ResolvedRow]
-    if let index, let ids = index.candidates(matching: query.text) {
+    if let index, let ids = index.candidates(matching: query.text, locale: locale) {
       // Indexed path: resolve + verify candidates only. `txByID` keeps the
-      // per-row cost off the full snapshot.
+      // per-row cost off the full snapshot (the store caches it across
+      // keystrokes; the naive path builds nothing).
       // Last-wins on duplicate ids (derived cache only; stores keep the invariant).
-      let txByID = Dictionary(
+      let byID = txByID ?? Dictionary(
         context.transactions.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
       var out: [ResolvedRow] = []
       out.reserveCapacity(ids.count)
       for id in ids {
-        if let tx = txByID[id], let row = test(tx) { out.append(row) }
+        if let tx = byID[id], let row = test(tx) { out.append(row) }
       }
       rows = out
     } else {
@@ -739,11 +841,14 @@ public enum TransactionQueryEngine {
     }
     let sorted = rows.sorted(by: comparator(for: query.sort))
     let sections = group(sorted, query: query, context: context)
-    let reasons = exclusionReasons(
-      query: query, context: context, words: words, matched: sorted.count,
-      lookup: &lookup)
+    let reasons =
+      includeExclusionReasons
+      ? exclusionReasons(
+        query: query, context: context, words: words, matched: sorted.count,
+        lookup: &lookup, locale: locale)
+      : []
     return TransactionQueryResult(
-      sections: sections, exclusionReasons: reasons, indexVersion: indexVersion)
+      sections: sections, exclusionReasons: reasons)
   }
 
   // MARK: Grouping
@@ -770,6 +875,10 @@ public enum TransactionQueryEngine {
     if calendar.isDateInToday(date) { return "Today" }
     if calendar.isDateInYesterday(date) { return "Yesterday" }
     let comps = calendar.dateComponents([.weekday, .month, .day], from: date)
+    // `DateFormatter` is not thread-safe and `calendar` is caller-set per
+    // call: serialize all access (queries may run off the main thread).
+    dayFormatterLock.lock()
+    defer { dayFormatterLock.unlock() }
     let fmt = Self.dayFormatter
     fmt.calendar = calendar
     var parts: [String] = []
@@ -781,6 +890,8 @@ public enum TransactionQueryEngine {
     }
     return parts.joined(separator: ", ")
   }
+
+  private static let dayFormatterLock = NSLock()
 
   /// Shared section-title formatter (perf): one instance, autoupdating
   /// locale, caller-set calendar — never an allocation per section.
@@ -869,7 +980,7 @@ public enum TransactionQueryEngine {
   /// scope set. Empty when the result (or the scope itself) is non-empty.
   static func exclusionReasons(
     query: TransactionQuery, context: TransactionQueryContext, words: [String],
-    matched: Int, lookup: inout Lookup
+    matched: Int, lookup: inout Lookup, locale: Locale = .current
   ) -> [QueryExclusionReason] {
     guard matched == 0 else { return [] }
     let scopeOnly = TransactionQuery(
@@ -879,7 +990,9 @@ public enum TransactionQueryEngine {
     scopeRows.reserveCapacity(context.transactions.count)
     for tx in context.transactions {
       let row = lookup.resolvedRow(for: tx)
-      if matches(row, query: scopeOnly, words: [], context: context, monthRange: range) {
+      if matches(
+        row, query: scopeOnly, words: [], context: context, monthRange: range)
+      {
         scopeRows.append(row)
       }
     }
@@ -888,7 +1001,7 @@ public enum TransactionQueryEngine {
     func empties(_ make: (inout TransactionQuery) -> Void) -> Bool {
       var q = scopeOnly
       make(&q)
-      let w = q.text.isEmpty ? [] : queryWords(q.text)
+      let w = q.text.isEmpty ? [] : queryWords(q.text, locale: locale)
       let r = monthRange(for: q.dateRange, context: context)
       return !scopeRows.contains(where: {
         matches($0, query: q, words: w, context: context, monthRange: r)
@@ -981,12 +1094,15 @@ public struct BulkUndo {
 /// never synced, never leaves the device. Cap 10 (plan 09 §6 locked).
 public struct RecentSearches {
   public static let cap = 10
+  /// The app's production key. Pinned by test — renaming orphans stored
+  /// recents on every device, so change it only with a migration.
+  public static let appKey = "den.dollar.recentSearches"
 
   private let defaults: UserDefaults
-  private let key: String
+  let key: String
 
   public init(
-    userDefaults: UserDefaults = .standard, key: String = "den.dollar.recentSearches"
+    userDefaults: UserDefaults = .standard, key: String = Self.appKey
   ) {
     self.defaults = userDefaults
     self.key = key

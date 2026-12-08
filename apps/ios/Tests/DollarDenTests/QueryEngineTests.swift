@@ -76,8 +76,8 @@ final class QueryEngineTests: XCTestCase {
       "Café Mocha", "STARBUCKS", "Starbucks Coffee", "Shell", "Shell Gas",
       "Whole Foods", "Rent", "Paycheck", "Check 123",
     ]
-    let notePool = ["", "", "groceries run", "rent dec", "note 1000", "café visit"]
-    let checkPool: [String?] = [nil, nil, "00123", "42", "7"]
+    let notePool = ["", "", "groceries run", "rent dec", "note 1000", "café visit", "note 10.00", "ref -5"]
+    let checkPool: [String?] = [nil, nil, "00123", "42", "7", "10.00"]
     var rng = LCG(state: 0x9E3779B97F4A7C15)
     // 300 rows: deterministic spread of payees/notes/checks/amounts/dates/
     // cleared/trash/splits/transfers/unassigned.
@@ -125,7 +125,7 @@ final class QueryEngineTests: XCTestCase {
     let textPool = [
       "", "cof", "CAFÉ", "cafe", "star", "shell", "10", "10.00", "$10", "42",
       "00123", "123", "rent", "note", "zzz-no-match", "1000", "whole", "9.99",
-      "50.00", "7", "mocha",
+      "50.00", "7", "mocha", "-5",
     ]
     let now = base
     for iter in 0..<250 {
@@ -190,10 +190,13 @@ final class QueryEngineTests: XCTestCase {
         XCTAssertEqual(section.totalCents, section.items.reduce(0) { $0 + $1.amountCents })
       }
     }
-    // Freshness: the indexed run rode the store's index version.
+    // Read-only queries never rebuild the index: the freshness version is
+    // stable across queries and advances only on snapshot/ledger applies
+    // (page-apply advancement is pinned in the selection-stability test).
     let version = await store.searchIndexVersion
-    let probed = await store.runQuery(TransactionQuery(), now: now, calendar: calendar)
-    XCTAssertEqual(probed.indexVersion, version)
+    _ = await store.runQuery(TransactionQuery(), now: now, calendar: calendar)
+    let versionAfterReads = await store.searchIndexVersion
+    XCTAssertEqual(versionAfterReads, version)
   }
 
   // MARK: - Tombstone + merge-forwarding
@@ -570,5 +573,420 @@ final class QueryEngineTests: XCTestCase {
     XCTAssertLessThan(pageSecs, 2.0, "page-apply budget (CI-stable)")
     let found = await store.runQuery(TransactionQuery(text: "page"))
     XCTAssertEqual(found.totalCount, 500)
+  }
+
+  // MARK: - P0-1: dotted/signed amount words (indexed == naive, hand-checked)
+
+  func testDottedAndSignedWordsHitNotesAndChecks() async throws {
+    // A note containing "10.00" tokenizes to ("10", "00") — never the whole
+    // word — while the predicate sees the full substring. The index must
+    // still surface the row (superset), and both paths must agree exactly.
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (month, foodID, _) = spendMonth()
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    let dotted = BudgetTransaction(
+      payee: "Shop", categoryID: foodID, amountCents: 250, note: "paid 10.00 cash")
+    await store.addTransaction(dotted)
+    let signed = BudgetTransaction(
+      payee: "Shop", categoryID: foodID, amountCents: 300, note: "ref -5 retry")
+    await store.addTransaction(signed)
+    let checked = BudgetTransaction(
+      payee: "Landlord", categoryID: foodID, amountCents: 400, checkNumber: "10.00")
+    await store.addTransaction(checked)
+    // Hand-computed: the amounts (250/300/400) never spell "10.00", so only
+    // the note lane hits for the dotted row and the check lane for "10.00".
+    let dottedHit = await store.runQuery(TransactionQuery(text: "10.00"))
+    XCTAssertEqual(Set(dottedHit.allItems.map(\.id)), [dotted.id, checked.id])
+    let signedHit = await store.runQuery(TransactionQuery(text: "-5"))
+    XCTAssertEqual(signedHit.allItems.map(\.id), [signed.id])
+    // And the naive linear scan agrees on every dotted/signed query.
+    let context = TransactionQueryContext(
+      transactions: await store.transactions, payees: await store.payees,
+      month: await store.month, accounts: await store.accounts,
+      tombstones: await store.tombstones)
+    for text in ["10.00", "-5", "10", "00"] {
+      let q = TransactionQuery(text: text)
+      let indexed = await store.runQuery(q)
+      let naive = TransactionQueryEngine.run(query: q, context: context)
+      XCTAssertEqual(
+        indexed.sections.map { $0.items.map(\.id) },
+        naive.sections.map { $0.items.map(\.id) }, "query '\(text)'")
+    }
+  }
+
+  // MARK: - P1-1: bulk undo restores dragged transfer partners
+
+  func testBulkDeleteUndoRestoresDraggedTransferPartner() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (month, foodID, _) = spendMonth()
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    let acct = await store.addAccount(kind: .cash, nickname: "Pocket", startingBalance: 10_000)!
+    let acct2 = await store.addAccount(kind: .cash, nickname: "Jar", startingBalance: 0)!
+    await store.addTransaction(BudgetTransaction(
+      payee: "Ord", categoryID: foodID, amountCents: 100, accountID: acct))
+    _ = await store.createTransfer(
+      from: acct, to: acct2, cents: 500, date: Date(), payee: "Move")
+    let legs = await store.transactions.filter { $0.transferID != nil }
+    XCTAssertEqual(legs.count, 2)
+    // Deleting ONE leg drags the partner: 2 rows move, and undo restores
+    // both (from the ACTUALLY moved rows, not the named ids).
+    let undo = await store.bulkDelete(ids: [legs[0].id])
+    XCTAssertEqual(undo.appliedCount, 2)
+    XCTAssertEqual(Set(undo.restoreIDs), Set(legs.map(\.id)))
+    let trashedAfterDelete = await store.trashedTransactions.count
+    XCTAssertEqual(trashedAfterDelete, 2)
+    let restored = await store.applyBulkUndo(undo)
+    XCTAssertEqual(restored, 2)
+    let live = await store.transactions.filter {
+      $0.transferID != nil && $0.deletedAt == nil
+    }
+    XCTAssertEqual(Set(live.map(\.id)), Set(legs.map(\.id)))
+    // Pair linkage intact: each live leg points at the other live leg.
+    for leg in live {
+      XCTAssertTrue(live.contains(where: { $0.id == leg.transferID }))
+    }
+    // Mirror path: restoring one leg of a trashed pair drags the partner,
+    // and undo re-trashes both.
+    _ = await store.trashTransactions(ids: legs.map(\.id))
+    let trashedPair = await store.trashedTransactions.count
+    XCTAssertEqual(trashedPair, 2)
+    let restoreUndo = await store.bulkRestore(ids: [legs[0].id])
+    XCTAssertEqual(restoreUndo.appliedCount, 2)
+    XCTAssertEqual(Set(restoreUndo.trashIDs), Set(legs.map(\.id)))
+    let reTrashed = await store.applyBulkUndo(restoreUndo)
+    XCTAssertEqual(reTrashed, 2)
+    let trashedAfterUndo = await store.trashedTransactions.count
+    XCTAssertEqual(trashedAfterUndo, 2)
+  }
+
+  // MARK: - P1-2: check numbers match exactly in the engine
+
+  func testCheckNumberExactInEngine() async throws {
+    // Plan 01 §6 locked ("000123" and "123" are distinct), ported from
+    // `matchesSearch` (CheckNumberTests) to engine-level queries.
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (month, foodID, _) = spendMonth()
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    let checked = BudgetTransaction(
+      payee: "Landlord", categoryID: foodID, amountCents: 100, checkNumber: "000123")
+    await store.addTransaction(checked)
+    await store.addTransaction(BudgetTransaction(
+      payee: "Other", categoryID: foodID, amountCents: 100))
+    // Substring must NOT hit: the amounts (100) never spell these words, so
+    // only the exact check lane can match.
+    let subHit = await store.runQuery(TransactionQuery(text: "123"))
+    XCTAssertEqual(subHit.totalCount, 0)
+    let exactHit = await store.runQuery(TransactionQuery(text: "000123"))
+    XCTAssertEqual(exactHit.allItems.map(\.id), [checked.id])
+    let paddedHit = await store.runQuery(TransactionQuery(text: "  000123  "))
+    XCTAssertEqual(paddedHit.allItems.map(\.id), [checked.id])
+  }
+
+  // MARK: - P1-3: locale-aware amount words
+
+  func testLocaleAwareAmountWords() {
+    let de = Locale(identifier: "de_DE")
+    let us = Locale(identifier: "en_US")
+    XCTAssertEqual(
+      TransactionQueryEngine.normalizeAmountWord("10,00", locale: de), "10.00")
+    XCTAssertEqual(
+      TransactionQueryEngine.normalizeAmountWord("1.000", locale: de), "1000")
+    XCTAssertEqual(
+      TransactionQueryEngine.normalizeAmountWord("€10,00", locale: de), "10.00")
+    XCTAssertEqual(
+      TransactionQueryEngine.normalizeAmountWord("$1,000.50", locale: us), "1000.50")
+    XCTAssertTrue(TransactionQueryEngine.isAmountLike("10,00", locale: de))
+    XCTAssertFalse(TransactionQueryEngine.isAmountLike("12,34", locale: us))
+    // The engine matches on canonical words (normalized once in
+    // `queryWords`): exact parsed cents or prefix on amount spellings.
+    XCTAssertTrue(TransactionQueryEngine.matchesAmount(cents: 1000, word: "10.00"))
+    XCTAssertTrue(TransactionQueryEngine.matchesAmount(cents: 1000, word: "1000"))
+    XCTAssertTrue(TransactionQueryEngine.matchesAmount(cents: 200, word: "1.999"))
+    XCTAssertFalse(TransactionQueryEngine.matchesAmount(cents: 1000, word: "10.00x"))
+    // Parser parity: grouping validates like the amount fields do.
+    XCTAssertEqual(Money.parseCents("1.234,56", locale: de), 123_456)
+    XCTAssertEqual(Money.parseCents("1,234.56", locale: us), 123_456)
+    XCTAssertNil(Money.parseCents("12,34", locale: us))
+  }
+
+  func testGermanLocaleQueryEndToEnd() {
+    // Engine-level EU run (indexed AND naive): "10,00" and "1.000" find the
+    // €10.00 row under de-DE; "1.000" is $1.00 (no hit) under en-US.
+    let de = Locale(identifier: "de_DE")
+    let us = Locale(identifier: "en_US")
+    let tx = BudgetTransaction(payee: "Café", amountCents: 1000)
+    let context = TransactionQueryContext(transactions: [tx])
+    var index = TransactionSearchIndex()
+    index.rebuild(transactions: [tx], payees: [])
+    for text in ["10,00", "1.000"] {
+      let q = TransactionQuery(text: text)
+      let naive = TransactionQueryEngine.run(query: q, context: context, locale: de)
+      XCTAssertEqual(naive.allItems.map(\.id), [tx.id], "de '\(text)' naive")
+      let indexed = TransactionQueryEngine.run(
+        query: q, context: context, index: index, locale: de)
+      XCTAssertEqual(indexed.allItems.map(\.id), [tx.id], "de '\(text)' indexed")
+    }
+    let usMiss = TransactionQueryEngine.run(
+      query: TransactionQuery(text: "1.000"), context: context, locale: us)
+    XCTAssertEqual(usMiss.totalCount, 0)
+  }
+
+  // MARK: - P1-4: recent-searches app key stability
+
+  func testRecentSearchesAppKeyStable() {
+    // The production key is pinned: renaming it orphans stored recents on
+    // every device, so either change needs a migration.
+    XCTAssertEqual(RecentSearches.appKey, "den.dollar.recentSearches")
+    XCTAssertEqual(RecentSearches().key, RecentSearches.appKey)
+  }
+
+  // MARK: - P2-1: malformed month keys fail closed
+
+  func testMalformedMonthKeyFailsClosed() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (month, foodID, _) = spendMonth()
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    await store.addTransaction(BudgetTransaction(
+      payee: "Shop", categoryID: foodID, amountCents: 100))
+    for key in ["not-a-month", "2026-13", "2026-1-1", "", "2026-00"] {
+      let result = await store.runQuery(TransactionQuery(dateRange: .month(key)))
+      XCTAssertEqual(result.totalCount, 0, "key '\(key)'")
+      XCTAssertEqual(result.exclusionReasons, [.dates], "key '\(key)'")
+    }
+    // Empty scope reports no reasons (the scope itself is empty).
+    let emptyTrash = await store.runQuery(TransactionQuery(
+      scope: .trash, dateRange: .month("bogus")))
+    XCTAssertEqual(emptyTrash.totalCount, 0)
+    XCTAssertEqual(emptyTrash.exclusionReasons, [])
+  }
+
+  // MARK: - P2-3: undo never puts a category on a split parent
+
+  func testUndoNeverPutsCategoryOnSplitParent() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (month, foodID, funID) = spendMonth()
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    let tx = BudgetTransaction(payee: "Split", categoryID: foodID, amountCents: 100)
+    await store.addTransaction(tx)
+    let undo = await store.bulkRecategorize(ids: [tx.id], categoryID: funID)
+    XCTAssertEqual(undo.appliedCount, 1)
+    // The row becomes a split AFTER the bulk edit; undo must not reattach
+    // the category to the split parent.
+    _ = await store.setTransactionSplits(id: tx.id, splits: [
+      TransactionSplit(categoryID: foodID, amountCents: 60),
+      TransactionSplit(categoryID: nil, amountCents: 40),
+    ])
+    _ = await store.applyBulkUndo(undo)
+    let row = await store.transactions.first(where: { $0.id == tx.id })!
+    XCTAssertTrue(row.isSplit)
+    XCTAssertNil(row.categoryID)
+  }
+
+  // MARK: - P2-5: oracle filters with hand-computed expectations
+
+  func testOracleMonthFilter() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (month, foodID, _) = spendMonth()
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    let calendar = Calendar(identifier: .gregorian)
+    let base = calendar.date(from: DateComponents(
+      timeZone: TimeZone(secondsFromGMT: 0), year: 2026, month: 12, day: 15,
+      hour: 12))!
+    let nov = BudgetTransaction(
+      date: calendar.date(byAdding: .month, value: -1, to: base)!,
+      payee: "Nov", categoryID: foodID, amountCents: 100)
+    let dec = BudgetTransaction(
+      date: base, payee: "Dec", categoryID: foodID, amountCents: 200)
+    let jan = BudgetTransaction(
+      date: calendar.date(byAdding: .month, value: 1, to: base)!,
+      payee: "Jan", categoryID: foodID, amountCents: 300)
+    for tx in [nov, dec, jan] { await store.addTransaction(tx) }
+    let result = await store.runQuery(TransactionQuery(dateRange: .month("2026-12")))
+    XCTAssertEqual(result.allItems.map(\.id), [dec.id])
+  }
+
+  func testOracleAmountRangeAdmitsNegativeTransferInLeg() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (month, foodID, _) = spendMonth()
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    let acct = await store.addAccount(kind: .cash, nickname: "Pocket", startingBalance: 10_000)!
+    let acct2 = await store.addAccount(kind: .cash, nickname: "Jar", startingBalance: 0)!
+    await store.addTransaction(BudgetTransaction(
+      payee: "Ord", categoryID: foodID, amountCents: 100, accountID: acct))
+    _ = await store.createTransfer(
+      from: acct, to: acct2, cents: 5000, date: Date(), payee: "Move")
+    let result = await store.runQuery(
+      TransactionQuery(amountRange: -6_000 ... -1))
+    XCTAssertEqual(result.totalCount, 1)
+    XCTAssertEqual(result.allItems.first?.amountCents, -5000)
+  }
+
+  func testOracleSplitChildCategoryWithUnassignedExcluded() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (month, foodID, funID) = spendMonth()
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    let mixed = BudgetTransaction(
+      payee: "Mixed", amountCents: 100, splits: [
+        TransactionSplit(categoryID: foodID, amountCents: 60),
+        TransactionSplit(categoryID: nil, amountCents: 40),
+      ])
+    await store.addTransaction(mixed)
+    let allNil = BudgetTransaction(
+      payee: "AllNil", amountCents: 100, splits: [
+        TransactionSplit(categoryID: nil, amountCents: 50),
+        TransactionSplit(categoryID: nil, amountCents: 50),
+      ])
+    await store.addTransaction(allNil)
+    await store.addTransaction(BudgetTransaction(
+      payee: "Unassigned", amountCents: 100))
+    // Child-category hit counts even with unassigned excluded; all-nil
+    // children and bare unassigned rows do not.
+    let result = await store.runQuery(TransactionQuery(
+      categoryIDs: [foodID], includeUnassigned: false))
+    XCTAssertEqual(result.allItems.map(\.id), [mixed.id])
+  }
+
+  func testOracleUnknownPayeeAndClearedPendingOnly() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (month, foodID, _) = spendMonth()
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    await store.addTransaction(BudgetTransaction(
+      payee: "Shop", categoryID: foodID, amountCents: 100))
+    // Unknown payee id matches nothing (nil and linked rows alike).
+    let unknown = await store.runQuery(TransactionQuery(payeeIDs: [UUID()]))
+    XCTAssertEqual(unknown.totalCount, 0)
+    // cleared × pendingOnly is empty by construction (pending means
+    // uncleared); the cleared dimension emptied the non-empty scope.
+    let clash = await store.runQuery(TransactionQuery(
+      cleared: .cleared, scope: .pendingOnly))
+    XCTAssertEqual(clash.totalCount, 0)
+    XCTAssertEqual(clash.exclusionReasons, [.cleared])
+  }
+
+  // MARK: - P2-6: chunk boundaries + spent round-trip with splits/transfers
+
+  func testBulkChunkBoundaries() async throws {
+    for n in [200, 201, 400] {
+      let dir = try makeTempDir()
+      defer { try? FileManager.default.removeItem(at: dir) }
+      let (month, foodID, _) = spendMonth()
+      let (store, _) = try await seedStore(dir: dir, month: month)
+      var ids: [UUID] = []
+      for i in 0..<n {
+        let tx = BudgetTransaction(
+          payee: "Bulk \(i)", categoryID: foodID, amountCents: 100 + i)
+        await store.addTransaction(tx)
+        ids.append(tx.id)
+      }
+      // Every row moves exactly once across the 200-cap chunks, and undo
+      // restores every row.
+      let undo = await store.bulkDelete(ids: ids)
+      XCTAssertEqual(undo.appliedCount, n, "n=\(n)")
+      let trashedCount = await store.trashedTransactions.count
+      XCTAssertEqual(trashedCount, n, "n=\(n)")
+      let restored = await store.applyBulkUndo(undo)
+      XCTAssertEqual(restored, n, "n=\(n)")
+      let aliveCount = await store.aliveTransactions.count
+      XCTAssertEqual(aliveCount, n, "n=\(n)")
+    }
+  }
+
+  func testBulkRecategorizeSpentRoundTripWithSplitsAndTransfers() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (month, foodID, funID) = spendMonth()
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    let acct = await store.addAccount(kind: .cash, nickname: "Pocket", startingBalance: 10_000)!
+    let acct2 = await store.addAccount(kind: .cash, nickname: "Jar", startingBalance: 0)!
+    let ord = BudgetTransaction(
+      payee: "Ord", categoryID: foodID, amountCents: 100, accountID: acct)
+    await store.addTransaction(ord)
+    let split = BudgetTransaction(payee: "Split", amountCents: 100, accountID: acct)
+    await store.addTransaction(split)
+    _ = await store.setTransactionSplits(id: split.id, splits: [
+      TransactionSplit(categoryID: foodID, amountCents: 60),
+      TransactionSplit(categoryID: funID, amountCents: 40),
+    ])
+    _ = await store.createTransfer(
+      from: acct, to: acct2, cents: 500, date: Date(), payee: "Move")
+    func spent(_ store: BudgetStore) async -> [Int] {
+      let cats = await store.month.groups.flatMap(\.categories)
+      return [cats.first(where: { $0.id == foodID })!.spent,
+        cats.first(where: { $0.id == funID })!.spent]
+    }
+    let before = await spent(store)
+    let ids = await store.transactions.map(\.id)
+    let undo = await store.bulkRecategorize(ids: ids, categoryID: funID)
+    // Only the ordinary row moves (splits fan out, transfers never spend).
+    XCTAssertEqual(undo.appliedCount, 1)
+    _ = await store.applyBulkUndo(undo)
+    let spentAfter = await spent(store)
+    XCTAssertEqual(spentAfter, before)
+    let splitRow = await store.transactions.first(where: { $0.id == split.id })!
+    XCTAssertTrue(splitRow.isSplit)
+    XCTAssertNil(splitRow.categoryID)
+  }
+
+  // MARK: - P2-7: merge-forwarding text search, sort, and reasons
+
+  func testMergeForwardingTextSortAndReasons() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (month, foodID, _) = spendMonth()
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    await store.addTransaction(BudgetTransaction(
+      payee: "Apple", categoryID: foodID, amountCents: 100))
+    await store.addTransaction(BudgetTransaction(
+      payee: "Mango", categoryID: foodID, amountCents: 200))
+    let appleID = await store.payees.first(where: { $0.name == "Apple" })!.id
+    let mangoID = await store.payees.first(where: { $0.name == "Mango" })!.id
+    await store.mergePayees(winnerID: mangoID, loserID: appleID)
+    // Text search finds both rows under the winner's spelling.
+    let textHit = await store.runQuery(TransactionQuery(text: "mango"))
+    XCTAssertEqual(textHit.totalCount, 2)
+    // Payee A–Z groups both rows under the single forwarded spelling.
+    let byPayee = await store.runQuery(TransactionQuery(
+      sort: .payeeAZ, groupBy: .payee))
+    XCTAssertEqual(byPayee.sections.map(\.title), ["Mango"])
+    XCTAssertEqual(byPayee.sections.first?.items.count, 2)
+    // The loser id matches nothing and reports the payee reason.
+    let loserOnly = await store.runQuery(TransactionQuery(payeeIDs: [appleID]))
+    XCTAssertEqual(loserOnly.totalCount, 0)
+    XCTAssertEqual(loserOnly.exclusionReasons, [.payees])
+  }
+
+  // MARK: - P2-8: empty id sets match nothing
+
+  func testEmptyIdSetsMatchNothing() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (month, foodID, _) = spendMonth()
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    let acct = await store.addAccount(kind: .cash, nickname: "Pocket", startingBalance: 10_000)!
+    await store.addTransaction(BudgetTransaction(
+      payee: "Shop", categoryID: foodID, amountCents: 100, accountID: acct))
+    // Controls: nil (unbounded) still matches everything alive — the
+    // ordinary row plus the account's opening-balance marker.
+    let control = await store.runQuery(TransactionQuery())
+    XCTAssertEqual(control.totalCount, 2)
+    let emptyAccounts = await store.runQuery(TransactionQuery(accountIDs: []))
+    XCTAssertEqual(emptyAccounts.totalCount, 0)
+    let emptyCatsUnassigned = await store.runQuery(TransactionQuery(
+      categoryIDs: [], includeUnassigned: true))
+    XCTAssertEqual(emptyCatsUnassigned.totalCount, 0)
+    let emptyCatsAssigned = await store.runQuery(TransactionQuery(
+      categoryIDs: [], includeUnassigned: false))
+    XCTAssertEqual(emptyCatsAssigned.totalCount, 0)
+    let emptyPayees = await store.runQuery(TransactionQuery(payeeIDs: []))
+    XCTAssertEqual(emptyPayees.totalCount, 0)
   }
 }

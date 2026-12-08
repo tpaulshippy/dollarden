@@ -6,6 +6,8 @@ public struct TransactionsView: View {
   @ObservedObject var store: BudgetStore
   @State private var showingAdd = false
   @State private var searchText = ""
+  @State private var debouncedSearch = ""
+  @State private var recents = RecentSearches()
   @State private var editingTransaction: BudgetTransaction?
   @State private var pendingOnly: Bool
 
@@ -13,43 +15,43 @@ public struct TransactionsView: View {
     self.store = store
     _pendingOnly = State(initialValue: pendingOnly)
     _searchText = State(initialValue: searchText)
+    _debouncedSearch = State(initialValue: searchText)
   }
 
   /// Register query (plan 09): the search field + All/Pending scope run
   /// through the shared query engine (day sections, per-day totals), so the
   /// list and the engine can never disagree. Unfiltered, this reproduces
-  /// the old linear scan exactly.
+  /// the old linear scan exactly. Runs on the debounced text (200ms after
+  /// the last keystroke) and skips exclusion reasons per keystroke — the
+  /// empty state re-queries with reasons only when it displays.
   private var searchResult: TransactionQueryResult {
     store.runQuery(
       TransactionQuery(
-        text: searchText,
-        scope: pendingOnly ? .pendingOnly : .alive))
+        text: debouncedSearch,
+        scope: pendingOnly ? .pendingOnly : .alive),
+      includeExclusionReasons: false)
   }
 
-  private var visibleTransactions: [BudgetTransaction] {
-    searchResult.allItems
-  }
-
-  private var days: [(date: Date, items: [BudgetTransaction])] {
-    let calendar = Calendar.current
-    let grouped = Dictionary(grouping: visibleTransactions) { tx in
-      calendar.startOfDay(for: tx.date)
-    }
-    return grouped
-      .map { (date: $0.key, items: $0.value.sorted(by: { $0.date > $1.date })) }
-      .sorted(by: { $0.date > $1.date })
+  private var noMatchReasons: [QueryExclusionReason] {
+    guard isSearching, searchResult.totalCount == 0 else { return [] }
+    return store.runQuery(
+      TransactionQuery(
+        text: debouncedSearch,
+        scope: pendingOnly ? .pendingOnly : .alive),
+      includeExclusionReasons: true
+    ).exclusionReasons
   }
 
   private var isSearching: Bool {
-    !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    !debouncedSearch.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
   }
 
   /// Empty-state detail (plan 09 phase 2): base copy plus the exclusion
   /// reason the engine reported (which filter emptied the scope).
   private var noMatchDetail: String {
     let base =
-      "No transactions match “\(searchText)” — payee, notes, and check numbers are searched."
-    let reasons = searchResult.exclusionReasons.map(\.copy)
+      "No transactions match “\(debouncedSearch)” — payee, imported name, notes, check numbers, and amounts are searched."
+    let reasons = noMatchReasons.map(\.copy)
     guard !reasons.isEmpty else { return base }
     return base + " " + reasons.joined(separator: " ")
   }
@@ -93,7 +95,7 @@ public struct TransactionsView: View {
             filterBar
             totalsStrip
             Group {
-              if days.isEmpty {
+              if searchResult.sections.isEmpty {
                 if isSearching {
                   VStack(spacing: 8) {
                     Image(systemName: "magnifyingglass")
@@ -127,9 +129,11 @@ public struct TransactionsView: View {
                 }
               } else {
                 List {
-              ForEach(days, id: \.date) { day in
-                Section(header: dayHeader(for: day)) {
-                  ForEach(day.items) { tx in
+              // Sections render straight from the engine result (already
+              // sorted + grouped + totaled) — never regrouped here.
+              ForEach(searchResult.sections, id: \.id) { section in
+                Section(header: sectionHeader(for: section)) {
+                  ForEach(section.items) { tx in
                     Button { editingTransaction = tx } label: {
                       HStack(spacing: 10) {
                         clearedMarker(for: tx)
@@ -193,7 +197,14 @@ public struct TransactionsView: View {
   }
       // Search stays attached at the top level (not on the List branch), so
       // the field remains editable on the "No matches" screen too.
-      .searchable(text: $searchText, prompt: "Payee, note, or check number")
+      // Committed text is recorded to per-device recents (plan 09 §6);
+      // the query itself runs debounced (200ms) so keystrokes stay cheap.
+      .searchable(text: $searchText, prompt: "Payee, note, check, or amount")
+      .onSubmit(of: .search) { recents.record(searchText) }
+      .task(id: searchText) {
+        try? await Task.sleep(for: .milliseconds(200))
+        if !Task.isCancelled { debouncedSearch = searchText }
+      }
       .navigationTitle("Track")
       .toolbar {
         ToolbarItem(placement: .primaryAction) {
@@ -264,21 +275,13 @@ public struct TransactionsView: View {
       .accessibilityHidden(true)
   }
 
-  private func dayHeader(for day: (date: Date, items: [BudgetTransaction])) -> some View {
-    let calendar = Calendar.current
-    let label: String
-    if calendar.isDateInToday(day.date) {
-      label = "Today"
-    } else if calendar.isDateInYesterday(day.date) {
-      label = "Yesterday"
-    } else {
-      label = day.date.formatted(.dateTime.weekday(.wide).month().day())
-    }
-    let total = day.items.reduce(0) { $0 + $1.amountCents }
-    return HStack {
-      Text(label)
+  /// Day-section header straight from the engine section (title + total
+  /// already computed by the query — the view never regroups or re-sorts).
+  private func sectionHeader(for section: TransactionSection) -> some View {
+    HStack {
+      Text(section.title)
       Spacer()
-      Text(Money.string(cents: total))
+      Text(Money.string(cents: section.totalCents))
         .monospacedDigit()
     }
   }

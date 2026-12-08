@@ -338,6 +338,14 @@ public final class BudgetStore: ObservableObject {
   private var cachedQueryLookupLedgerVersion: UInt64 = .max
   private var cachedQueryLookupValuesVersion: UInt64 = .max
 
+  /// Cached id→row map for the indexed query path (never rebuilt per
+  /// keystroke — only when the snapshot content moves, tracked via the
+  /// search-index + payee-ledger versions). Same sentinel rule: the first
+  /// query always builds.
+  private var cachedTxByID: [UUID: BudgetTransaction] = [:]
+  private var cachedTxByIDIndexVersion: UInt64 = .max
+  private var cachedTxByIDPayeeVersion: UInt64 = .max
+
   private func currentQueryLookup() -> TransactionQueryEngine.Lookup {
     if cachedQueryLookupLedgerVersion != payeeLedgerVersion
       || cachedQueryLookupValuesVersion != payeeValuesVersion
@@ -410,16 +418,33 @@ public final class BudgetStore: ObservableObject {
   /// Run a query against this month's snapshot (tombstone + merge-forwarding
   /// applied before filtering; index reused across keystrokes, rebuilt on
   /// snapshot apply).
+  ///
+  /// `includeExclusionReasons` gates the empty-state reason computation (up
+  /// to 8 extra scope scans): the list passes false per keystroke and
+  /// re-queries with true only when the result is empty and the empty state
+  /// displays. The id→row map for the indexed path is cached across
+  /// keystrokes and rebuilt only when the snapshot content moves.
   public func runQuery(
-    _ query: TransactionQuery, now: Date = Date(), calendar: Calendar = .current
+    _ query: TransactionQuery, now: Date = Date(), calendar: Calendar = .current,
+    includeExclusionReasons: Bool = true
   ) -> TransactionQueryResult {
     ensureSearchIndexFresh()
+    if cachedTxByIDIndexVersion != searchIndexVersion
+      || cachedTxByIDPayeeVersion != payeeLedgerVersion
+    {
+      cachedTxByID = Dictionary(
+        transactions.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+      cachedTxByIDIndexVersion = searchIndexVersion
+      cachedTxByIDPayeeVersion = payeeLedgerVersion
+    }
     let context = TransactionQueryContext(
       transactions: transactions, payees: payees, month: month,
       accounts: accounts, tombstones: tombstones, now: now, calendar: calendar)
     return TransactionQueryEngine.run(
       query: query, context: context, index: searchIndex,
-      indexVersion: searchIndexVersion, baseLookup: currentQueryLookup())
+      baseLookup: currentQueryLookup(),
+      includeExclusionReasons: includeExclusionReasons,
+      txByID: cachedTxByID)
   }
 
   // MARK: - Cleared lifecycle + trash (plan 02)
@@ -527,8 +552,8 @@ public final class BudgetStore: ObservableObject {
   /// Trash many (plan 08 phase 4 — the multi-select contract): skips unknown
   /// and already-trashed ids; transfer legs drag their partners (same
   /// atomicity as the singular path). Writes go out in 200-row chunks
-  /// (plan 09 bulk contract: one outbox batch + one snapshot write per
-  /// chunk). Returns how many rows moved.
+  /// (plan 09 bulk contract: one outbox batch per chunk, one snapshot write
+  /// for the whole call). Returns how many rows moved.
   @discardableResult
   public func trashTransactions(ids: [UUID]) -> Int {
     bulkTrashRestore(ids: ids, trash: true)
@@ -536,7 +561,8 @@ public final class BudgetStore: ObservableObject {
 
   /// Restore many (plan 08 phase 4): skips unknown, alive, and expunged ids;
   /// transfer legs restore their trashed partners. Chunked like the trash
-  /// path (200 rows per batch). Returns how many rows moved.
+  /// path (one outbox batch per 200-row chunk, one snapshot write total).
+  /// Returns how many rows moved.
   @discardableResult
   public func restoreTransactions(ids: [UUID]) -> Int {
     bulkTrashRestore(ids: ids, trash: false)
@@ -544,7 +570,7 @@ public final class BudgetStore: ObservableObject {
 
   /// Shared chunked trash/restore worker (plan 09 bulk contract): resolves
   /// transfer partners, then applies in 200-row chunks with one outbox batch
-  /// + one snapshot write per chunk.
+  /// per chunk and a single snapshot write for the whole call.
   @discardableResult
   private func bulkTrashRestore(ids: [UUID], trash: Bool) -> Int {
     var txs = transactions
@@ -597,15 +623,17 @@ public final class BudgetStore: ObservableObject {
   public static let bulkChunkSize = 200
 
   /// Bulk delete (trash) with undo. `BulkUndo.restoreIDs` holds exactly the
-  /// rows this call trashed, so undo restores nothing it shouldn't.
+  /// rows this call trashed — including transfer partners dragged in by the
+  /// trash path — so undo restores everything the call moved.
   @discardableResult
   public func bulkDelete(ids: [UUID]) -> BulkUndo {
-    let aliveBefore = ids.filter { id in
-      transactions.contains(where: { $0.id == id && $0.deletedAt == nil })
-    }
+    let aliveBefore = Set(transactions.filter { $0.deletedAt == nil }.map(\.id))
     let moved = trashTransactions(ids: ids)
     var undo = BulkUndo()
-    undo.restoreIDs = aliveBefore
+    // Diff the alive set (not the named ids): the trash path drags transfer
+    // partners, and undoing only the named rows would strand trashed halves.
+    undo.restoreIDs = Array(aliveBefore.subtracting(
+      transactions.filter { $0.deletedAt == nil }.map(\.id)))
     undo.appliedCount = moved
     return undo
   }
@@ -613,12 +641,13 @@ public final class BudgetStore: ObservableObject {
   /// Bulk restore with undo (inverse of `bulkDelete`).
   @discardableResult
   public func bulkRestore(ids: [UUID]) -> BulkUndo {
-    let trashedBefore = ids.filter { id in
-      transactions.contains(where: { $0.id == id && $0.deletedAt != nil })
-    }
+    let trashedBefore = Set(transactions.filter { $0.deletedAt != nil }.map(\.id))
     let moved = restoreTransactions(ids: ids)
     var undo = BulkUndo()
-    undo.trashIDs = trashedBefore
+    // Diff the trashed set (see `bulkDelete`): dragged partners restore
+    // alongside, so undo must re-trash everything the call moved.
+    undo.trashIDs = Array(trashedBefore.subtracting(
+      transactions.filter { $0.deletedAt != nil }.map(\.id)))
     undo.appliedCount = moved
     return undo
   }
@@ -729,8 +758,10 @@ public final class BudgetStore: ObservableObject {
     return undo
   }
 
-  /// Apply the inverse of one bulk edit as a single logical batch (chunked
-  /// writes internally). Returns how many rows were restored.
+  /// Apply the inverse of one bulk edit as chunked multi-batch writes (each
+  /// dimension walks its undo map in 200-row chunks with one outbox batch
+  /// per chunk; the snapshot persists once at the end). Returns how many
+  /// rows were restored.
   @discardableResult
   public func applyBulkUndo(_ undo: BulkUndo) -> Int {
     var restored = 0
@@ -740,8 +771,10 @@ public final class BudgetStore: ObservableObject {
     if !undo.trashIDs.isEmpty {
       restored += trashTransactions(ids: undo.trashIDs)
     }
-    // Local working copy (see `synthesizeMissingPayees`): one CoW copy
-    // total; the snapshot persists once, outbox batches stay chunked.
+    // Local working copy (see `synthesizeMissingPayees`): one CoW copy for
+    // the flag/category/account lanes; each lane persists the snapshot when
+    // it mutates rows (the restore/trash lanes above persist their own).
+    // Outbox writes stay chunked at 200 rows per batch throughout.
     var txs = transactions
     var touched = false
     if !undo.cleared.isEmpty {
@@ -772,6 +805,10 @@ public final class BudgetStore: ObservableObject {
           guard let idx = txs.firstIndex(where: { $0.id == id }),
             txs[idx].deletedAt == nil,
             !txs[idx].isOpeningBalance,
+            // Undo must never put a category on a split parent (recategorize
+            // skips them — the fan-out owns spend, and a parent category
+            // would double-count intent).
+            !txs[idx].isSplit,
             txs[idx].transferID == nil
           else { continue }
           let before = undo.categories[id] ?? nil
@@ -2933,8 +2970,9 @@ func moveAside(_ url: URL) {
 
 extension Array {
   /// Fixed-size slices (last slice may be short). Empty input → no slices.
-  /// Backs the plan-09 200-cap chunked bulk writes.
-  func chunked(into size: Int) -> [[Element]] {
+  /// Backs the plan-09 200-cap chunked bulk writes. File-local: the only
+  /// caller is `BudgetStore`.
+  fileprivate func chunked(into size: Int) -> [[Element]] {
     guard size > 0, !isEmpty else { return [] }
     return stride(from: 0, to: count, by: size).map {
       Array(self[$0..<Swift.min($0 + size, count)])

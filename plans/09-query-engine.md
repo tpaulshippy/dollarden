@@ -29,6 +29,9 @@ Facts verified against
   10k transactions on an iPhone 12 (no spinner, type-as-you-find).
 - Text matches payee display name, raw import name, notes, check number,
   and amount strings (`10`, `10.00`, `$10`) — case/diacritic-insensitive.
+  Check numbers match EXACTLY (`000123` and `123` are distinct, plan 01 §6
+  locked). Amount strings normalize through the shared cents parser
+  (plan 09 §6 locked), so `10,00` / `1.000` match €10.00 under de-DE.
 - Filters compose: accounts (multi), categories/groups (multi, incl.
   unassigned), payees (multi, incl. favorites shortcut), cleared
   (all/cleared/pending), date presets (this month, last 30/90d, custom

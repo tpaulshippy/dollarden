@@ -721,6 +721,130 @@ public enum MonthKey {
 }
 
 public enum Money {
+  /// Parse a dollars string ("4500.00") into integer cents.
+  ///
+  /// Locale-aware: the device decimal/grouping separators determine how input
+  /// is read, so amount fields must be prefilled with locale-aware text (see
+  /// `dollarsText`). Grouping separators must be correctly placed (`1,234`,
+  /// never `1,,234` or `12,34`); anything else — letters, trailing garbage
+  /// (`12abc`), exponents (`1e20`), extra separators — returns nil.
+  /// Fractional cents round to the nearest cent (`.plain`/half-up: `1.999` →
+  /// 200, `1.994` → 199). `Decimal`-based with a sane cap (`maxAmountCents`);
+  /// infinities/NaN and anything unparseable return nil.
+  ///
+  /// `signed` additionally accepts one leading `-` (or `+`). The magnitude
+  /// rules are unchanged; `-0` parses as `0`. Callers that must stay
+  /// non-negative keep the default. Currency symbols are never accepted
+  /// (`$12` is nil) — strip them before calling when searching.
+  public static func parseCents(_ text: String, signed: Bool = false, locale: Locale = .current) -> Int? {
+    guard let canonical = canonicalAmountString(text, signed: signed, locale: locale) else {
+      return nil
+    }
+    return centsFromCanonical(canonical)
+  }
+
+  /// Canonical decimal spelling (`-1000.50`, `.`-decimal, no grouping) for an
+  /// amount string, or nil when it is not a valid amount in `locale`. Shared
+  /// by `parseCents` and the query engine's amount-word normalization (plan
+  /// 09 §6 locked: amount-text match normalizes through this parser).
+  static func canonicalAmountString(_ text: String, signed: Bool, locale: Locale) -> String? {
+    var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !s.isEmpty else { return nil }
+    var negative = false
+    if signed {
+      if s.hasPrefix("-") {
+        negative = true
+        s = String(s.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+      } else if s.hasPrefix("+") {
+        s = String(s.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
+      }
+    }
+    var decimalSep = locale.decimalSeparator ?? "."
+    if decimalSep.isEmpty { decimalSep = "." }
+    let groupingSep = locale.groupingSeparator ?? ""
+    let hasGrouping = !groupingSep.isEmpty && groupingSep != decimalSep
+
+    // Space-like characters (regular space, NBSP, narrow NBSP, thin space) are
+    // grouping separators in some locales (e.g. fr-FR) and visual noise in
+    // others. Normalize them to the locale grouping separator when it is
+    // space-like so placement gets validated strictly; otherwise drop them.
+    let spaceVariants = [" ", "\u{00A0}", "\u{202F}", "\u{2009}"] // space, NBSP, narrow NBSP, thin space
+    let groupingIsSpace = hasGrouping && spaceVariants.contains(groupingSep)
+    for variant in spaceVariants
+    where variant != decimalSep && (!hasGrouping || variant != groupingSep) {
+      s = s.replacingOccurrences(of: variant, with: groupingIsSpace ? groupingSep : "")
+    }
+    guard !s.isEmpty else { return nil }
+
+    // Full-string validation: only ASCII digits plus the two locale separators.
+    // This rejects trailing garbage ("12abc"), exponents ("1e20"), signs
+    // ("-5"), and words ("inf", "nan") with no second pass needed.
+    var digitCount = 0
+    for ch in s {
+      if ch.isASCII && ch.isNumber {
+        digitCount += 1
+      } else {
+        let token = String(ch)
+        if token != decimalSep && (!hasGrouping || token != groupingSep) {
+          return nil
+        }
+      }
+    }
+    guard digitCount > 0 else { return nil }
+
+    // At most one decimal separator; the fraction is digits only (it may be
+    // empty, so a trailing separator reads as whole dollars).
+    let parts = s.components(separatedBy: decimalSep)
+    guard parts.count <= 2 else { return nil }
+    var intPart = parts[0]
+    let fracPart = parts.count == 2 ? parts[1] : ""
+    guard fracPart.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+
+    // Grouping separators must sit in valid thousands positions: 1–3 leading
+    // digits followed by groups of exactly 3.
+    if hasGrouping, intPart.contains(groupingSep) {
+      let groups = intPart.components(separatedBy: groupingSep)
+      guard groups.count >= 2,
+        let first = groups.first,
+        (1...3).contains(first.count),
+        first.allSatisfy({ $0.isASCII && $0.isNumber })
+      else { return nil }
+      for group in groups.dropFirst() {
+        guard group.count == 3, group.allSatisfy({ $0.isASCII && $0.isNumber }) else {
+          return nil
+        }
+      }
+      intPart = groups.joined()
+    }
+    guard intPart.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+
+    // Normalized form is now strictly digits with at most one "." — safe for
+    // Decimal(string:) with no residual locale dependence.
+    let normalized = "\(intPart.isEmpty ? "0" : intPart)\(parts.count == 2 ? ".\(fracPart)" : "")"
+    return negative ? "-\(normalized)" : normalized
+  }
+
+  /// Integer cents for a canonical amount string (see
+  /// `canonicalAmountString`). Rounding is half-up on fractional cents.
+  static func centsFromCanonical(_ canonical: String) -> Int? {
+    guard let decimal = Decimal(string: canonical), !decimal.isNaN else {
+      return nil
+    }
+    // Round fractional cents to the nearest cent instead of truncating
+    // (1.999 → 200, 1.994 → 199).
+    let scaled = decimal * 100
+    var rounded = Decimal()
+    var mutable = scaled
+    NSDecimalRound(&rounded, &mutable, 0, .plain)
+    let centsNumber = NSDecimalNumber(decimal: rounded)
+    if centsNumber == NSDecimalNumber.notANumber { return nil }
+    guard centsNumber.doubleValue.isFinite else { return nil }
+    let cents = centsNumber.int64Value
+    guard cents >= -Int64(maxAmountCents), cents <= Int64(maxAmountCents) else {
+      return nil
+    }
+    return Int(cents)
+  }
   private static let formatter: NumberFormatter = {
     let f = NumberFormatter()
     f.numberStyle = .currency
