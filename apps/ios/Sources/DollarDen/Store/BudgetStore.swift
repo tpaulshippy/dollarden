@@ -49,6 +49,8 @@ public final class BudgetStore: ObservableObject {
     self.tombstones = [:]
     self.expungedUnassignedCents = 0
     self.expectations = []
+    self.fundStates = []
+    self.fundAssignments = []
     load()
     loadPayeeLedger()
     loadAccountLedger()
@@ -1431,6 +1433,179 @@ public final class BudgetStore: ObservableObject {
     return true
   }
 
+  // MARK: - Funds + assignment map + balancer (plan 06)
+
+  /// Fund flag/target rows for this month (`id` = category id, 1:1;
+  /// tombstoned rows included).
+  @Published public private(set) var fundStates: [FundState] = []
+  /// Fund→account location rows (`id` = fund id, 1:1; tombstone = unassigned).
+  @Published public private(set) var fundAssignments: [FundAssignment] = []
+
+  /// Live funds with their categories: flagged, not deleted, category still
+  /// in the month. The balancer/worklist/Place UI working set.
+  public var liveFunds: [(category: BudgetCategory, state: FundState)] {
+    fundStates.compactMap { state in
+      guard state.isAlive, let category = findCategory(id: state.id) else { return nil }
+      return (category, state)
+    }
+  }
+
+  public func fundState(for categoryID: UUID) -> FundState? {
+    fundStates.first(where: { $0.id == categoryID })
+  }
+
+  /// Current Balance (plan 06 §3.1): the category leftover (`remaining`),
+  /// derived never stored. `nil` for unknown categories.
+  public func fundBalance(categoryID: UUID) -> Int? {
+    findCategory(id: categoryID)?.remaining
+  }
+
+  /// The live account a fund is assigned to: a live mapping to a
+  /// non-tombstoned account. Dangling mappings (deleted account, tombstoned
+  /// row) read as unassigned — the fund falls back to the worklist, so
+  /// every fund is counted 0× or 1×, never stranded.
+  public func assignedAccountID(for fundID: UUID) -> UUID? {
+    guard
+      let mapping = fundAssignments.first(where: { $0.id == fundID && !$0.tombstone }),
+      accounts.contains(where: { $0.id == mapping.accountID && !$0.tombstone })
+    else { return nil }
+    return mapping.accountID
+  }
+
+  /// Step-1 worklist (plan 06 §2.5): live funds with no live mapping.
+  public var unassignedFunds: [(category: BudgetCategory, state: FundState)] {
+    liveFunds.filter { assignedAccountID(for: $0.state.id) == nil }
+  }
+
+  /// Placed balance (plan 06 §3.3): Σ fund balances mapped to the account.
+  public func assignedBalance(accountID: UUID) -> Int {
+    liveFunds
+      .filter { assignedAccountID(for: $0.state.id) == accountID }
+      .reduce(0) { $0 + $1.category.remaining }
+  }
+
+  /// Balancer difference (plan 06 §2.5): `balance − assigned`. `nil` for
+  /// unknown/deleted accounts. Positive = the account holds more than the
+  /// assigned funds (room); negative = funds over-assigned.
+  public func difference(accountID: UUID) -> Int? {
+    guard let balance = currentBalance(accountID: accountID) else { return nil }
+    return balance - assignedBalance(accountID: accountID)
+  }
+
+  /// Accounts with balancer cards: open accounts plus closed ones still
+  /// holding assigned funds.
+  public var balancerAccounts: [Account] {
+    accounts.filter { account in
+      guard !account.tombstone else { return false }
+      if account.closedAt == nil { return true }
+      return liveFunds.contains(where: { assignedAccountID(for: $0.state.id) == account.id })
+    }
+  }
+
+  /// Flag/unflag a budget item as a fund (plan 06 phase 1). Creates or
+  /// updates the row (`id` = category id); re-flagging revives a tombstoned
+  /// row. Unknown categories and negative targets are a no-op. Flagging
+  /// forces the category's carryover marker on (leftover carries
+  /// month-to-month); unflagging flips only the flag — target/due/favorite
+  /// stay as history, and the marker stays.
+  public func setFundState(
+    categoryID: UUID, isFund: Bool, targetAmount: Int? = nil,
+    dueDate: Date? = nil, isFavorite: Bool = false
+  ) {
+    guard findCategory(id: categoryID) != nil else { return }
+    if let targetAmount, targetAmount < 0 { return }
+    let clock = Date()
+    if let idx = fundStates.firstIndex(where: { $0.id == categoryID }) {
+      let cur = fundStates[idx]
+      if isFund {
+        guard
+          !cur.isFund || cur.targetAmount != targetAmount
+            || cur.dueDate != dueDate || cur.isFavorite != isFavorite || cur.tombstone
+        else { return }
+        fundStates[idx].isFund = true
+        fundStates[idx].targetAmount = targetAmount
+        fundStates[idx].dueDate = dueDate
+        fundStates[idx].isFavorite = isFavorite
+        fundStates[idx].tombstone = false
+      } else {
+        // Unmake: flag off only (history preserved by construction).
+        guard cur.isFund || cur.tombstone else { return }
+        fundStates[idx].isFund = false
+        fundStates[idx].tombstone = false
+      }
+      fundStates[idx].updatedAt = max(clock, cur.updatedAt.addingTimeInterval(0.001))
+    } else {
+      guard isFund else { return }
+      fundStates.append(FundState(
+        id: categoryID, isFund: true, targetAmount: targetAmount,
+        dueDate: dueDate, isFavorite: isFavorite, updatedAt: clock))
+    }
+    if isFund {
+      mutateCategory(id: categoryID) { $0.carryover = true }
+    }
+    outbox.append(.fund(fundStates.first(where: { $0.id == categoryID })!), monthKey: month.monthKey)
+    persistSnapshot()
+  }
+
+  /// Save one account's fund set atomically (plan 06 phase 2 — the Assign
+  /// Funds sheet contract): the EXACT `fundIDs` set (intersected with live
+  /// funds) becomes assigned here; funds previously here but now missing
+  /// unassign. One outbox batch + one snapshot write no matter the count.
+  /// Unknown/closed/deleted accounts are a no-op. Returns whether anything
+  /// changed.
+  @discardableResult
+  public func setAssignedFunds(accountID: UUID, fundIDs: [UUID]) -> Bool {
+    guard accounts.contains(where: {
+      $0.id == accountID && !$0.tombstone && $0.closedAt == nil
+    }) else { return false }
+    let liveIDs = Set(liveFunds.map(\.state.id))
+    let wanted = Set(fundIDs).intersection(liveIDs)
+    let here = Set(fundAssignments.filter {
+      $0.accountID == accountID && !$0.tombstone
+    }.map(\.id))
+    // Re-pointing a fund mapped elsewhere moves it (1:1 — one owner).
+    var changed: [FundAssignment] = []
+    let clock = Date()
+    for id in wanted where !here.contains(id) {
+      if let idx = fundAssignments.firstIndex(where: { $0.id == id }) {
+        fundAssignments[idx].accountID = accountID
+        fundAssignments[idx].tombstone = false
+        fundAssignments[idx].updatedAt = max(
+          clock, fundAssignments[idx].updatedAt.addingTimeInterval(0.001))
+      } else {
+        fundAssignments.append(FundAssignment(id: id, accountID: accountID, updatedAt: clock))
+      }
+      changed.append(fundAssignments.first(where: { $0.id == id })!)
+    }
+    for id in here where !wanted.contains(id) {
+      if let idx = fundAssignments.firstIndex(where: { $0.id == id }) {
+        fundAssignments[idx].tombstone = true
+        fundAssignments[idx].updatedAt = max(
+          clock, fundAssignments[idx].updatedAt.addingTimeInterval(0.001))
+        changed.append(fundAssignments[idx])
+      }
+    }
+    guard !changed.isEmpty else { return false }
+    outbox.append(
+      contentsOf: changed.map { (.fundAssignment($0), month.monthKey) })
+    persistSnapshot()
+    return true
+  }
+
+  /// Unassign one fund (back to the worklist). Unknown ids and already
+  /// unassigned funds are a no-op. Returns whether anything changed.
+  @discardableResult
+  public func unassignFund(_ fundID: UUID) -> Bool {
+    guard let idx = fundAssignments.firstIndex(where: { $0.id == fundID && !$0.tombstone })
+    else { return false }
+    fundAssignments[idx].tombstone = true
+    fundAssignments[idx].updatedAt = max(
+      Date(), fundAssignments[idx].updatedAt.addingTimeInterval(0.001))
+    outbox.append(.fundAssignment(fundAssignments[idx]), monthKey: month.monthKey)
+    persistSnapshot()
+    return true
+  }
+
   // MARK: - Remote apply (v2 blind sync: no outbox append)
 
   /// Apply a change received from the blind relay WITHOUT re-enqueueing it
@@ -1598,6 +1773,27 @@ public final class BudgetStore: ObservableObject {
       }
       reconcileDerivedIncome()
       return true
+    case .fund(let row):
+      // Month-scoped LWW upsert (plan 06 §3.4): ties keep the stored row;
+      // the tombstone rides in-row. Dangling rows (category gone from this
+      // month file) store harmlessly — derived views skip them.
+      if let idx = fundStates.firstIndex(where: { $0.id == row.id }) {
+        guard row.updatedAt > fundStates[idx].updatedAt else { return false }
+        fundStates[idx] = row
+      } else {
+        fundStates.append(row)
+      }
+      return true
+    case .fundAssignment(let row):
+      // Same LWW contract; the 1:1 invariant is structural (`id` = fund id,
+      // so a fund can only ever name one account per winning row).
+      if let idx = fundAssignments.firstIndex(where: { $0.id == row.id }) {
+        guard row.updatedAt > fundAssignments[idx].updatedAt else { return false }
+        fundAssignments[idx] = row
+      } else {
+        fundAssignments.append(row)
+      }
+      return true
     }
   }
 
@@ -1617,7 +1813,8 @@ public final class BudgetStore: ObservableObject {
       Snapshot(
         month: month, transactions: transactions, tombstones: tombstones,
         expungedUnassignedCents: expungedUnassignedCents,
-        expectations: expectations))
+        expectations: expectations, fundStates: fundStates,
+        fundAssignments: fundAssignments))
     try data.write(to: fileURL, options: .atomic)
   }
 
@@ -1630,21 +1827,29 @@ public final class BudgetStore: ObservableObject {
     var expungedUnassignedCents: Int
     /// Added in plan 05; missing in older files → [] (migration synthesizes).
     var expectations: [IncomeExpectation]
+    /// Added in plan 06; missing in older files → [] (absence = not a fund).
+    var fundStates: [FundState]
+    /// Added in plan 06; missing in older files → [] (all funds unassigned).
+    var fundAssignments: [FundAssignment]
 
     init(
       month: BudgetMonth, transactions: [BudgetTransaction],
       tombstones: [UUID: Date] = [:], expungedUnassignedCents: Int = 0,
-      expectations: [IncomeExpectation] = []
+      expectations: [IncomeExpectation] = [],
+      fundStates: [FundState] = [], fundAssignments: [FundAssignment] = []
     ) {
       self.month = month
       self.transactions = transactions
       self.tombstones = tombstones
       self.expungedUnassignedCents = expungedUnassignedCents
       self.expectations = expectations
+      self.fundStates = fundStates
+      self.fundAssignments = fundAssignments
     }
 
     private enum CodingKeys: String, CodingKey {
-      case month, transactions, tombstones, expungedUnassignedCents, expectations
+      case month, transactions, tombstones, expungedUnassignedCents, expectations,
+        fundStates, fundAssignments
     }
 
     init(from decoder: Decoder) throws {
@@ -1656,6 +1861,10 @@ public final class BudgetStore: ObservableObject {
         try c.decodeIfPresent(Int.self, forKey: .expungedUnassignedCents) ?? 0
       expectations =
         try c.decodeIfPresent([IncomeExpectation].self, forKey: .expectations) ?? []
+      fundStates =
+        try c.decodeIfPresent([FundState].self, forKey: .fundStates) ?? []
+      fundAssignments =
+        try c.decodeIfPresent([FundAssignment].self, forKey: .fundAssignments) ?? []
     }
   }
 
@@ -1676,6 +1885,8 @@ public final class BudgetStore: ObservableObject {
       tombstones = snapshot.tombstones
       expungedUnassignedCents = snapshot.expungedUnassignedCents
       expectations = snapshot.expectations
+      fundStates = snapshot.fundStates
+      fundAssignments = snapshot.fundAssignments
     } catch {
       // Preserve the corrupt file for forensics; the next successful save
       // replaces only the live file, never the `.corrupt-*` copy.
@@ -1718,12 +1929,18 @@ public enum SyncEntity {
   public static let account = "account"
   /// Planned-income rows (plan 05). Month-scoped like transactions.
   public static let incomeExpectation = "income-expectation"
+  /// Fund flag/target rows (plan 06). Month-scoped like transactions.
+  public static let fund = "fund"
+  /// Fund→account map rows (plan 06). Month-scoped like transactions.
+  public static let fundAssignment = "fund-assignment"
 
-  /// Month-scoped entities (plan 07 + plan 05): default to the current-month
-  /// store routing (and the off-month deferred queue) with no registration
-  /// needed. Household entities route only through registered appliers.
+  /// Month-scoped entities (plan 07 + plan 05 + plan 06): default to the
+  /// current-month store routing (and the off-month deferred queue) with no
+  /// registration needed. Household entities route only through registered
+  /// appliers.
   public static func isMonthScoped(_ entity: String) -> Bool {
     entity == transaction || entity == budget || entity == incomeExpectation
+      || entity == fund || entity == fundAssignment
   }
   /// Legacy marker: v1 payloads predate entities, so the engine derives the
   /// entity from the change instead (see `entity(for:)`).
@@ -1743,6 +1960,10 @@ public enum SyncEntity {
       return account
     case .incomeExpectation:
       return incomeExpectation
+    case .fund:
+      return fund
+    case .fundAssignment:
+      return fundAssignment
     }
   }
 }
@@ -1894,6 +2115,16 @@ public enum OutboxChange: Codable, Equatable {
   /// field edits on this same envelope; the tombstone rides in-row, LWW on
   /// the row's `updatedAt`. Month-scoped (monthKey = owning month).
   case incomeExpectation(IncomeExpectation)
+  /// Fund flag/target row upsert (plan 06): flag/target/due/favorite edits
+  /// are field edits on this same envelope; the tombstone rides in-row, LWW
+  /// on the row's `updatedAt`. Month-scoped.
+  case fund(FundState)
+  /// Fund→account map row upsert (plan 06): assign/reassign/unassign are
+  /// field edits on this same envelope (unassign = tombstoned row), LWW on
+  /// the row's `updatedAt`. Month-scoped. (Single cases rather than the
+  /// plan's `setFundState / assignFund / unassignFund` trio — same pattern
+  /// as 03/04/05: fewer envelopes, same semantics.)
+  case fundAssignment(FundAssignment)
 }
 
 /// V1 outbox file shape (pre-plan-07): month scope + change + optional stable

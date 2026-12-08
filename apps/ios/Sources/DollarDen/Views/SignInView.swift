@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Dollar Den sign-in: wordmark, "Every dollar has a job" subtitle,
+/// Dollar Den sign-in: wordmark, "Tuck every dollar into its den" subtitle,
 /// server context, credentials, and a clear error state.
 /// All semantic colors — safe in light and dark mode.
 public struct SignInView: View {
@@ -20,7 +20,7 @@ public struct SignInView: View {
           VStack(spacing: 6) {
             Text("Dollar Den")
               .font(.largeTitle.bold())
-            Text("Every dollar has a job.")
+            Text("Tuck every dollar into its den.")
               .font(.subheadline)
               .foregroundStyle(.secondary)
           }

@@ -1,4 +1,4 @@
-# 06 — Funds + Assign Funds + Account Balancer
+# 06 — Funds + Place Funds + Account Balancer
 
 Fills data-model gap 6: Actual records assignment *amounts* but not
 assignment *intent*, and never answers whether bank balances back the
@@ -40,17 +40,17 @@ Facts verified against
    expenses; leftover carries month-to-month. Canonical example: a bill due
    in three months, plan $100/mo, have $300 by then. CTA to make the item
    a fund.
-3. **Fund Details**: `Current Balance` (total in the fund now) + `Target
+3. **Fund Details**: `Current Balance` (total in the fund now) + `Goal
    Amount` (total to save), an explainer link, and `Save`.
-4. **Assign Funds to** (account header with balance): multi-select
+4. **Place funds in** (account header with balance): multi-select
    checkboxes + `Select All` over the fund list. `Save` disabled until ≥1
    selected.
-5. **Account Balancer**: step banner `N funds left to assign` (“each fund
-   should represent real money saved in bank accounts — assign each fund
-   to the account where it’s located!”, naming the unassigned funds).
-   Per-account card with `Difference` (`account.balance − assigned funds`,
-   with copy for over- vs under-assignment), `Total Funds Balance`
-   breakdown with per-fund rows, and an `Assign Funds` link back to (4).
+5. **Account Balancer**: step banner `N funds still need a home` (“funds
+   work best when each one lives in a real account — pick where this
+   money actually sits”, naming the unassigned funds).
+   Per-account card with `Difference` (`account.balance − placed funds`,
+   with copy for over- vs under-placement), `Total Funds Balance`
+   breakdown with per-fund rows, and a `Place funds` link back to (4).
 
 Equivalence rule the balancer enforces, per account:
 
@@ -79,10 +79,10 @@ public struct FundState: Codable, Equatable, Identifiable {
 ```
 
 - `Current Balance` is derived (category leftover incl. rollover), never
-  stored. `Target Amount` is the only new money value; it maps to upstream
+  stored. `Goal Amount` is the only new money value; it maps to upstream
   `goal_def` semantics when projecting down for the web client.
 - Making an item a fund sets `isFund = true` (+ optional target/due date);
-  unmaking keeps history, hides it from Assign Funds. Carryover is forced on
+  unmaking keeps history, hides it from Place funds. Carryover is forced on
   while `isFund` (matches “leftover carries month-to-month”).
 - Schedule and Due Date rows ship in v1; Due Date starts as a plain date,
   schedule linkage follows the same machinery as plan 05.
@@ -115,10 +115,10 @@ assignedBalance[acct] = Σ fundBalance(f), f mapped to acct
 difference[acct]      = acct.balance − assignedBalance[acct]
 ```
 
-- Header banner = step `N funds left to assign` while `unassigned` non-empty,
+- Header banner = step `N funds still need a home` while `unassigned` non-empty,
   naming the funds.
 - Account card shows `Difference` with directional copy (account holds more
-  than assigned funds / funds over-assigned).
+  than its funds need / funds expect more than the account holds).
 - `Total Funds Balance` breakdown lists assigned funds with per-row actions
   (unassign / jump to fund).
 - `Difference == 0` everywhere + empty worklist = balanced (success state to
@@ -150,7 +150,7 @@ difference[acct]      = acct.balance − assignedBalance[acct]
 1. Fund attributes: `FundState` model, Fund explainer + Fund Details sheets,
    force-carryover while flagged, unit tests (flag/target/due-date,
    legacy-month default `isFund = false`).
-2. Assignment map: `FundAssignment` store, Assign Funds multi-select
+2. Assignment map: `FundAssignment` store, Place Funds multi-select
    (Select All, per-account header, disabled-Save-until-selection),
    unassign flow, unit tests (1:1 invariant, atomic save, tombstone → worklist).
 3. Balancer: per-account Difference cards, unassigned worklist banner naming

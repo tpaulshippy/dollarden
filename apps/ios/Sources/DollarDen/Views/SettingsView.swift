@@ -396,6 +396,7 @@ private struct AccountDetailSheet: View {
   @Environment(\.dismiss) private var dismiss
   @State private var receivingID: UUID?
   @State private var confirmingDelete = false
+  @State private var showingAssign = false
 
   private var account: Account? {
     store.accounts.first(where: { $0.id == accountID })
@@ -412,6 +413,14 @@ private struct AccountDetailSheet: View {
             Text(account.closedAt == nil ? "Open" : "Closed")
               .font(.footnote)
               .foregroundStyle(.secondary)
+          }
+          if account.closedAt == nil, !store.liveFunds.isEmpty {
+            Section("Funds") {
+              Button { showingAssign = true } label: {
+                Label("Place funds", systemImage: "tray.and.arrow.down")
+              }
+              .accessibilityHint("Choose which funds live in this account")
+            }
           }
           if account.closedAt == nil {
             Section("Close account") {
@@ -456,6 +465,9 @@ private struct AccountDetailSheet: View {
         }
       }
       .navigationTitle(account?.nickname ?? "Account")
+      .sheet(isPresented: $showingAssign) {
+        AssignFundsSheet(store: store, accountID: accountID)
+      }
       .confirmationDialog(
         "Delete this account?",
         isPresented: $confirmingDelete,

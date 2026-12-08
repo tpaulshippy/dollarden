@@ -30,10 +30,10 @@ create; close-transfers-balance + reopenable; delete separate) and
   (filterable to the account via 09), edit nickname/institution, close
   (requires zero balance or a receiving-account transfer), reopen, delete
   (explicit, zero-balance only).
-- Balancer: `N funds left to assign` banner naming unassigned funds;
-  per-account Difference card (`balance − assigned funds` with
+- Balancer: `N funds still need a home` banner naming unassigned funds;
+  per-account Difference card (`balance − placed funds` with
   over/under copy), Total Funds Balance breakdown with per-fund unassign
-  and jump-to-fund; Assign Funds multi-select (checkboxes + Select All
+  and jump-to-fund; Place funds multi-select (checkboxes + Select All
   over fund list under the account header, Save disabled until ≥1
   selected); balanced success state when every difference is zero and the
   worklist is empty.
@@ -69,7 +69,7 @@ derived selectors, mutations call 04/06 store methods.
    derived balances, empty state with coaching + CTA.
 2. Detail + close/reopen/delete: recent transactions, edit flows,
    close-with-transfer, explicit delete, closed section.
-3. Balancer: worklist banner, difference cards, breakdown, Assign Funds
+3. Balancer: worklist banner, difference cards, breakdown, Place funds
    multi-select, balanced success state.
 4. Polish: groups + off-budget scoping (follow-up in 04), VoiceOver,
    snapshot matrix (empty, one account, many, unbalanced, balanced).
