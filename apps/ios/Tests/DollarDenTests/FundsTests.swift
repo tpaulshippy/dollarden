@@ -551,7 +551,7 @@ final class FundsTests: XCTestCase {
       hash: hash, householdId: hid, kid: kid)
     let applied = try await engine.applyRemoteEnvelopes(
       [env], hash: hash, householdId: hid, store: store)
-    XCTAssertEqual(applied, 1)
+    XCTAssertEqual(applied, 0, "off-month flags stage with zero activity toward the routing store (P2-1)")
     let v17 = await store.liveFunds
     XCTAssertTrue(v17.isEmpty)
     let queued = try await MainActor.run {

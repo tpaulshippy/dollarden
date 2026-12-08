@@ -480,7 +480,7 @@ final class IncomeTests: XCTestCase {
       hash: hash, householdId: hid, kid: kid)
     let applied = try await engine.applyRemoteEnvelopes(
       [env], hash: hash, householdId: hid, store: store)
-    XCTAssertEqual(applied, 1)
+    XCTAssertEqual(applied, 0, "off-month rows stage with zero activity toward the routing store (P2-1)")
     let live = await store.liveExpectations
     XCTAssertTrue(live.isEmpty, "off-month rows defer, never apply to the open month")
     let queued = try await MainActor.run {

@@ -286,6 +286,7 @@ final class EntitySyncTests: XCTestCase {
     await MainActor.run {
       engine.registerEntityApplier("mystery") { items in
         received.append(items)
+        return items.count
       }
     }
     let second = try await sealPayload(
@@ -330,7 +331,10 @@ final class EntitySyncTests: XCTestCase {
 
     var intercepted = false
     await MainActor.run {
-      engine.registerEntityApplier(SyncEntity.budget) { _ in intercepted = true }
+      engine.registerEntityApplier(SyncEntity.budget) { _ in
+        intercepted = true
+        return 1
+      }
     }
     let sealed = try await engine.sealPendingEnvelopes(hash: hash, householdId: hid, kid: kid)
     _ = try await engine.applyRemoteEnvelopes(
@@ -380,7 +384,7 @@ final class EntitySyncTests: XCTestCase {
       hash: hash, householdId: hid, kid: kid)
     let appliedStale = try await engine.applyRemoteEnvelopes(
       [stale], hash: hash, householdId: hid, store: store)
-    XCTAssertEqual(appliedStale, 1, "envelope processed (version recorded)")
+    XCTAssertEqual(appliedStale, 0, "version recorded for dedupe, but no row wins (tombstone holds)")
     let txs2 = await store.transactions
     XCTAssertTrue(txs2.isEmpty, "tombstone suppresses the stale live version")
   }
@@ -428,7 +432,7 @@ final class EntitySyncTests: XCTestCase {
       hash: hash, householdId: hid, kid: kid)
     let applied = try await engine.applyRemoteEnvelopes(
       [first, second], hash: hash, householdId: hid, store: store)
-    XCTAssertEqual(applied, 2, "both envelopes are version-new")
+    XCTAssertEqual(applied, 1, "first wins the row; the duplicate tie-skips (still versioned, never double-counts spent)")
     let txs = await store.transactions
     XCTAssertEqual(txs.count, 1, "LWW tie skips the duplicate row")
     let spent = await store.month.groups.flatMap(\.categories).first?.spent
@@ -462,7 +466,7 @@ final class EntitySyncTests: XCTestCase {
       hash: hash, householdId: hid, kid: kid)
     let applied = try await engine.applyRemoteEnvelopes(
       [tomb], hash: hash, householdId: hid, store: store)
-    XCTAssertEqual(applied, 1)
+    XCTAssertEqual(applied, 0, "off-month tombstones stage (versioned) with zero activity toward the routing store (P2-1)")
     let queued = try await MainActor.run {
       try engine.loadDeferredPayloads(monthKey: "2026-11", directory: dir)
     }
@@ -540,6 +544,7 @@ final class EntitySyncTests: XCTestCase {
     await MainActor.run {
       engine.registerEntityApplier(SyncEntity.transaction) { items in
         received.append(items)
+        return items.count
       }
     }
     let store11 = await BudgetStore(monthKey: "2026-11", directory: dir, outbox: outbox)

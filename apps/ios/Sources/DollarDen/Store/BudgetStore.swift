@@ -1484,42 +1484,54 @@ public final class BudgetStore: ObservableObject {
   /// every row, then persist the ledger ONCE. Idempotent under full
   /// re-application (ties skip), satisfying the engine's at-least-once
   /// contract. Month scope is ignored — payees are household-shared.
-  public func applyPayeeBatch(_ items: [(monthKey: String?, change: OutboxChange)]) throws {
-    var mutated = false
+  /// Returns the number of newly-applied envelopes.
+  @discardableResult
+  public func applyPayeeBatch(_ items: [(monthKey: String?, change: OutboxChange)]) throws -> Int {
+    var applied = 0
     for (_, change) in items {
       if case .payee(let row) = change {
-        mutated = applyPayeeInMemory(row) || mutated
+        if applyPayeeInMemory(row) { applied += 1 }
       }
     }
-    guard mutated else { return }
+    guard applied > 0 else { return 0 }
     try savePayeeLedgerThrowing()
+    return applied
   }
 
   /// Household batch applier for `entity: "payee-alias"`. Same contract as
   /// `applyPayeeBatch`.
-  public func applyPayeeAliasBatch(_ items: [(monthKey: String?, change: OutboxChange)]) throws {
-    var mutated = false
+  @discardableResult
+  public func applyPayeeAliasBatch(_ items: [(monthKey: String?, change: OutboxChange)]) throws -> Int {
+    var applied = 0
     for (_, change) in items {
       if case .payeeAlias(let row) = change {
-        mutated = applyPayeeAliasInMemory(row) || mutated
+        if applyPayeeAliasInMemory(row) { applied += 1 }
       }
     }
-    guard mutated else { return }
+    guard applied > 0 else { return 0 }
     try savePayeeLedgerThrowing()
+    return applied
   }
 
   /// Registry appliers for this store (plan 07 §3 + plan 03 §4.3). The app
   /// root calls this whenever it builds a fresh engine/store pair so household
   /// entities dispatch to the CURRENT store (never a stale rebuild).
+  /// Weak captures: the engine outlives single-month stores under a
+  /// coordinator, so a strong capture would retain a stale snapshot and let
+  /// last-registration-wins diverge household ledgers (plan 10 P1-3 — the
+  /// coordinator re-registers its fan-out appliers after every store call).
   public func registerSyncEntities(on engine: SyncEngine) {
-    engine.registerEntityApplier(SyncEntity.payee) { [self] items in
-      try self.applyPayeeBatch(items)
+    engine.registerEntityApplier(SyncEntity.payee) { [weak self] items in
+      guard let self else { return 0 }
+      return try self.applyPayeeBatch(items)
     }
-    engine.registerEntityApplier(SyncEntity.payeeAlias) { [self] items in
-      try self.applyPayeeAliasBatch(items)
+    engine.registerEntityApplier(SyncEntity.payeeAlias) { [weak self] items in
+      guard let self else { return 0 }
+      return try self.applyPayeeAliasBatch(items)
     }
-    engine.registerEntityApplier(SyncEntity.account) { [self] items in
-      try self.applyAccountBatch(items)
+    engine.registerEntityApplier(SyncEntity.account) { [weak self] items in
+      guard let self else { return 0 }
+      return try self.applyAccountBatch(items)
     }
   }
 
@@ -1818,15 +1830,18 @@ public final class BudgetStore: ObservableObject {
   /// Household batch applier for `entity: "account"` (plan 04 §4.2). Same
   /// contract as the payee appliers: LWW-upsert, single ledger write,
   /// idempotent under full re-application. Month scope is ignored.
-  public func applyAccountBatch(_ items: [(monthKey: String?, change: OutboxChange)]) throws {
-    var mutated = false
+  /// Returns the number of newly-applied envelopes.
+  @discardableResult
+  public func applyAccountBatch(_ items: [(monthKey: String?, change: OutboxChange)]) throws -> Int {
+    var applied = 0
     for (_, change) in items {
       if case .account(let row) = change {
-        mutated = applyAccountInMemory(row) || mutated
+        if applyAccountInMemory(row) { applied += 1 }
       }
     }
-    guard mutated else { return }
+    guard applied > 0 else { return 0 }
     try saveAccountLedgerThrowing()
+    return applied
   }
 
   // MARK: - Planned income (plan 05)
@@ -2362,9 +2377,12 @@ public final class BudgetStore: ObservableObject {
   /// month) mutate state; others are skipped. Throws on snapshot-write
   /// failure — the caller (engine) must then retain the envelopes and NOT
   /// advance its cursor/applied map, so the batch retries intact.
+  /// Returns the number of newly-applied envelopes (row-level LWW ties that
+  /// converge without mutating still count — the relay will not resend them).
+  @discardableResult
   public func applyRemoteBatch(
     _ batch: [(monthKey: String, change: OutboxChange)], monthKey: String
-  ) throws {
+  ) throws -> Int {
     // Force a uniquely-referenced buffer once: per-row appends/replaces
     // below must not trip copy-on-write per envelope (the snapshot buffer
     // is shared with the decoded snapshot), or a 500-envelope page pays
@@ -2372,15 +2390,16 @@ public final class BudgetStore: ObservableObject {
     // LWW existence check O(1) per envelope instead of a linear scan.
     transactions = Array(transactions)
     var hint: BatchIndex? = BatchIndex(transactions: transactions)
-    var mutated = false
+    var applied = 0
     for (scope, change) in batch {
       guard scope == monthKey else { continue }
       if applyOneInMemory(monthKey: scope, change: change, indexHint: &hint) {
-        mutated = true
+        applied += 1
       }
     }
-    guard mutated else { return }
+    guard applied > 0 else { return 0 }
     try persistSnapshotThrowing()
+    return applied
   }
 
   /// Id→index hint for batch applies (plan 09 perf): keeps the LWW
@@ -2577,11 +2596,17 @@ public final class BudgetStore: ObservableObject {
       // Month-scoped LWW upsert (plan 06 §3.4): ties keep the stored row;
       // the tombstone rides in-row. Dangling rows (category gone from this
       // month file) store harmlessly — derived views skip them.
+      // Flagging forces carryover (plan 06 phase 1): a winning live fund row
+      // flips the local category marker too, so remote-only flags still
+      // carry through rollover previews.
       if let idx = fundStates.firstIndex(where: { $0.id == row.id }) {
         guard row.updatedAt > fundStates[idx].updatedAt else { return false }
         fundStates[idx] = row
       } else {
         fundStates.append(row)
+      }
+      if row.isFund && !row.tombstone {
+        mutateCategory(id: row.id) { $0.carryover = true }
       }
       return true
     case .fundAssignment(let row):
@@ -2594,7 +2619,81 @@ public final class BudgetStore: ObservableObject {
         fundAssignments.append(row)
       }
       return true
+    case .month:
+      // Month descriptors apply at the coordinator (`MonthStore`), never
+      // the month store: a batch routed here ignores them (the engine only
+      // delivers `month` to the registered coordinator applier anyway).
+      return false
     }
+  }
+
+  // MARK: - Coordinator (plan 10)
+
+  /// Closed-month marker (plan 10): persisted in the snapshot, set by
+  /// `MonthStore` on open/close/reopen. Drives the locked badge; edit
+  /// rejection is enforced by the coordinator gateway (`MonthStore.edit`),
+  /// so the single-month layer keeps its existing behavior.
+  public private(set) var isClosed: Bool = false
+
+  func setClosedFlag(_ closed: Bool) {
+    guard isClosed != closed else { return }
+    isClosed = closed
+    persistSnapshot()
+  }
+
+  /// Replace month structure wholesale (rollover draft creation): groups
+  /// (ids preserved for merge-by-id convergence), planned income, zero
+  /// actuals handled by the caller (fresh spent). No persist — the caller
+  /// persists once at the end of draft creation (single snapshot write);
+  /// the caller enqueues sync envelopes.
+  func coordinatorReplaceStructure(groups: [CategoryGroup], plannedIncome: Int) {
+    month.groups = groups
+    month.plannedIncome = plannedIncome
+    expectations = []
+    fundStates = []
+    fundAssignments = []
+  }
+
+  /// Append month-scoped rows without envelopes (rollover cloning): the
+  /// caller enqueues the matching `income-expectation` writes. No persist —
+  /// see `coordinatorReplaceStructure`.
+  func coordinatorAppendExpectations(_ rows: [IncomeExpectation]) {
+    expectations.append(contentsOf: rows)
+    reconcileDerivedIncome()
+  }
+
+  /// Append fund flag rows without envelopes (rollover cloning): the caller
+  /// enqueues the matching `fund` writes. Assignments never clone
+  /// (locations are month-local). No persist — see above.
+  func coordinatorAppendFundStates(_ rows: [FundState]) {
+    fundStates.append(contentsOf: rows)
+  }
+
+  /// Materialize a legacy scalar as the draft's canonical expectation row
+  /// (P0-2 row-consistency): scalar-only sources carry no rows, so the draft
+  /// synthesizes the ONE canonical row (deterministic id per month) against
+  /// the draft's first income category when one exists. No-op when the
+  /// amount is non-positive, rows already exist, or the draft has no income
+  /// category (the scalar path stays — same as the source). Returns the new
+  /// row for envelope enqueue, or nil.
+  func coordinatorMaterializeScalarIncome(amount: Int) -> IncomeExpectation? {
+    guard amount > 0, expectations.isEmpty else { return nil }
+    guard let catID = month.groups.first(where: {
+      CategoryGroup.isIncomeGroupName($0.name)
+    })?.categories.first?.id else { return nil }
+    let row = IncomeExpectation(
+      id: DeterministicID.uuid(domain: "income-expectation", key: month.monthKey),
+      incomeCategoryID: catID, monthKey: month.monthKey, name: "Paycheck",
+      expectedAmount: amount, updatedAt: .distantPast)
+    expectations.append(row)
+    reconcileDerivedIncome()
+    return row
+  }
+
+  /// Persist for the coordinator (draft creation writes outside any single
+  /// mutation helper).
+  func saveSnapshotForCoordinator() {
+    persistSnapshot()
   }
 
   // MARK: - Persistence
@@ -2614,7 +2713,7 @@ public final class BudgetStore: ObservableObject {
         month: month, transactions: transactions, tombstones: tombstones,
         expungedUnassignedCents: expungedUnassignedCents,
         expectations: expectations, fundStates: fundStates,
-        fundAssignments: fundAssignments))
+        fundAssignments: fundAssignments, closed: isClosed))
     try data.write(to: fileURL, options: .atomic)
   }
 
@@ -2631,12 +2730,15 @@ public final class BudgetStore: ObservableObject {
     var fundStates: [FundState]
     /// Added in plan 06; missing in older files → [] (all funds unassigned).
     var fundAssignments: [FundAssignment]
+    /// Added in plan 10; missing in older files → false (open).
+    var closed: Bool
 
     init(
       month: BudgetMonth, transactions: [BudgetTransaction],
       tombstones: [UUID: Date] = [:], expungedUnassignedCents: Int = 0,
       expectations: [IncomeExpectation] = [],
-      fundStates: [FundState] = [], fundAssignments: [FundAssignment] = []
+      fundStates: [FundState] = [], fundAssignments: [FundAssignment] = [],
+      closed: Bool = false
     ) {
       self.month = month
       self.transactions = transactions
@@ -2645,11 +2747,12 @@ public final class BudgetStore: ObservableObject {
       self.expectations = expectations
       self.fundStates = fundStates
       self.fundAssignments = fundAssignments
+      self.closed = closed
     }
 
     private enum CodingKeys: String, CodingKey {
       case month, transactions, tombstones, expungedUnassignedCents, expectations,
-        fundStates, fundAssignments
+        fundStates, fundAssignments, closed
     }
 
     init(from decoder: Decoder) throws {
@@ -2665,6 +2768,7 @@ public final class BudgetStore: ObservableObject {
         try c.decodeIfPresent([FundState].self, forKey: .fundStates) ?? []
       fundAssignments =
         try c.decodeIfPresent([FundAssignment].self, forKey: .fundAssignments) ?? []
+      closed = try c.decodeIfPresent(Bool.self, forKey: .closed) ?? false
     }
   }
 
@@ -2687,6 +2791,7 @@ public final class BudgetStore: ObservableObject {
       expectations = snapshot.expectations
       fundStates = snapshot.fundStates
       fundAssignments = snapshot.fundAssignments
+      isClosed = snapshot.closed
     } catch {
       // Preserve the corrupt file for forensics; the next successful save
       // replaces only the live file, never the `.corrupt-*` copy.
@@ -2733,6 +2838,9 @@ public enum SyncEntity {
   public static let fund = "fund"
   /// Fund→account map rows (plan 06). Month-scoped like transactions.
   public static let fundAssignment = "fund-assignment"
+  /// Month descriptors (plan 10). Household-scoped (monthKey nil): the
+  /// registry route only (unregistered peers preserve without applying).
+  public static let month = "month"
 
   /// Month-scoped entities (plan 07 + plan 05 + plan 06): default to the
   /// current-month store routing (and the off-month deferred queue) with no
@@ -2764,6 +2872,8 @@ public enum SyncEntity {
       return fund
     case .fundAssignment:
       return fundAssignment
+    case .month:
+      return month
     }
   }
 }
@@ -2925,6 +3035,11 @@ public enum OutboxChange: Codable, Equatable {
   /// plan's `setFundState / assignFund / unassignFund` trio — same pattern
   /// as 03/04/05: fewer envelopes, same semantics.)
   case fundAssignment(FundAssignment)
+  /// Month descriptor upsert (plan 10): draft/open/closed transitions,
+  /// LWW on the row's `updatedAt` with closed-wins-on-tie (closes are
+  /// never lost). Household-scoped (monthKey nil): descriptors are
+  /// household state, not month-file state.
+  case month(MonthDescriptor)
 }
 
 /// V1 outbox file shape (pre-plan-07): month scope + change + optional stable
