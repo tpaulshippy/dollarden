@@ -265,6 +265,52 @@ final class MonthHistoryTests: XCTestCase {
     XCTAssertEqual(confirmed?.state, .open)
   }
 
+  func testDraftAnnouncesStructureForPeerOpen() async throws {
+    // P1-3: the draft-creation batch carries a `.structure` page for the
+    // draft month, so a peer opening it converges without a later edit.
+    let dirA = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dirA) }
+    let dirB = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dirB) }
+    let (month, foodID, _) = spendMonth()
+    try seedMonth(dir: dirA, monthKey: "2026-12", month: month)
+    let (coordA, outboxA, _) = await makeMonthStore(dir: dirA)
+    _ = try await coordA.edit("2026-12") { store in
+      let incomeID = store.ensureIncomeCategory(named: "Paycheck")!
+      _ = store.addIncomeExpectation(
+        name: "Paycheck", incomeCategoryID: incomeID, expectedAmount: 300_000)
+      store.setFundState(categoryID: foodID, isFund: true)
+    }
+    let draftA = try await coordA.createNextMonth(from: "2026-12")
+
+    // The regression: the batch used to carry the descriptor + rows but no
+    // `.structure` page, so the peer opened an empty plan until an edit.
+    let draftWrites = outboxA.entries.filter { $0.monthKey == "2027-01" }
+    XCTAssertTrue(
+      draftWrites.contains(where: {
+        if case .structure = $0.change { return true }
+        return false
+      }),
+      "draft creation must announce a .structure payload for the draft month")
+
+    // Peer B opens the draft cold and applies A's draft-month batch (the
+    // same pages a sync pull would deliver): structure converges with no
+    // later edit on either side.
+    let (_, outboxB, _) = await makeMonthStore(dir: dirB)
+    let draftB = await BudgetStore(monthKey: "2027-01", directory: dirB, outbox: outboxB)
+    let batch = draftWrites.map { ($0.monthKey ?? "2027-01", $0.change) }
+    _ = try await draftB.applyRemoteBatch(batch, monthKey: "2027-01")
+    let groupsA = await draftA.month.groups
+    let groupsB = await draftB.month.groups
+    XCTAssertEqual(groupsB, groupsA)
+    let incomeA = await draftA.month.plannedIncome
+    let incomeB = await draftB.month.plannedIncome
+    XCTAssertEqual(incomeB, incomeA)
+    XCTAssertEqual(incomeB, 300_000)
+    let fundsB = await draftB.liveFunds
+    XCTAssertEqual(fundsB.count, 1)
+  }
+
   func testRolloverPreservesHiddenFlag() async throws {
     // Hidden is a visibility preference, not a balance (P1-3): rollover
     // clones carry it so hidden rows stay hidden next month.

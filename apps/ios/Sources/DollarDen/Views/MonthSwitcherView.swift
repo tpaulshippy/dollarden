@@ -39,6 +39,23 @@ public struct MonthSwitcherView: View {
     return coordinator.descriptor(for: next) == nil
   }
 
+  private var canGoPrevious: Bool {
+    // Bounds are the CREATED months (sortedKeys), not MonthKeys arithmetic:
+    // `MonthKeys.previous` is never nil for a valid key, so gating on it
+    // would leave the chevron live at the oldest month and fabricate
+    // history stepping into months that were never created.
+    guard let first = sortedKeys.min() else { return false }
+    return monthKey > first
+  }
+
+  private var canGoNext: Bool {
+    // Same bound rule forward: the newest created month has nowhere to go
+    // (the next month is born explicitly via "Start <month>" below, never
+    // by chevron-stepping into the void).
+    guard let last = sortedKeys.max() else { return false }
+    return monthKey < last
+  }
+
   public var body: some View {
     HStack(spacing: 12) {
       Button {
@@ -46,7 +63,7 @@ public struct MonthSwitcherView: View {
       } label: {
         Image(systemName: "chevron.left")
       }
-      .disabled(MonthKeys.previous(monthKey) == nil)
+      .disabled(!canGoPrevious)
       .accessibilityLabel("Previous month")
       Spacer()
       Menu {
@@ -95,7 +112,7 @@ public struct MonthSwitcherView: View {
       } label: {
         Image(systemName: "chevron.right")
       }
-      .disabled(MonthKeys.next(monthKey) == nil)
+      .disabled(!canGoNext)
       .accessibilityLabel("Next month")
     }
     .padding(.horizontal)
@@ -103,11 +120,15 @@ public struct MonthSwitcherView: View {
 
   private func select(_ key: String?) {
     guard let key else { return }
-    monthKey = key
-    // Future unknowns route through rollover (P1-4): the preview card is
-    // reachable from this real path (draft state), not just tests.
-    Task { _ = try? await coordinator.openForNavigation(key) }
-    onSelect?(key)
+    // The binding (and the parent's visible month) updates only after the
+    // coordinator actually lands there: a failed open (malformed key,
+    // failed draft creation) must not leave the title pointing at a month
+    // the store never switched to.
+    Task {
+      guard (try? await coordinator.openForNavigation(key)) != nil else { return }
+      monthKey = key
+      onSelect?(key)
+    }
   }
 
   private func createNext() {

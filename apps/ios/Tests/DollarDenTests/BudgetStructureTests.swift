@@ -188,6 +188,36 @@ final class BudgetStructureTests: XCTestCase {
     XCTAssertEqual(foodFinal, ["Gifts", "Groceries"])
   }
 
+  func testMoveCategorySameSpotSkipsWrite() async throws {
+    // Same-spot moves (P1-4, mirrors `moveGroup`): no write, no LWW bump —
+    // a drag that lands home must not steal a newer structure page's win.
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, outbox) = try await seedStore(dir: dir, month: seedMonth())
+
+    let givID = store.month.groups[0].id
+    let foodID = store.month.groups[1].id
+    let titheID = store.month.groups[0].categories[0].id
+    let groceriesID = store.month.groups[1].categories[0].id
+    let v0 = store.structureVersion
+    let base = outbox.pending.count
+    // Same group, same index.
+    store.moveCategory(id: titheID, toGroup: givID, at: 0)
+    // Same group, out-of-range index on a single-category group clamps home
+    // (no trap, no write — previously this indexed past the end).
+    store.moveCategory(id: groceriesID, toGroup: foodID, at: 99)
+    store.moveCategory(id: titheID, toGroup: givID, at: -99)
+    XCTAssertEqual(store.structureVersion, v0)
+    XCTAssertEqual(outbox.pending.count, base)
+    XCTAssertEqual(store.month.groups[0].categories.map(\.name), ["Tithe", "Gifts"])
+    XCTAssertEqual(store.month.groups[1].categories.map(\.name), ["Groceries"])
+    // A real move still writes + bumps.
+    store.moveCategory(id: titheID, toGroup: givID, at: 1)
+    XCTAssertEqual(store.month.groups[0].categories.map(\.name), ["Gifts", "Tithe"])
+    XCTAssertGreaterThan(store.structureVersion, v0)
+    XCTAssertGreaterThan(outbox.pending.count, base)
+  }
+
   func testReorderPersistsAcrossReload() async throws {
     let dir = try makeTempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
@@ -508,22 +538,36 @@ final class BudgetStructureTests: XCTestCase {
   }
 
   func testClosedMonthRefusesAllStructureMutations() async throws {
-    // Closed months are immutable (P0-2): every structure/budget mutation is
+    // Closed months are immutable: every structure/budget mutation is
     // a no-op, remote month-scoped writes are gated, and household rows
-    // still converge.
+    // still converge. Exhaustive: every public budget/structure/income/fund
+    // mutator is exercised below and the outbox must not grow.
+    // (Transaction-register and household-ledger mutators are out of scope:
+    // the coordinator gateway already rejects ALL edits on closed months
+    // with `monthClosed`, and household rows must converge through closed
+    // stores — see the payee assertion at the end.)
     let dir = try makeTempDir()
     defer { try? FileManager.default.removeItem(at: dir) }
     let (store, outbox) = try await seedStore(dir: dir, month: seedMonth())
     _ = store.ensureIncomeCategory(named: "Paycheck")
     store.setPlannedIncome(200_000)
     let heldID = try XCTUnwrap(store.expectations.first?.id)
-    store.setClosedFlag(true)
-
+    let payCatID = try XCTUnwrap(store.expectations.first?.incomeCategoryID)
+    let originalAmount = try XCTUnwrap(store.expectations.first?.expectedAmount)
+    // P0-2 setup while open: flag + assign a fund so the closed battery has
+    // a mapping to (not) touch.
     let groupID = try XCTUnwrap(store.month.groups.first(where: { $0.name == "Giving" })?.id)
     let catID = try XCTUnwrap(
       store.month.groups.first(where: { $0.name == "Giving" })?.categories.first?.id)
     let giftsID = try XCTUnwrap(
       store.month.groups.first(where: { $0.name == "Giving" })?.categories.last?.id)
+    let saveID = try XCTUnwrap(
+      store.addAccount(kind: .banking, nickname: "Save", startingBalance: 100_000))
+    store.setFundState(categoryID: catID, isFund: true)
+    XCTAssertTrue(store.setAssignedFunds(accountID: saveID, fundIDs: [catID]))
+    store.setClosedFlag(true)
+    let base = outbox.pending.count
+
     XCTAssertNil(store.addGroup(name: "Late"))
     store.renameGroup(id: groupID, name: "Renamed")
     store.moveGroup(id: groupID, to: 1)
@@ -541,6 +585,20 @@ final class BudgetStructureTests: XCTestCase {
     store.coverOverspending(from: catID, to: giftsID, cents: 100)
     store.setFundState(categoryID: catID, isFund: true)
     store.setHeldForNextMonth(id: heldID, held: true)
+    // P1-1 scalar + P0-1 paycheck battery: all no-ops.
+    store.setPlannedIncome(999_999)
+    XCTAssertNil(
+      store.addIncomeExpectation(
+        name: "Late", incomeCategoryID: payCatID, expectedAmount: 10_000))
+    var edited = try XCTUnwrap(store.expectations.first(where: { $0.id == heldID }))
+    edited.expectedAmount += 1
+    store.updateIncomeExpectation(edited)
+    store.deleteIncomeExpectation(id: heldID)
+    XCTAssertNil(store.ensureIncomeCategory(named: "Second job"))
+    // P0-2 assign/unassign refuse (false, mapping untouched).
+    XCTAssertFalse(store.setAssignedFunds(accountID: saveID, fundIDs: [catID]))
+    XCTAssertFalse(store.setAssignedFunds(accountID: saveID, fundIDs: []))
+    XCTAssertFalse(store.unassignFund(catID))
 
     let names = store.month.groups.map(\.name)
     XCTAssertEqual(names, ["Income", "Giving", "Food"])
@@ -549,10 +607,22 @@ final class BudgetStructureTests: XCTestCase {
       50_000)
     let giving = store.month.groups.first(where: { $0.name == "Giving" })
     XCTAssertFalse(giving?.categories.first?.isHidden ?? true)
-    XCTAssertTrue(store.fundStates.isEmpty)
+    // P0-2 setup survived (flagged before close); the closed
+    // `setFundState` re-flag above changed nothing.
+    XCTAssertEqual(store.liveFunds.count, 1)
+    XCTAssertEqual(store.liveFunds.first?.state.id, catID)
     XCTAssertFalse(store.expectations.first?.heldForNextMonth ?? true)
     XCTAssertTrue(store.deletedGroupIDs.isEmpty)
     XCTAssertTrue(store.deletedCategoryIDs.isEmpty)
+    // P0-1/P1-1 income battery left no trace: same row, same amount, no
+    // add, no delete, scalar untouched.
+    XCTAssertEqual(store.expectations.count, 1)
+    XCTAssertEqual(store.expectations.first?.expectedAmount, originalAmount)
+    XCTAssertEqual(store.month.plannedIncome, 200_000)
+    // P0-2 mapping untouched (still assigned here).
+    XCTAssertEqual(store.assignedAccountID(for: catID), saveID)
+    // Nothing enqueued while closed.
+    XCTAssertEqual(outbox.pending.count, base)
 
     // Remote month-scoped writes no-op (structure + plan + transaction).
     let v0 = store.structureVersion

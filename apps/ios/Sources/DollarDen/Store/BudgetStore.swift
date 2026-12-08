@@ -13,6 +13,10 @@ public final class BudgetStore: ObservableObject {
   /// Expunged transaction ids → tombstone time (plan 02). Suppresses
   /// older-or-equal live versions so a delete→restore→delete race converges
   /// and re-delivered deletes never resurrect. Persisted in the snapshot.
+  /// Growth: one small entry per expunged id, scoped to the month file (not
+  /// global) — a decade of heavy trash is ~KBs next to the snapshot. No cap
+  /// by design: evicting an entry while its delete envelope is still live on
+  /// peers would resurrect the row, so correctness keeps every entry.
   public private(set) var tombstones: [UUID: Date] = [:]
   /// Tokenized search index over the snapshot (plan 09): word tokens over
   /// payee display/imported/notes/check/amount strings, rebuilt on snapshot
@@ -336,16 +340,28 @@ public final class BudgetStore: ObservableObject {
 
   /// Move a category within/across groups (drag reorder). Unknown ids or
   /// groups are a no-op; the index clamps. Cross-group moves keep every
-  /// field (spent/fund flags ride the id).
+  /// field (spent/fund flags ride the id). Same-spot moves skip the write
+  /// (mirrors `moveGroup` — no write, no LWW bump).
   public func moveCategory(id: UUID, toGroup groupID: UUID, at index: Int) {
     guard !isClosed else { return }
     guard let (fromGI, fromCI) = locateCategory(id: id),
       let toGI = month.groups.firstIndex(where: { $0.id == groupID })
     else { return }
-    let moving = month.groups[fromGI].categories.remove(at: fromCI)
-    let at = min(max(index, 0), month.groups[toGI].categories.count)
-    month.groups[toGI].categories.insert(moving, at: at)
-    // Same-spot move still writes (cheap, keeps LWW clock fresh for drags).
+    if fromGI == toGI {
+      // Same group: clamp against the live count (removal shifts nothing
+      // here — the count is final) and no-op when already there. Clamping
+      // before comparing also keeps an out-of-range index from trapping
+      // `insert(at:)` below.
+      let at = min(max(index, 0), month.groups[toGI].categories.count - 1)
+      guard fromCI != at else { return }
+      let moving = month.groups[fromGI].categories.remove(at: fromCI)
+      let insertAt = min(at, month.groups[toGI].categories.count)
+      month.groups[toGI].categories.insert(moving, at: insertAt)
+    } else {
+      let moving = month.groups[fromGI].categories.remove(at: fromCI)
+      let at = min(max(index, 0), month.groups[toGI].categories.count)
+      month.groups[toGI].categories.insert(moving, at: at)
+    }
     touchStructure()
   }
 
@@ -362,6 +378,7 @@ public final class BudgetStore: ObservableObject {
   // MARK: - Mutations (offline-first: persist + enqueue)
 
   public func setPlannedIncome(_ cents: Int) {
+    guard !isClosed else { return }
     month.plannedIncome = cents
     var writes: [(change: OutboxChange, monthKey: String)] = [(.income(cents), month.monthKey)]
     // Scalar months graduate to line items (plan 05): with no foreign live
@@ -2285,6 +2302,7 @@ public final class BudgetStore: ObservableObject {
     name: String, incomeCategoryID: UUID, expectedAmount: Int,
     expectedDate: Date? = nil, scheduleID: UUID? = nil
   ) -> UUID? {
+    guard !isClosed else { return nil }
     guard
       let valid = validatedExpectation(
         name: name, incomeCategoryID: incomeCategoryID, expectedAmount: expectedAmount)
@@ -2337,6 +2355,7 @@ public final class BudgetStore: ObservableObject {
   /// (rows never move months; delete owns the tombstone). Out-of-month dates
   /// clamp to `nil`. Bumps `updatedAt` monotonically so the edit wins LWW.
   public func updateIncomeExpectation(_ row: IncomeExpectation) {
+    guard !isClosed else { return }
     guard let idx = expectations.firstIndex(where: { $0.id == row.id }) else { return }
     guard
       let valid = validatedExpectation(
@@ -2360,6 +2379,7 @@ public final class BudgetStore: ObservableObject {
   /// Soft-delete an expectation (tombstone rides in-row). Unknown ids and
   /// already-deleted rows are a no-op.
   public func deleteIncomeExpectation(id: UUID) {
+    guard !isClosed else { return }
     guard let idx = expectations.firstIndex(where: { $0.id == id && !$0.tombstone })
     else { return }
     expectations[idx].tombstone = true
@@ -2387,6 +2407,7 @@ public final class BudgetStore: ObservableObject {
   /// envelope carries everything peers need for math).
   @discardableResult
   public func ensureIncomeCategory(named name: String) -> UUID? {
+    guard !isClosed else { return nil }
     let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !trimmed.isEmpty else { return nil }
     if let group = month.groups.first(where: {
@@ -2587,6 +2608,7 @@ public final class BudgetStore: ObservableObject {
   /// changed.
   @discardableResult
   public func setAssignedFunds(accountID: UUID, fundIDs: [UUID]) -> Bool {
+    guard !isClosed else { return false }
     guard accounts.contains(where: {
       $0.id == accountID && !$0.tombstone && $0.closedAt == nil
     }) else { return false }
@@ -2628,6 +2650,7 @@ public final class BudgetStore: ObservableObject {
   /// unassigned funds are a no-op. Returns whether anything changed.
   @discardableResult
   public func unassignFund(_ fundID: UUID) -> Bool {
+    guard !isClosed else { return false }
     guard let idx = fundAssignments.firstIndex(where: { $0.id == fundID && !$0.tombstone })
     else { return false }
     fundAssignments[idx].tombstone = true
@@ -2998,6 +3021,16 @@ public final class BudgetStore: ObservableObject {
   /// (locations are month-local). No persist — see above.
   func coordinatorAppendFundStates(_ rows: [FundState]) {
     fundStates.append(contentsOf: rows)
+  }
+
+  /// Current structure payload for the coordinator (rollover draft
+  /// announce): the draft's groups + tombstone clocks at its
+  /// `structureVersion` — the same bytes a later edit would enqueue, so a
+  /// peer opening the draft converges without waiting for one. No persist,
+  /// no clock bump (the draft's clock is already fresh from
+  /// `coordinatorReplaceStructure`).
+  func coordinatorCurrentStructurePayload() -> MonthStructure {
+    currentStructurePayload(clock: structureVersion)
   }
 
   /// Materialize a legacy scalar as the draft's canonical expectation row

@@ -41,6 +41,10 @@ groups, edit sheets) and
 - Budget-item detail sheet: Remaining hero, spent-of-planned, Schedule
   row, Due Date row, Fund toggle + Fund Details (target/due), Favorite
   toggle, notes, Activity This Month (actuals + plan rows) with footer.
+  - Follow-up (not built in plan 11): the Schedule row and notes field from
+    §2 are deferred — the sheet ships Due Date + Fund Details + Activity +
+    footer, and Manage actions (rename/hide/delete). Schedule/notes need
+    their own store fields + sync envelopes (a later plan's lane).
 
 ## 3. Proposal (no `loot-core` fork)
 

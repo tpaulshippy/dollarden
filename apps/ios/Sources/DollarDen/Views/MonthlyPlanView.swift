@@ -93,6 +93,7 @@ public struct BudgetHomeView: View {
   @State private var addingToGroup: CategoryGroup?
   @State private var renamingGroup: CategoryGroup?
   @State private var confirmingDeleteGroup: CategoryGroup?
+  @State private var confirmingDeleteExpectation: IncomeExpectation?
   @State private var groupMenuTarget: CategoryGroup?
   @State private var detailCategory: BudgetCategory?
   @State private var detailHome: (groupID: UUID, index: Int)?
@@ -124,8 +125,9 @@ public struct BudgetHomeView: View {
   }
 
   public var body: some View {
-    NavigationStack {
-      homeStack
+    deleteConfirms(
+      NavigationStack {
+        homeStack
         .navigationTitle(monthTitle(store.month.monthKey))
         .toolbar {
         ToolbarItem(placement: .primaryAction) {
@@ -186,9 +188,23 @@ public struct BudgetHomeView: View {
         AddCategorySheet(store: store, initialGroupID: group.id)
       }
       .sheet(item: $renamingGroup) { group in
-        RenameSheet(title: "Rename group", initialName: group.name) { newName in
-          store.renameGroup(id: group.id, name: newName)
-        }
+        RenameSheet(
+          title: "Rename group", initialName: group.name,
+          onSave: { newName in
+            store.renameGroup(id: group.id, name: newName)
+          },
+          validate: { candidate in
+            // Same rule as AddGroupSheet (P2-4): renaming toward "Income"
+            // while another income group exists would silently no-op in the
+            // store — surface it inline instead.
+            guard CategoryGroup.isIncomeGroupName(candidate),
+              store.month.groups.contains(where: {
+                $0.id != group.id && $0.isIncomeGroup
+              })
+            else { return nil }
+            return "There is already an Income group — pick another name."
+          }
+        )
       }
       .sheet(item: $detailCategory) { category in
         BudgetItemDetailSheet(store: store, categoryID: category.id) { deleted in
@@ -198,6 +214,31 @@ public struct BudgetHomeView: View {
           }
         }
       }
+      .confirmationDialog(
+        groupMenuTarget?.name ?? "Group actions",
+        isPresented: groupMenuDialog,
+        titleVisibility: .visible
+      ) {
+        if let group = groupMenuTarget {
+          if !group.isIncomeGroup {
+            Button("Add category here") { addingToGroup = group }
+          }
+          Button("Rename group") { renamingGroup = group }
+          Button("Delete group", role: .destructive) {
+            confirmingDeleteGroup = group
+          }
+        }
+        Button("Cancel", role: .cancel) {}
+      }
+    }
+  )
+  }
+
+  /// Destructive delete confirms (group + paycheck, P2-2): factored out of
+  /// `body` so the type-checker sees two smaller expressions instead of one
+  /// giant modifier chain.
+  private func deleteConfirms<V: View>(_ content: V) -> some View {
+    content
       .confirmationDialog(
         "Delete this group?",
         isPresented: deleteGroupDialog,
@@ -220,22 +261,24 @@ public struct BudgetHomeView: View {
         )
       }
       .confirmationDialog(
-        groupMenuTarget?.name ?? "Group actions",
-        isPresented: groupMenuDialog,
+        "Delete this paycheck?",
+        isPresented: deleteExpectationDialog,
         titleVisibility: .visible
       ) {
-        if let group = groupMenuTarget {
-          if !group.isIncomeGroup {
-            Button("Add category here") { addingToGroup = group }
+        Button("Delete paycheck", role: .destructive) {
+          if let row = confirmingDeleteExpectation {
+            BudgetHaptics.light()
+            store.deleteIncomeExpectation(id: row.id)
+            if selectedExpectation?.id == row.id { selectedExpectation = nil }
           }
-          Button("Rename group") { renamingGroup = group }
-          Button("Delete group", role: .destructive) {
-            confirmingDeleteGroup = group
-          }
+          confirmingDeleteExpectation = nil
         }
-        Button("Cancel", role: .cancel) {}
+        Button("Cancel", role: .cancel) { confirmingDeleteExpectation = nil }
+      } message: {
+        Text(
+          "Its expected amount leaves the plan; past deposits keep their history."
+        )
       }
-    }
   }
 
   /// Home content without the navigation chrome (plan 11): the body wraps
@@ -316,8 +359,15 @@ public struct BudgetHomeView: View {
   private var draftCard: some View {
     if let preview = draftPreview, let coordinator {
       RolloverPreviewCard(preview: preview) {
-        try? coordinator.confirmDraft(store.month.monthKey)
-        draftPreview = nil
+        // Confirm failure keeps the card (the draft stays unconfirmed):
+        // `confirmDraft` only throws for unknown months or a ledger write
+        // failure, both already surfaced via `syncErrorMessage`.
+        do {
+          try coordinator.confirmDraft(store.month.monthKey)
+          draftPreview = nil
+        } catch {
+          draftPreview = preview
+        }
       }
     }
   }
@@ -364,6 +414,13 @@ public struct BudgetHomeView: View {
     )
   }
 
+  private var deleteExpectationDialog: Binding<Bool> {
+    Binding(
+      get: { confirmingDeleteExpectation != nil },
+      set: { if !$0 { confirmingDeleteExpectation = nil } }
+    )
+  }
+
   private var groupMenuDialog: Binding<Bool> {
     Binding(
       get: { groupMenuTarget != nil },
@@ -382,24 +439,30 @@ public struct BudgetHomeView: View {
     draftPreview = try? await coordinator.previewRollover(from: from)
   }
 
-  /// Pending-sync state (plan 11 §3.1): surfaces outbox depth, never blocks.
+  /// Pending-sync state (plan 11 §3.1): surfaces ACCOUNT-wide outbox depth
+  /// (every unsynced change on this device, not just this month's), never
+  /// blocks. Per-month activity lives in the coordinator's
+  /// `monthActivity` map (plan 10), not here.
   @ViewBuilder
   private var pendingSyncNote: some View {
     let depth = outbox.pending.count
     if depth > 0 {
       Label(
-        "\(depth) change\(depth == 1 ? "" : "s") waiting to sync",
+        "\(depth) change\(depth == 1 ? "" : "s") waiting to sync (all months)",
         systemImage: "cloud.fill"
       )
       .font(.caption)
       .foregroundStyle(.secondary)
       .frame(maxWidth: .infinity, alignment: .leading)
-      .accessibilityLabel("\(depth) changes waiting to sync")
+      .accessibilityLabel("\(depth) changes waiting to sync across all months")
     }
   }
 
   /// Delete-undo banner (plan 11 §4.2): restores the last deleted group or
-  /// category to its home via the store's restore APIs. Locked (closed)
+  /// category to its home via the store's restore APIs. Single-slot: each
+  /// delete overwrites the previous backup (an older delete loses its undo
+  /// once a newer one lands — the store tombstones stay, so sync still
+  /// converges; only the one-tap restore is gone). Locked (closed)
   /// months dismiss without restoring; every element stays separately
   /// reachable for VoiceOver (no `.combine` over the buttons).
   private func undoBanner(_ backup: DeletedBackup) -> some View {
@@ -515,6 +578,7 @@ public struct BudgetHomeView: View {
       }
       .font(.footnote.bold())
       .foregroundStyle(.green)
+      .disabled(isLocked)
     }
     .padding(.horizontal)
     .padding(.vertical, 8)
@@ -646,6 +710,7 @@ public struct BudgetHomeView: View {
                 .foregroundStyle(.secondary)
             }
             .buttonStyle(.plain)
+            .disabled(isLocked)
             .accessibilityLabel("Unassign \(entry.category.name) from \(account.nickname)")
           }
         }
@@ -656,6 +721,7 @@ public struct BudgetHomeView: View {
       }
       .buttonStyle(.plain)
       .foregroundStyle(.green)
+      .disabled(isLocked)
     }
     .padding()
     .background(
@@ -809,6 +875,7 @@ public struct BudgetHomeView: View {
             .foregroundStyle(.green)
         }
         .buttonStyle(.plain)
+        .disabled(isLocked)
         .accessibilityLabel("Add income")
       }
       .padding()
@@ -895,7 +962,7 @@ public struct BudgetHomeView: View {
           store.setHeldForNextMonth(id: expectation.id, held: !expectation.heldForNextMonth)
         }
         Button("Delete paycheck", role: .destructive) {
-          store.deleteIncomeExpectation(id: expectation.id)
+          confirmingDeleteExpectation = expectation
         }
       }
     }
@@ -1376,11 +1443,13 @@ public struct BudgetHomeView: View {
         } label: {
           Label("Add income", systemImage: "plus.circle")
         }
+        .disabled(isLocked)
         Button {
           showingAddGroup = true
         } label: {
           Label("Add group", systemImage: "folder.badge.plus")
         }
+        .disabled(isLocked)
       }
       .font(.footnote.bold())
       .foregroundStyle(.green)
@@ -2054,24 +2123,30 @@ private struct EditPlannedSheet: View {
 /// and an amount, then call `store.coverOverspending` (no separate tab).
 public struct MoveMoneySheet: View {
   @ObservedObject var store: BudgetStore
-  let target: BudgetCategory
+  /// Re-read by id every render (the sheet's snapshot goes stale when a
+  /// cover lands while it is open — the cap must track live remaining).
+  let targetID: UUID
   @Environment(\.dismiss) private var dismiss
   @State private var sourceID: UUID?
   @State private var amount = ""
 
   public init(store: BudgetStore, target: BudgetCategory) {
     self.store = store
-    self.target = target
+    self.targetID = target.id
+  }
+
+  private var target: BudgetCategory? {
+    store.month.groups.flatMap(\.categories).first(where: { $0.id == targetID })
   }
 
   private var allCategories: [BudgetCategory] {
     store.month.groups.flatMap(\.categories)
   }
 
-  private var needed: Int { target.spent - target.planned }
+  private var needed: Int { (target?.spent ?? 0) - (target?.planned ?? 0) }
 
   private var sources: [BudgetCategory] {
-    allCategories.filter { $0.id != target.id && $0.remaining > 0 }
+    allCategories.filter { $0.id != targetID && $0.remaining > 0 }
   }
 
   private var selectedSource: BudgetCategory? {
@@ -2082,59 +2157,26 @@ public struct MoveMoneySheet: View {
   /// Most that can move: limited by BOTH what the source has left AND what
   /// the target still needs. The store clamps defensively too; the UI enforces.
   private var moveCap: Int {
-    guard let source = selectedSource else { return 0 }
-    return min(source.remaining, max(0, target.spent - target.planned))
+    guard let source = selectedSource, target != nil else { return 0 }
+    return min(source.remaining, max(needed, 0))
   }
 
   private var moveCents: Int? { centsFromDollars(amount) }
 
   private var canMove: Bool {
-    guard sourceID != nil, let cents = moveCents else { return false }
+    guard target != nil, sourceID != nil, let cents = moveCents else { return false }
     return cents > 0 && cents <= moveCap
   }
 
   public var body: some View {
     NavigationStack {
-      Form {
-        Section("Cover \(target.name)") {
-          Text("Over by \(Money.string(cents: max(needed, 0))) — pull budgeted money from a category with room to cover it.")
+      Group {
+        if let target {
+          moveForm(target)
+        } else {
+          Text("This budget item no longer exists.")
             .font(.footnote)
             .foregroundStyle(.secondary)
-        }
-        Section("From") {
-          if sources.isEmpty {
-            Text("No category has room right now. Lower a planned amount first.")
-              .font(.footnote)
-              .foregroundStyle(.secondary)
-          } else {
-            Picker("Source category", selection: $sourceID) {
-              Text("Choose a category").tag(nil as UUID?)
-              ForEach(sources) { source in
-                Text("\(source.name) (\(Money.string(cents: source.remaining)) available)").tag(source.id as UUID?)
-              }
-            }
-          }
-        }
-        Section("Amount") {
-          TextField("e.g. \(dollarsText(cents: max(needed, 0)))", text: $amount)
-            .decimalKeyboard()
-            .onAppear {
-              amount = dollarsText(cents: max(needed, 0))
-            }
-          if sourceID != nil {
-            Text("Up to \(Money.string(cents: moveCap)) — limited by \(selectedSource?.name ?? "source")'s remaining and what \(target.name) still needs.")
-              .font(.footnote)
-              .foregroundStyle(.secondary)
-          } else {
-            Text("Choose a source category to see the most you can move.")
-              .font(.footnote)
-              .foregroundStyle(.secondary)
-          }
-          if let cents = moveCents, cents > moveCap, sourceID != nil {
-            Text("That exceeds the \(Money.string(cents: moveCap)) max.")
-              .font(.footnote)
-              .foregroundStyle(.red)
-          }
         }
       }
       .navigationTitle("Cover the gap")
@@ -2145,12 +2187,57 @@ public struct MoveMoneySheet: View {
         ToolbarItem(placement: .confirmationAction) {
           Button("Move") {
             if let sourceID, let cents = moveCents, cents > 0, cents <= moveCap {
-              store.coverOverspending(from: sourceID, to: target.id, cents: cents)
+              store.coverOverspending(from: sourceID, to: targetID, cents: cents)
               BudgetHaptics.success()
               dismiss()
             }
           }
           .disabled(!canMove)
+        }
+      }
+    }
+  }
+
+  private func moveForm(_ target: BudgetCategory) -> some View {
+    Form {
+      Section("Cover \(target.name)") {
+        Text("Over by \(Money.string(cents: max(needed, 0))) — pull budgeted money from a category with room to cover it.")
+          .font(.footnote)
+          .foregroundStyle(.secondary)
+      }
+      Section("From") {
+        if sources.isEmpty {
+          Text("No category has room right now. Lower a planned amount first.")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        } else {
+          Picker("Source category", selection: $sourceID) {
+            Text("Choose a category").tag(nil as UUID?)
+            ForEach(sources) { source in
+              Text("\(source.name) (\(Money.string(cents: source.remaining)) available)").tag(source.id as UUID?)
+            }
+          }
+        }
+      }
+      Section("Amount") {
+        TextField("e.g. \(dollarsText(cents: max(needed, 0)))", text: $amount)
+          .decimalKeyboard()
+          .onAppear {
+            amount = dollarsText(cents: max(needed, 0))
+          }
+        if sourceID != nil {
+          Text("Up to \(Money.string(cents: moveCap)) — limited by \(selectedSource?.name ?? "source")'s remaining and what \(target.name) still needs.")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        } else {
+          Text("Choose a source category to see the most you can move.")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
+        }
+        if let cents = moveCents, cents > moveCap, sourceID != nil {
+          Text("That exceeds the \(Money.string(cents: moveCap)) max.")
+            .font(.footnote)
+            .foregroundStyle(.red)
         }
       }
     }

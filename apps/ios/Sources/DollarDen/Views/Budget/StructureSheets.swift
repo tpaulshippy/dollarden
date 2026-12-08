@@ -182,24 +182,38 @@ public struct AddCategorySheet: View {
 }
 
 // MARK: Rename (group, category, or institution). `allowBlank` clears to
-// "" (institution); names stay non-blank by default.
+// "" (institution); names stay non-blank by default. `validate` surfaces an
+// inline error for names the store would silently refuse (e.g. renaming
+// toward "Income" while another income group exists) — Save stays off
+// instead of no-op'ing on tap.
 public struct RenameSheet: View {
   public var title: String
   public var initialName: String
   public var allowBlank: Bool
   public var onSave: (String) -> Void
+  public var validate: ((String) -> String?)?
   @Environment(\.dismiss) private var dismiss
   @State private var name: String
 
   public init(
     title: String, initialName: String, allowBlank: Bool = false,
-    onSave: @escaping (String) -> Void
+    onSave: @escaping (String) -> Void,
+    validate: ((String) -> String?)? = nil
   ) {
     self.title = title
     self.initialName = initialName
     self.allowBlank = allowBlank
     self.onSave = onSave
+    self.validate = validate
     self._name = State(initialValue: initialName)
+  }
+
+  private var trimmed: String {
+    name.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+
+  private var validationError: String? {
+    validate?(trimmed)
   }
 
   public var body: some View {
@@ -208,6 +222,11 @@ public struct RenameSheet: View {
         Section("Name") {
           TextField("Name", text: $name)
             .accessibilityLabel(title)
+          if let validationError {
+            Text(validationError)
+              .font(.footnote)
+              .foregroundStyle(.red)
+          }
         }
       }
       .navigationTitle(title)
@@ -217,14 +236,13 @@ public struct RenameSheet: View {
         }
         ToolbarItem(placement: .confirmationAction) {
           Button("Save") {
-            let trimmed = name.trimmingCharacters(in: .whitespacesAndNewlines)
             if trimmed != initialName || (allowBlank && trimmed.isEmpty) {
               onSave(trimmed)
             }
             dismiss()
           }
           .disabled(
-            !allowBlank && name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            !allowBlank && trimmed.isEmpty || validationError != nil)
         }
       }
     }
@@ -273,6 +291,17 @@ public struct BudgetItemDetailSheet: View {
       if tx.categoryID == categoryID { return true }
       return tx.splits?.contains(where: { $0.categoryID == categoryID }) == true
     }.sorted(by: { $0.date > $1.date })
+  }
+
+  /// Trashed (restorable) rows referencing this category. The Activity list
+  /// shows live rows only while the footer (`spent`) stays historical — so
+  /// when live activity is empty but trashed rows exist, say so instead of
+  /// claiming nothing happened.
+  private var trashedActivityCount: Int {
+    store.trashedTransactions.filter { tx in
+      if tx.categoryID == categoryID { return true }
+      return tx.splits?.contains(where: { $0.categoryID == categoryID }) == true
+    }.count
   }
 
   private func activityAmount(_ tx: BudgetTransaction) -> Int {
@@ -409,9 +438,15 @@ public struct BudgetItemDetailSheet: View {
       }
       Section("Activity This Month") {
         if activity.isEmpty {
-          Text("No spending yet — transactions in this category appear here.")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
+          if trashedActivityCount > 0 {
+            Text("Only trashed rows mention this category — restore them from Trash to see them here. The spent total below still counts their history.")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          } else {
+            Text("No spending yet — transactions in this category appear here.")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          }
         } else {
           ForEach(activity) { tx in
             HStack {

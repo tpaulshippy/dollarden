@@ -463,13 +463,18 @@ public final class MonthStore: ObservableObject {
       fundWrites.append((.fund(clone), nextKey))
     }
     draft.coordinatorAppendFundStates(clonedFunds)
+    // Announce the draft's structure alongside the descriptor (P1-3): without
+    // this, a peer opening the draft month has no `.structure` page and sees
+    // an empty plan until a later edit enqueues one. Row envelopes (above)
+    // carry amounts; this carries membership/order/planned.
+    let draftStructure = draft.coordinatorCurrentStructurePayload()
     let d = MonthDescriptor(
       monthKey: nextKey, state: .draft, createdAt: Date(),
       rolloverFrom: sourceKey, updatedAt: Date())
     descriptors.append(d)
     monthVersions[nextKey] = SyncEngine.v2ISO.string(from: d.updatedAt)
     persistLedger()
-    outbox.append(contentsOf: [(.month(d), "")] + expectationWrites + fundWrites)
+    outbox.append(contentsOf: [(.month(d), "")] + [(.structure(draftStructure), nextKey)] + expectationWrites + fundWrites)
     // Single snapshot persist for the whole draft (structure + rows above
     // mutate in-memory only).
     draft.saveSnapshotForCoordinator()
