@@ -201,7 +201,7 @@ public struct InsightsView: View {
           .font(.headline)
           .foregroundStyle(.primary)
           .accessibilityAddTraits(.isHeader)
-        Text("\(Money.string(cents: spent)) spent of \(Money.string(cents: planned)) planned")
+        Text("\(Money.string(cents: spent)) spent of \(Money.string(cents: planned)) budgeted")
           .font(.subheadline)
           .foregroundStyle(.secondary)
           .monospacedDigit()
@@ -219,7 +219,7 @@ public struct InsightsView: View {
     }
     .buttonStyle(.plain)
     .accessibilityLabel(
-      "Spend pace. \(Money.string(cents: spent)) spent of \(Money.string(cents: planned)) planned, day \(min(today, points.count)) of \(points.count)."
+      "Spend pace. \(Money.string(cents: spent)) spent of \(Money.string(cents: planned)) budgeted, day \(min(today, points.count)) of \(points.count)."
     )
     .accessibilityHint("Open all transactions")
   }
@@ -286,7 +286,7 @@ public struct InsightsView: View {
         }
       }
       if expense.isEmpty && income.isEmpty {
-        Text("Nothing categorized yet — assign spending to see the breakdown.")
+        Text("Nothing categorized yet — put spending into categories to see the breakdown.")
           .font(.footnote)
           .foregroundStyle(.secondary)
       }
@@ -300,7 +300,7 @@ public struct InsightsView: View {
 
   private var trendCard: some View {
     VStack(alignment: .leading, spacing: 8) {
-      Text("Planned vs spent")
+      Text("Budgeted vs spent")
         .font(.headline)
         .accessibilityAddTraits(.isHeader)
       if let loadError {

@@ -95,10 +95,10 @@ public struct TodayView: View {
     } label: {
       VStack(alignment: .leading, spacing: 8) {
         summaryRow(label: "Planned income", cents: d.plannedIncome)
-        summaryRow(label: "Assigned", cents: d.assigned)
+        summaryRow(label: "Placed", cents: d.assigned)
         summaryRow(label: "Spent", cents: d.spent)
         HStack {
-          Text("Left to assign")
+          Text("Ready to place")
             .font(.subheadline)
             .foregroundStyle(.secondary)
           Spacer()
@@ -107,7 +107,7 @@ public struct TodayView: View {
             .monospacedDigit()
             .foregroundStyle(d.leftToAssign == 0 ? .green : (d.leftToAssign > 0 ? .orange : .red))
         }
-        .accessibilityLabel("Left to assign, \(Money.string(cents: d.leftToAssign))")
+        .accessibilityLabel("Ready to place, \(Money.string(cents: d.leftToAssign))")
         GeometryReader { proxy in
           let width = proxy.size.width
           ZStack(alignment: .leading) {
@@ -125,11 +125,11 @@ public struct TodayView: View {
         }
         .frame(height: 8)
         .accessibilityHidden(true)
-        Text("Assigned \(Money.string(cents: d.assigned)) of \(Money.string(cents: d.plannedIncome)) planned; spent \(Money.string(cents: d.spent)).")
+        Text("Placed \(Money.string(cents: d.assigned)) of \(Money.string(cents: d.plannedIncome)) planned; spent \(Money.string(cents: d.spent)).")
           .font(.caption)
           .foregroundStyle(.secondary)
           .accessibilityLabel(
-            "Assigned \(Money.string(cents: d.assigned)) of \(Money.string(cents: d.plannedIncome)) planned income. Spent \(Money.string(cents: d.spent)).")
+            "Placed \(Money.string(cents: d.assigned)) of \(Money.string(cents: d.plannedIncome)) planned income. Spent \(Money.string(cents: d.spent)).")
       }
       .padding()
       .background(
@@ -265,9 +265,9 @@ public struct TodayView: View {
   private func attentionCopy(_ item: AttentionItem) -> String {
     switch item {
     case .overspent(let ids):
-      return "\(ids.count) categor\(ids.count == 1 ? "y" : "ies") overspent — move money to cover"
+      return "\(ids.count) categor\(ids.count == 1 ? "y" : "ies") overspent — cover the gap"
     case .unassignedFunds(let names):
-      return "\(names.count) fund\(names.count == 1 ? "" : "s") left to assign (\(names.joined(separator: ", ")))"
+      return "\(names.count) fund\(names.count == 1 ? "" : "s") still need a home (\(names.joined(separator: ", ")))"
     case .pending(let count):
       return "\(count) transaction\(count == 1 ? "" : "s") waiting to clear"
     case .rolloverDraft(let key):
