@@ -1,0 +1,52 @@
+# Guards the iOS Xcode project against source/pbxproj drift.
+#
+# Xcode only compiles files listed in project.pbxproj, while SwiftPM globs
+# Sources/ — so a PR adding (or deleting) a .swift file without updating
+# the pbxproj stayed green everywhere and failed in Xcode Cloud after
+# merge. This static check runs on cheap Linux runners and fails the PR
+# in either direction (file on disk missing from the project, or a stale
+# project reference to a deleted file). No Mac runner needed precisely
+# because the bug class is a project-listing mismatch, not a compile
+# error — the unsigned simulator build that would also catch it stays a
+# manual step (see apps/ios/README.md).
+#
+# NOTE: `xcodegen generate` is intentionally not used here (it rewrites
+# Config/Info-App.plist from scratch — see apps/ios/project.yml), so new
+# source files must be registered in the pbxproj by hand.
+
+name: iOS project check
+
+on:
+  push:
+    branches:
+      - master
+    paths:
+      - 'apps/ios/Sources/**'
+      - 'apps/ios/DollarDen.xcodeproj/project.pbxproj'
+      - '.github/scripts/check-xcode-project.py'
+      - '.github/workflows/ios-check.yml'
+  pull_request:
+    paths:
+      - 'apps/ios/Sources/**'
+      - 'apps/ios/DollarDen.xcodeproj/project.pbxproj'
+      - '.github/scripts/check-xcode-project.py'
+      - '.github/workflows/ios-check.yml'
+  merge_group:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
+
+jobs:
+  check:
+    runs-on: depot-ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+      - name: Check Xcode project lists every source file
+        run: python3 .github/scripts/check-xcode-project.py
