@@ -14,6 +14,13 @@ public final class BudgetStore: ObservableObject {
   /// older-or-equal live versions so a delete→restore→delete race converges
   /// and re-delivered deletes never resurrect. Persisted in the snapshot.
   public private(set) var tombstones: [UUID: Date] = [:]
+  /// Tokenized search index over the snapshot (plan 09): word tokens over
+  /// payee display/imported/notes/check/amount strings, rebuilt on snapshot
+  /// apply and updated incrementally per batch — never a full rescan per
+  /// keystroke. `searchIndexVersion` bumps on every index mutation so
+  /// queries can assert freshness across sync pages.
+  private var searchIndex = TransactionSearchIndex()
+  public private(set) var searchIndexVersion: UInt64 = 0
   /// Expunged uncategorized spend (plan 02): `spent` folded into categories
   /// survives emptying the trash (it lives on the category), but unassigned
   /// spend lives ONLY in `transactions` — without this ledger, expunging an
@@ -56,6 +63,7 @@ public final class BudgetStore: ObservableObject {
     loadAccountLedger()
     if synthesizeMissingPayees() { persistSnapshot() }
     if migrateLegacyIncome() { persistSnapshot() }
+    rebuildSearchIndex()
   }
 
   // MARK: - Mutations (offline-first: persist + enqueue)
@@ -137,6 +145,7 @@ public final class BudgetStore: ObservableObject {
     // open account) is the entry UI's job via `defaultAccountID()`.
     transactions.append(next)
     bumpSpent(for: next, sign: +1)
+    indexUpsert(next)
     if sidecars.isEmpty {
       save(enqueue: .transaction(next))
     } else {
@@ -223,6 +232,7 @@ public final class BudgetStore: ObservableObject {
     }
     transactions[idx] = next
     bumpSpent(for: next, sign: +1)
+    indexUpsert(next)
     var writes: [(change: OutboxChange, monthKey: String)] = [(.transaction(next), month.monthKey)]
     // Mirror the partner leg so the pair stays equal-magnitude opposite-sign
     // with matching descriptors. `cleared` is per-statement state and does
@@ -239,6 +249,7 @@ public final class BudgetStore: ObservableObject {
       partner.categoryID = nil
       partner.updatedAt = max(Date(), partner.updatedAt.addingTimeInterval(0.001))
       transactions[pIdx] = partner
+      indexUpsert(partner)
       writes.append((.transaction(partner), month.monthKey))
     }
     if sidecars.isEmpty {
@@ -299,8 +310,141 @@ public final class BudgetStore: ObservableObject {
     next.updatedAt = max(Date(), old.updatedAt.addingTimeInterval(0.001))
     transactions[idx] = next
     bumpSpent(for: next, sign: +1)
+    indexUpsert(next)
     save(enqueue: .transaction(next))
     return true
+  }
+
+  // MARK: - Local query engine (plan 09)
+
+  /// Household payee-ledger generation. Bumped whenever payee/alias rows
+  /// mutate (local edits, merges, remote batches): resolved display names
+  /// feed index tokens, so `runQuery` rebuilds when the index generation
+  /// lags. Alias evaluation order itself never affects existing rows.
+  private var payeeLedgerVersion: UInt64 = 0
+  /// Value-only generation (plan 09): favorite/default-category edits change
+  /// no resolution, so they skip the ledger version (no alias-cache or
+  /// index rebuild) — but the query lookup's favorites table must still
+  /// refresh. Bumped only here.
+  private var payeeValuesVersion: UInt64 = 0
+  private var indexedPayeeVersion: UInt64 = 0
+
+  /// Cached query lookup base tables (plan 09 perf): id-keyed payees +
+  /// favorites, rebuilt only when the payee ledger generation advances —
+  /// never per keystroke. The per-run resolved cache stays per-run.
+  /// Sentinel start (see `aliasLookupVersion`): disk-loaded rows predate
+  /// any bump, so the first query must always build.
+  private var cachedQueryLookup = TransactionQueryEngine.Lookup(payees: [])
+  private var cachedQueryLookupLedgerVersion: UInt64 = .max
+  private var cachedQueryLookupValuesVersion: UInt64 = .max
+
+  /// Cached id→row map for the indexed query path (never rebuilt per
+  /// keystroke — only when the snapshot content moves, tracked via the
+  /// search-index + payee-ledger versions). Same sentinel rule: the first
+  /// query always builds.
+  private var cachedTxByID: [UUID: BudgetTransaction] = [:]
+  private var cachedTxByIDIndexVersion: UInt64 = .max
+  private var cachedTxByIDPayeeVersion: UInt64 = .max
+
+  private func currentQueryLookup() -> TransactionQueryEngine.Lookup {
+    if cachedQueryLookupLedgerVersion != payeeLedgerVersion
+      || cachedQueryLookupValuesVersion != payeeValuesVersion
+    {
+      cachedQueryLookup = TransactionQueryEngine.Lookup(payees: payees)
+      cachedQueryLookupLedgerVersion = payeeLedgerVersion
+      cachedQueryLookupValuesVersion = payeeValuesVersion
+    }
+    return cachedQueryLookup
+  }
+
+  private func bumpPayeeLedgerVersion() { payeeLedgerVersion &+= 1 }
+
+  /// Full index rebuild over the snapshot (load + drift recovery).
+  private func rebuildSearchIndex() {
+    searchIndex.rebuild(transactions: transactions, payees: payees)
+    indexedPayeeVersion = payeeLedgerVersion
+    searchIndexVersion &+= 1
+  }
+
+  /// Display name after merge-forwarding (same rule the engine queries by).
+  /// Display name after merge-forwarding (same rule as `payee(id:)` and the
+  /// engine: the resolved row's spelling). Dict-backed — safe per row in
+  /// batch/index paths, unlike the engine's linear resolver. Values read
+  /// through indices, so unbumped edits (favorite/default) never stale it.
+  private func indexedPayeeName(for tx: BudgetTransaction) -> String {
+    guard let pid = tx.payeeID else { return tx.payee }
+    let table = cachedAliasLookup().all
+    var seen: Set<UUID> = []
+    var current: UUID? = pid
+    while let id = current, seen.insert(id).inserted {
+      guard let i = table[id], i < payees.count else { return tx.payee }
+      let row = payees[i]
+      if !row.tombstone { return row.name }
+      current = row.mergedInto
+    }
+    if let i = table[pid], i < payees.count { return payees[i].name }
+    return tx.payee
+  }
+
+  private func indexUpsert(_ tx: BudgetTransaction) {
+    searchIndex.upsert(tx, payeeName: indexedPayeeName(for: tx))
+    searchIndexVersion &+= 1
+  }
+
+  private func indexRemove(id: UUID) {
+    searchIndex.remove(id: id)
+    searchIndexVersion &+= 1
+  }
+
+  private func indexNoteApplied(change: OutboxChange) {
+    switch change {
+    case .transaction(let tx):
+      indexUpsert(tx)
+    case .deleteTransaction(let id, _):
+      indexRemove(id: id)
+    default:
+      break
+    }
+  }
+
+  private func ensureSearchIndexFresh() {
+    if indexedPayeeVersion != payeeLedgerVersion
+      || searchIndex.rowCount != transactions.count
+    {
+      rebuildSearchIndex()
+    }
+  }
+
+  /// Run a query against this month's snapshot (tombstone + merge-forwarding
+  /// applied before filtering; index reused across keystrokes, rebuilt on
+  /// snapshot apply).
+  ///
+  /// `includeExclusionReasons` gates the empty-state reason computation (up
+  /// to 8 extra scope scans): the list passes false per keystroke and
+  /// re-queries with true only when the result is empty and the empty state
+  /// displays. The id→row map for the indexed path is cached across
+  /// keystrokes and rebuilt only when the snapshot content moves.
+  public func runQuery(
+    _ query: TransactionQuery, now: Date = Date(), calendar: Calendar = .current,
+    includeExclusionReasons: Bool = true
+  ) -> TransactionQueryResult {
+    ensureSearchIndexFresh()
+    if cachedTxByIDIndexVersion != searchIndexVersion
+      || cachedTxByIDPayeeVersion != payeeLedgerVersion
+    {
+      cachedTxByID = Dictionary(
+        transactions.map { ($0.id, $0) }, uniquingKeysWith: { _, new in new })
+      cachedTxByIDIndexVersion = searchIndexVersion
+      cachedTxByIDPayeeVersion = payeeLedgerVersion
+    }
+    let context = TransactionQueryContext(
+      transactions: transactions, payees: payees, month: month,
+      accounts: accounts, tombstones: tombstones, now: now, calendar: calendar)
+    return TransactionQueryEngine.run(
+      query: query, context: context, index: searchIndex,
+      baseLookup: currentQueryLookup(),
+      includeExclusionReasons: includeExclusionReasons,
+      txByID: cachedTxByID)
   }
 
   // MARK: - Cleared lifecycle + trash (plan 02)
@@ -343,6 +487,7 @@ public final class BudgetStore: ObservableObject {
     next.cleared = cleared
     next.updatedAt = max(Date(), next.updatedAt.addingTimeInterval(0.001))
     transactions[idx] = next
+    indexUpsert(next)
     save(enqueue: .transaction(next))
   }
 
@@ -368,6 +513,7 @@ public final class BudgetStore: ObservableObject {
       next.deletedAt = max(Date(), next.updatedAt.addingTimeInterval(0.001))
       next.updatedAt = next.deletedAt!
       transactions[i] = next
+      indexUpsert(next)
       writes.append((.transaction(next), month.monthKey))
     }
     guard !writes.isEmpty else { return }
@@ -395,6 +541,7 @@ public final class BudgetStore: ObservableObject {
       next.deletedAt = nil
       next.updatedAt = max(Date(), next.updatedAt.addingTimeInterval(0.001))
       transactions[i] = next
+      indexUpsert(next)
       writes.append((.transaction(next), month.monthKey))
     }
     guard !writes.isEmpty else { return }
@@ -404,63 +551,313 @@ public final class BudgetStore: ObservableObject {
 
   /// Trash many (plan 08 phase 4 — the multi-select contract): skips unknown
   /// and already-trashed ids; transfer legs drag their partners (same
-  /// atomicity as the singular path). One outbox batch + one snapshot write
-  /// no matter the count. Returns how many rows moved.
+  /// atomicity as the singular path). Writes go out in 200-row chunks
+  /// (plan 09 bulk contract: one outbox batch per chunk, one snapshot write
+  /// for the whole call). Returns how many rows moved.
   @discardableResult
   public func trashTransactions(ids: [UUID]) -> Int {
-    var targets = Set<Int>()
-    for id in ids {
-      guard let idx = transactions.firstIndex(where: { $0.id == id }) else { continue }
-      targets.insert(idx)
-      if let partnerID = transactions[idx].transferID,
-        let pIdx = transactions.firstIndex(where: { $0.id == partnerID }), pIdx != idx
-      {
-        targets.insert(pIdx)
-      }
-    }
-    var writes: [(change: OutboxChange, monthKey: String)] = []
-    for i in targets.sorted() {
-      guard transactions[i].deletedAt == nil else { continue }
-      var next = transactions[i]
-      next.deletedAt = max(Date(), next.updatedAt.addingTimeInterval(0.001))
-      next.updatedAt = next.deletedAt!
-      transactions[i] = next
-      writes.append((.transaction(next), month.monthKey))
-    }
-    guard !writes.isEmpty else { return 0 }
-    outbox.append(contentsOf: writes)
-    persistSnapshot()
-    return writes.count
+    bulkTrashRestore(ids: ids, trash: true)
   }
 
   /// Restore many (plan 08 phase 4): skips unknown, alive, and expunged ids;
-  /// transfer legs restore their trashed partners. One outbox batch + one
-  /// snapshot write. Returns how many rows moved.
+  /// transfer legs restore their trashed partners. Chunked like the trash
+  /// path (one outbox batch per 200-row chunk, one snapshot write total).
+  /// Returns how many rows moved.
   @discardableResult
   public func restoreTransactions(ids: [UUID]) -> Int {
+    bulkTrashRestore(ids: ids, trash: false)
+  }
+
+  /// Shared chunked trash/restore worker (plan 09 bulk contract): resolves
+  /// transfer partners, then applies in 200-row chunks with one outbox batch
+  /// per chunk and a single snapshot write for the whole call.
+  @discardableResult
+  private func bulkTrashRestore(ids: [UUID], trash: Bool) -> Int {
+    var txs = transactions
     var targets = Set<Int>()
     for id in ids {
-      guard let idx = transactions.firstIndex(where: { $0.id == id }) else { continue }
+      guard let idx = txs.firstIndex(where: { $0.id == id }) else { continue }
       targets.insert(idx)
-      if let partnerID = transactions[idx].transferID,
-        let pIdx = transactions.firstIndex(where: { $0.id == partnerID }), pIdx != idx
+      if let partnerID = txs[idx].transferID,
+        let pIdx = txs.firstIndex(where: { $0.id == partnerID }), pIdx != idx
       {
         targets.insert(pIdx)
       }
     }
-    var writes: [(change: OutboxChange, monthKey: String)] = []
-    for i in targets.sorted() {
-      guard transactions[i].deletedAt != nil else { continue }
-      var next = transactions[i]
-      next.deletedAt = nil
-      next.updatedAt = max(Date(), next.updatedAt.addingTimeInterval(0.001))
-      transactions[i] = next
-      writes.append((.transaction(next), month.monthKey))
+    let ordered = targets.sorted()
+    var moved = 0
+    for chunk in ordered.chunked(into: Self.bulkChunkSize) {
+      var writes: [(change: OutboxChange, monthKey: String)] = []
+      for i in chunk {
+        if trash {
+          guard txs[i].deletedAt == nil else { continue }
+          var next = txs[i]
+          next.deletedAt = max(Date(), next.updatedAt.addingTimeInterval(0.001))
+          next.updatedAt = next.deletedAt!
+          txs[i] = next
+          indexUpsert(next)
+          writes.append((.transaction(next), month.monthKey))
+        } else {
+          guard txs[i].deletedAt != nil else { continue }
+          var next = txs[i]
+          next.deletedAt = nil
+          next.updatedAt = max(Date(), next.updatedAt.addingTimeInterval(0.001))
+          txs[i] = next
+          indexUpsert(next)
+          writes.append((.transaction(next), month.monthKey))
+        }
+      }
+      guard !writes.isEmpty else { continue }
+      outbox.append(contentsOf: writes)
+      moved += writes.count
     }
-    guard !writes.isEmpty else { return 0 }
-    outbox.append(contentsOf: writes)
-    persistSnapshot()
-    return writes.count
+    transactions = txs
+    if moved > 0 { persistSnapshot() }
+    return moved
+  }
+
+  // MARK: - Bulk edits (plan 09 phase 3)
+
+  /// Max rows per bulk write chunk: one outbox batch + one snapshot write
+  /// per chunk, so a 10k-row select-all never builds a giant batch.
+  public static let bulkChunkSize = 200
+
+  /// Bulk delete (trash) with undo. `BulkUndo.restoreIDs` holds exactly the
+  /// rows this call trashed — including transfer partners dragged in by the
+  /// trash path — so undo restores everything the call moved.
+  @discardableResult
+  public func bulkDelete(ids: [UUID]) -> BulkUndo {
+    let aliveBefore = Set(transactions.filter { $0.deletedAt == nil }.map(\.id))
+    let moved = trashTransactions(ids: ids)
+    var undo = BulkUndo()
+    // Diff the alive set (not the named ids): the trash path drags transfer
+    // partners, and undoing only the named rows would strand trashed halves.
+    undo.restoreIDs = Array(aliveBefore.subtracting(
+      transactions.filter { $0.deletedAt == nil }.map(\.id)))
+    undo.appliedCount = moved
+    return undo
+  }
+
+  /// Bulk restore with undo (inverse of `bulkDelete`).
+  @discardableResult
+  public func bulkRestore(ids: [UUID]) -> BulkUndo {
+    let trashedBefore = Set(transactions.filter { $0.deletedAt != nil }.map(\.id))
+    let moved = restoreTransactions(ids: ids)
+    var undo = BulkUndo()
+    // Diff the trashed set (see `bulkDelete`): dragged partners restore
+    // alongside, so undo must re-trash everything the call moved.
+    undo.trashIDs = Array(trashedBefore.subtracting(
+      transactions.filter { $0.deletedAt != nil }.map(\.id)))
+    undo.appliedCount = moved
+    return undo
+  }
+
+  /// Bulk clear/unclear over alive rows: skips unknown, trashed, and
+  /// already-matching rows. Chunked at 200. Returns undo with prior flags.
+  @discardableResult
+  public func bulkSetCleared(ids: [UUID], cleared: Bool) -> BulkUndo {
+    var undo = BulkUndo()
+    var txs = transactions
+    var targets: [Int] = []
+    for id in ids {
+      guard let idx = txs.firstIndex(where: { $0.id == id }),
+        txs[idx].deletedAt == nil,
+        txs[idx].cleared != cleared
+      else { continue }
+      targets.append(idx)
+    }
+    for chunk in targets.chunked(into: Self.bulkChunkSize) {
+      var writes: [(change: OutboxChange, monthKey: String)] = []
+      for idx in chunk {
+        undo.cleared[txs[idx].id] = txs[idx].cleared
+        txs[idx].cleared = cleared
+        txs[idx].updatedAt = max(
+          Date(), txs[idx].updatedAt.addingTimeInterval(0.001))
+        indexUpsert(txs[idx])
+        writes.append((.transaction(txs[idx]), month.monthKey))
+      }
+      outbox.append(contentsOf: writes)
+    }
+    transactions = txs
+    if !undo.cleared.isEmpty { persistSnapshot() }
+    undo.appliedCount = undo.cleared.count
+    return undo
+  }
+
+  /// Bulk recategorize ordinary rows: skips unknown/trashed rows, split
+  /// parents (their category is forced nil — fan-out owns spend), opening
+  /// markers, and transfer legs (movement, never spend). An unknown target
+  /// (unless `nil` = unassigned) refuses the whole call. Chunked at 200.
+  @discardableResult
+  public func bulkRecategorize(ids: [UUID], categoryID: UUID?) -> BulkUndo {
+    var undo = BulkUndo()
+    if let categoryID, findCategory(id: categoryID) == nil { return undo }
+    var txs = transactions
+    var targets: [Int] = []
+    for id in ids {
+      guard let idx = txs.firstIndex(where: { $0.id == id }) else { continue }
+      let tx = txs[idx]
+      guard tx.deletedAt == nil, !tx.isSplit, !tx.isOpeningBalance,
+        tx.transferID == nil, tx.categoryID != categoryID
+      else { continue }
+      targets.append(idx)
+    }
+    for chunk in targets.chunked(into: Self.bulkChunkSize) {
+      var writes: [(change: OutboxChange, monthKey: String)] = []
+      for idx in chunk {
+        undo.categories[txs[idx].id] = txs[idx].categoryID
+        bumpSpent(for: txs[idx], sign: -1)
+        txs[idx].categoryID = categoryID
+        txs[idx].updatedAt = max(
+          Date(), txs[idx].updatedAt.addingTimeInterval(0.001))
+        bumpSpent(for: txs[idx], sign: +1)
+        indexUpsert(txs[idx])
+        writes.append((.transaction(txs[idx]), month.monthKey))
+      }
+      outbox.append(contentsOf: writes)
+    }
+    transactions = txs
+    if !undo.categories.isEmpty { persistSnapshot() }
+    undo.appliedCount = undo.categories.count
+    return undo
+  }
+
+  /// Bulk reassign rows to another account: skips unknown/trashed rows,
+  /// opening markers (the opening balance IS the account baseline), and
+  /// transfer legs (their accounts are the pair linkage). An unknown target
+  /// (unless `nil` = unassigned) refuses the whole call. Chunked at 200.
+  @discardableResult
+  public func bulkReassignAccount(ids: [UUID], accountID: UUID?) -> BulkUndo {
+    var undo = BulkUndo()
+    if let accountID, account(id: accountID) == nil { return undo }
+    var txs = transactions
+    var targets: [Int] = []
+    for id in ids {
+      guard let idx = txs.firstIndex(where: { $0.id == id }) else { continue }
+      let tx = txs[idx]
+      guard tx.deletedAt == nil, !tx.isOpeningBalance, tx.transferID == nil,
+        tx.accountID != accountID
+      else { continue }
+      targets.append(idx)
+    }
+    for chunk in targets.chunked(into: Self.bulkChunkSize) {
+      var writes: [(change: OutboxChange, monthKey: String)] = []
+      for idx in chunk {
+        undo.accounts[txs[idx].id] = txs[idx].accountID
+        txs[idx].accountID = accountID
+        txs[idx].updatedAt = max(
+          Date(), txs[idx].updatedAt.addingTimeInterval(0.001))
+        indexUpsert(txs[idx])
+        writes.append((.transaction(txs[idx]), month.monthKey))
+      }
+      outbox.append(contentsOf: writes)
+    }
+    transactions = txs
+    if !undo.accounts.isEmpty { persistSnapshot() }
+    undo.appliedCount = undo.accounts.count
+    return undo
+  }
+
+  /// Apply the inverse of one bulk edit as chunked multi-batch writes (each
+  /// dimension walks its undo map in 200-row chunks with one outbox batch
+  /// per chunk; the snapshot persists once at the end). Returns how many
+  /// rows were restored.
+  @discardableResult
+  public func applyBulkUndo(_ undo: BulkUndo) -> Int {
+    var restored = 0
+    if !undo.restoreIDs.isEmpty {
+      restored += restoreTransactions(ids: undo.restoreIDs)
+    }
+    if !undo.trashIDs.isEmpty {
+      restored += trashTransactions(ids: undo.trashIDs)
+    }
+    // Local working copy (see `synthesizeMissingPayees`): one CoW copy for
+    // the flag/category/account lanes; each lane persists the snapshot when
+    // it mutates rows (the restore/trash lanes above persist their own).
+    // Outbox writes stay chunked at 200 rows per batch throughout.
+    var txs = transactions
+    var touched = false
+    if !undo.cleared.isEmpty {
+      for chunk in Array(undo.cleared.keys).chunked(into: Self.bulkChunkSize) {
+        var writes: [(change: OutboxChange, monthKey: String)] = []
+        for id in chunk {
+          guard let idx = txs.firstIndex(where: { $0.id == id }),
+            txs[idx].deletedAt == nil,
+            let before = undo.cleared[id],
+            txs[idx].cleared != before
+          else { continue }
+          txs[idx].cleared = before
+          txs[idx].updatedAt = max(
+            Date(), txs[idx].updatedAt.addingTimeInterval(0.001))
+          indexUpsert(txs[idx])
+          writes.append((.transaction(txs[idx]), month.monthKey))
+        }
+        guard !writes.isEmpty else { continue }
+        outbox.append(contentsOf: writes)
+        touched = true
+        restored += writes.count
+      }
+    }
+    if !undo.categories.isEmpty {
+      for chunk in Array(undo.categories.keys).chunked(into: Self.bulkChunkSize) {
+        var writes: [(change: OutboxChange, monthKey: String)] = []
+        for id in chunk {
+          guard let idx = txs.firstIndex(where: { $0.id == id }),
+            txs[idx].deletedAt == nil,
+            !txs[idx].isOpeningBalance,
+            // Undo must never put a category on a split parent (recategorize
+            // skips them — the fan-out owns spend, and a parent category
+            // would double-count intent).
+            !txs[idx].isSplit,
+            txs[idx].transferID == nil
+          else { continue }
+          let before = undo.categories[id] ?? nil
+          guard txs[idx].categoryID != before else { continue }
+          bumpSpent(for: txs[idx], sign: -1)
+          txs[idx].categoryID = before
+          txs[idx].updatedAt = max(
+            Date(), txs[idx].updatedAt.addingTimeInterval(0.001))
+          bumpSpent(for: txs[idx], sign: +1)
+          indexUpsert(txs[idx])
+          writes.append((.transaction(txs[idx]), month.monthKey))
+        }
+        guard !writes.isEmpty else { continue }
+        outbox.append(contentsOf: writes)
+        touched = true
+        restored += writes.count
+      }
+    }
+    if !undo.accounts.isEmpty {
+      for chunk in Array(undo.accounts.keys).chunked(into: Self.bulkChunkSize) {
+        var writes: [(change: OutboxChange, monthKey: String)] = []
+        for id in chunk {
+          guard let idx = txs.firstIndex(where: { $0.id == id }),
+            txs[idx].deletedAt == nil,
+            !txs[idx].isOpeningBalance,
+            txs[idx].transferID == nil
+          else { continue }
+          let before = undo.accounts[id] ?? nil
+          guard txs[idx].accountID != before else { continue }
+          txs[idx].accountID = before
+          txs[idx].updatedAt = max(
+            Date(), txs[idx].updatedAt.addingTimeInterval(0.001))
+          indexUpsert(txs[idx])
+          writes.append((.transaction(txs[idx]), month.monthKey))
+        }
+        guard !writes.isEmpty else { continue }
+        outbox.append(contentsOf: writes)
+        touched = true
+        restored += writes.count
+      }
+    }
+    if touched {
+      // Assign back ONLY when the undo maps mutated rows: the restore/trash
+      // paths above persist their own writes, and assigning back this
+      // function's (now stale) working copy would clobber them.
+      transactions = txs
+      persistSnapshot()
+    }
+    return restored
   }
 
   /// Permanently remove every trashed transaction. Each removal enqueues a
@@ -500,6 +897,7 @@ public final class BudgetStore: ObservableObject {
         expungedUnassignedCents += tx.amountCents
       }
       transactions.remove(at: idx)
+      indexRemove(id: id)
       mutated = true
       if let partnerID, partnerID != id,
         transactions.contains(where: { $0.id == partnerID })
@@ -595,6 +993,12 @@ public final class BudgetStore: ObservableObject {
           mergedAliases.append(row)
         }
       }
+      // A peer's newer disk rows change resolution: advance the generation
+      // so alias caches and the search index rebuild (plan 09 freshness).
+      // Pure local writes skip the bump — incremental index upserts stay.
+      if mergedPayees != payees || mergedAliases != aliases {
+        bumpPayeeLedgerVersion()
+      }
     }
     payees = mergedPayees
     aliases = mergedAliases
@@ -650,21 +1054,82 @@ public final class BudgetStore: ObservableObject {
   public func matchPayee(raw: String) -> Payee? {
     let needle = raw.trimmingCharacters(in: .whitespacesAndNewlines)
     guard !needle.isEmpty else { return nil }
-    let live = Dictionary(
-      uniqueKeysWithValues: payees.filter { !$0.tombstone }.map { ($0.id, $0) })
+    let lookup = cachedAliasLookup()
+    // Values read fresh through indices (never cached copies): favorite /
+    // default-category edits don't bump the generation, but their values
+    // must still read current.
+    if let hitID = lookup.exact[needle.lowercased()],
+      let i = lookup.live[hitID], !payees[i].tombstone
+    {
+      return payees[i]
+    }
+    // Folding edge-case fallback: `lowercased()` keys miss pairs that only
+    // full case-folding equates. Linear scan preserves exact semantics —
+    // against the cached index table, never a per-alias ledger scan.
     for alias in aliases where !alias.tombstone && alias.match == .exact {
-      guard live[alias.payeeID] != nil else { continue }
+      guard let i = lookup.live[alias.payeeID], !payees[i].tombstone else { continue }
       if alias.pattern.compare(needle, options: .caseInsensitive) == .orderedSame {
-        return live[alias.payeeID]
+        return payees[i]
       }
     }
-    let contains = aliases.filter { !$0.tombstone && $0.match == .contains }
-      .sorted { $0.position < $1.position }
-    for alias in contains {
-      guard let target = live[alias.payeeID], !alias.pattern.isEmpty else { continue }
-      if needle.localizedCaseInsensitiveContains(alias.pattern) { return target }
+    for rule in lookup.contains {
+      guard let i = lookup.live[rule.payeeID], !payees[i].tombstone else { continue }
+      if needle.localizedCaseInsensitiveContains(rule.pattern) { return payees[i] }
     }
     return nil
+  }
+
+  /// Cached alias resolution tables (perf): live/all rows by INDEX into
+  /// `payees` (never value copies — favorite/default edits read fresh
+  /// without a rebuild), exact map (alias-array order, first wins),
+  /// contains list (`position` order). Rebuilt lazily whenever the payee
+  /// ledger generation advances, so entry/sync/batch paths share one build
+  /// per generation instead of scanning per row. A rebuild is linear
+  /// (hashed); the pre-cache code was quadratic per row (linear scan per
+  /// alias). Tombstones recheck at use (belt-and-suspenders: every
+  /// tombstone path bumps, so the check never fires).
+  private struct AliasLookup {
+    var live: [UUID: Int] = [:]
+    /// All rows by index (tombstoned included): backs merge-forwarding
+    /// walks without linear scans.
+    var all: [UUID: Int] = [:]
+    var exact: [String: UUID] = [:]
+    var contains: [(pattern: String, payeeID: UUID)] = []
+  }
+
+  private var aliasLookupCache = AliasLookup()
+  // Sentinel: the ledger loads pre-existing rows from disk (no mutation,
+  // no version bump), so the first lookup must always build.
+  private var aliasLookupVersion: UInt64 = .max
+
+  private func cachedAliasLookup() -> AliasLookup {
+    if aliasLookupVersion != payeeLedgerVersion {
+      // Last-wins on (shouldn't-happen) duplicate ids: stored arrays keep
+      // the one-row-per-id invariant, so this only fires on corrupt state —
+      // never crash derived caches on it.
+      var live: [UUID: Int] = [:]
+      var all: [UUID: Int] = [:]
+      for (i, row) in payees.enumerated() {
+        if all[row.id] == nil { all[row.id] = i }
+        if !row.tombstone, live[row.id] == nil { live[row.id] = i }
+      }
+      var lookup = AliasLookup()
+      lookup.live = live
+      lookup.all = all
+      for alias in aliases where !alias.tombstone && alias.match == .exact {
+        guard live[alias.payeeID] != nil else { continue }
+        if lookup.exact[alias.pattern.lowercased()] == nil {
+          lookup.exact[alias.pattern.lowercased()] = alias.payeeID
+        }
+      }
+      lookup.contains = aliases
+        .filter { !$0.tombstone && $0.match == .contains && !$0.pattern.isEmpty }
+        .sorted { $0.position < $1.position }
+        .map { ($0.pattern, $0.payeeID) }
+      aliasLookupCache = lookup
+      aliasLookupVersion = payeeLedgerVersion
+    }
+    return aliasLookupCache
   }
 
   /// Resolve-or-create (plan 03 §3): a hit returns the canonical row with no
@@ -681,21 +1146,23 @@ public final class BudgetStore: ObservableObject {
     let id = DeterministicID.uuid(domain: "payee", key: trimmed.lowercased())
     let aliasID = DeterministicID.uuid(domain: "payee-alias", key: "\(id.uuidString):exact")
     var sidecars: [OutboxChange] = []
-    if let idx = payees.firstIndex(where: { $0.id == id }) {
-      // Resurrect a tombstoned row explicitly (merge undo path reuses
-      // `restorePayee`; this only fires when silent synthesis meets a
-      // tombstone, which keeps the tombstone — history stays deleted).
-      // Monotonic clock (see `setPayeeFavorite`).
-      if !silent, payees[idx].tombstone {
-        payees[idx].tombstone = false
-        payees[idx].name = trimmed
-        payees[idx].updatedAt = max(clock, payees[idx].updatedAt.addingTimeInterval(0.001))
-        sidecars.append(.payee(payees[idx]))
-      }
-    } else {
+    // Existence via the cached table (O(1)); the linear index scan runs
+    // only on the rare explicit-resurrection path.
+    if cachedAliasLookup().all[id] == nil {
       let row = Payee(id: id, name: trimmed, updatedAt: clock)
       payees.append(row)
       sidecars.append(.payee(row))
+    } else if let idx = payees.firstIndex(where: { $0.id == id }), !silent,
+      payees[idx].tombstone
+    {
+      // Resurrect a tombstoned row explicitly (merge undo path reuses
+      // `restorePayee`; silent synthesis meeting a tombstone keeps the
+      // tombstone — history stays deleted).
+      // Monotonic clock (see `setPayeeFavorite`).
+      payees[idx].tombstone = false
+      payees[idx].name = trimmed
+      payees[idx].updatedAt = max(clock, payees[idx].updatedAt.addingTimeInterval(0.001))
+      sidecars.append(.payee(payees[idx]))
     }
     if aliases.firstIndex(where: { $0.id == aliasID }) == nil {
       let alias = PayeeAlias(
@@ -706,6 +1173,7 @@ public final class BudgetStore: ObservableObject {
     }
     // No persistence here: callers batch the ledger write with their
     // snapshot write (single write per mutation, matching `save(enqueue:)`).
+    if !sidecars.isEmpty { bumpPayeeLedgerVersion() }
     return (payees.first(where: { $0.id == id })!, silent ? [] : sidecars)
   }
 
@@ -754,21 +1222,112 @@ public final class BudgetStore: ObservableObject {
 
   /// Synthesize rows for legacy strings (plan 03 §4.1): every transaction
   /// with an empty link resolves silently (deterministic, no enqueue).
+  /// Batched: one exact-pattern map + one ordered contains list serve all
+  /// rows, so a 10k-row first open stays linear instead of quadratic.
+  /// Resolution semantics match `matchPayee`/`resolvePayee` exactly (exact
+  /// aliases in array order with a linear fallback for folding edge cases,
+  /// then `contains` in `position` order, then deterministic creation —
+  /// tombstoned deterministic rows stay tombstoned under silent synthesis).
   /// Returns true when state mutated (caller persists).
   @discardableResult
   private func synthesizeMissingPayees() -> Bool {
     var mutated = false
-    for i in transactions.indices {
-      guard transactions[i].payeeID == nil else { continue }
-      let raw = (transactions[i].importedName ?? transactions[i].payee)
+    // Last-wins on (shouldn't-happen) duplicate ids: stored arrays keep
+    // the one-row-per-id invariant, so this only fires on corrupt state —
+    // never crash derived caches on it.
+    var live = Dictionary(
+      payees.filter { !$0.tombstone }.map { ($0.id, $0) },
+      uniquingKeysWith: { _, new in new })
+    var exact: [String: UUID] = [:]
+    for alias in aliases where !alias.tombstone && alias.match == .exact {
+      guard live[alias.payeeID] != nil else { continue }
+      exact[alias.pattern.lowercased()] = exact[alias.pattern.lowercased()] ?? alias.payeeID
+    }
+    let containsRules = aliases
+      .filter { !$0.tombstone && $0.match == .contains && !$0.pattern.isEmpty }
+      .sorted { $0.position < $1.position }
+    var byID = Dictionary(payees.map { ($0.id, $0) },
+        uniquingKeysWith: { _, new in new })
+    var createdPayees: [Payee] = []
+    var aliasIDs = Set(aliases.map(\.id))
+    var createdAliases: [PayeeAlias] = []
+    // Local working copy: element-wise mutation of the stored array would
+    // trip copy-on-write on EVERY row (the snapshot buffer is shared), so
+    // mutate locally and assign back once — one copy total, not N.
+    var txs = transactions
+    for i in txs.indices {
+      guard txs[i].payeeID == nil else { continue }
+      let tx = txs[i]
+      let raw = (tx.payee.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        ? (tx.importedName ?? "") : tx.payee)
         .trimmingCharacters(in: .whitespacesAndNewlines)
       guard !raw.isEmpty else { continue }
-      var tx = transactions[i]
-      _ = preparePayeeLink(for: &tx, fillCategory: false, clock: .distantPast, silent: true)
-      transactions[i] = tx
+      var row: Payee? = nil
+      if let hitID = exact[raw.lowercased()] {
+        row = live[hitID] ?? byID[hitID]
+      }
+      if row == nil {
+        // Folding edge-case fallback: linear exact scan in alias-array
+        // order (first wins), like `matchPayee` — but against the LOCAL
+        // tables, never a per-row ledger scan.
+        for alias in aliases where !alias.tombstone && alias.match == .exact {
+          guard live[alias.payeeID] != nil else { continue }
+          if alias.pattern.compare(raw, options: .caseInsensitive) == .orderedSame {
+            row = live[alias.payeeID]
+            break
+          }
+        }
+      }
+      if row == nil {
+        for rule in containsRules {
+          guard let target = live[rule.payeeID] else { continue }
+          if raw.localizedCaseInsensitiveContains(rule.pattern) {
+            row = target
+            break
+          }
+        }
+      }
+      if row == nil {
+        let id = DeterministicID.uuid(domain: "payee", key: raw.lowercased())
+        if let existing = byID[id] {
+          // Deterministic resurrection stays silent: a tombstoned row keeps
+          // its tombstone (history stays deleted), like `resolvePayee`.
+          row = existing
+        } else {
+          let fresh = Payee(id: id, name: raw, updatedAt: .distantPast)
+          byID[id] = fresh
+          live[id] = fresh
+          if exact[raw.lowercased()] == nil { exact[raw.lowercased()] = id }
+          createdPayees.append(fresh)
+          let aliasID = DeterministicID.uuid(
+            domain: "payee-alias", key: "\(id.uuidString):exact")
+          if !aliasIDs.contains(aliasID) {
+            aliasIDs.insert(aliasID)
+            createdAliases.append(
+              PayeeAlias(
+                id: aliasID, payeeID: id, pattern: raw, match: .exact,
+                position: 0, updatedAt: .distantPast))
+          }
+          row = fresh
+        }
+      }
+      guard let resolved = row else { continue }
+      txs[i].payeeID = resolved.id
+      txs[i].payee = resolved.name
+      txs[i].importedName = raw
       mutated = true
     }
-    if mutated { savePayeeLedger() }
+    transactions = txs
+    if !createdPayees.isEmpty {
+      payees.append(contentsOf: createdPayees)
+      aliases.append(contentsOf: createdAliases)
+    }
+    if mutated {
+      // Silent synthesis still changes resolution: publish the generation
+      // so alias caches and the search index observe the new rows.
+      bumpPayeeLedgerVersion()
+      savePayeeLedger()
+    }
     return mutated
   }
 
@@ -781,6 +1340,8 @@ public final class BudgetStore: ObservableObject {
     payees[idx].favorite = favorite
     payees[idx].updatedAt = max(Date(), payees[idx].updatedAt.addingTimeInterval(0.001))
     outbox.append(.payee(payees[idx]), monthKey: "")
+    // Value-only: refreshes query favorites, never the index or alias tables.
+    payeeValuesVersion &+= 1
     savePayeeLedger()
   }
 
@@ -795,6 +1356,8 @@ public final class BudgetStore: ObservableObject {
     payees[idx].defaultCategoryID = categoryID
     payees[idx].updatedAt = max(Date(), payees[idx].updatedAt.addingTimeInterval(0.001))
     outbox.append(.payee(payees[idx]), monthKey: "")
+    // Value-only (see `setPayeeFavorite`).
+    payeeValuesVersion &+= 1
     savePayeeLedger()
   }
 
@@ -814,12 +1377,17 @@ public final class BudgetStore: ObservableObject {
     let at = Date()
     var household: [OutboxChange] = []
     var txWrites: [OutboxChange] = []
-    for i in transactions.indices where transactions[i].payeeID == loserID {
-      transactions[i].payeeID = winnerID
-      transactions[i].payee = winner.name
-      transactions[i].updatedAt = max(at, transactions[i].updatedAt.addingTimeInterval(0.001))
-      txWrites.append(.transaction(transactions[i]))
+    // Local working copy (see `synthesizeMissingPayees`): one CoW copy
+    // total instead of one per reassigned row.
+    var txs = transactions
+    for i in txs.indices where txs[i].payeeID == loserID {
+      txs[i].payeeID = winnerID
+      txs[i].payee = winner.name
+      txs[i].updatedAt = max(at, txs[i].updatedAt.addingTimeInterval(0.001))
+      indexUpsert(txs[i])
+      txWrites.append(.transaction(txs[i]))
     }
+    transactions = txs
     for i in aliases.indices
     where aliases[i].payeeID == loserID && !aliases[i].tombstone {
       aliases[i].payeeID = winnerID
@@ -838,6 +1406,7 @@ public final class BudgetStore: ObservableObject {
     if !txWrites.isEmpty {
       outbox.append(contentsOf: txWrites.map { ($0, month.monthKey) })
     }
+    bumpPayeeLedgerVersion()
     savePayeeLedger()
     persistSnapshot()
   }
@@ -852,6 +1421,7 @@ public final class BudgetStore: ObservableObject {
     payees[idx].mergedInto = nil
     payees[idx].updatedAt = max(Date(), payees[idx].updatedAt.addingTimeInterval(0.001))
     outbox.append(.payee(payees[idx]), monthKey: "")
+    bumpPayeeLedgerVersion()
     savePayeeLedger()
   }
 
@@ -868,17 +1438,20 @@ public final class BudgetStore: ObservableObject {
       let stored = payees[idx]
       if row.updatedAt > stored.updatedAt {
         payees[idx] = row
+        bumpPayeeLedgerVersion()
         return true
       }
       if row.updatedAt == stored.updatedAt, row != stored,
         row.updatedAt == .distantPast, row.name < stored.name
       {
         payees[idx] = row
+        bumpPayeeLedgerVersion()
         return true
       }
       return false
     }
     payees.append(row)
+    bumpPayeeLedgerVersion()
     return true
   }
 
@@ -890,17 +1463,20 @@ public final class BudgetStore: ObservableObject {
       let stored = aliases[idx]
       if row.updatedAt > stored.updatedAt {
         aliases[idx] = row
+        bumpPayeeLedgerVersion()
         return true
       }
       if row.updatedAt == stored.updatedAt, row != stored,
         row.updatedAt == .distantPast, row.pattern < stored.pattern
       {
         aliases[idx] = row
+        bumpPayeeLedgerVersion()
         return true
       }
       return false
     }
     aliases.append(row)
+    bumpPayeeLedgerVersion()
     return true
   }
 
@@ -1076,6 +1652,7 @@ public final class BudgetStore: ObservableObject {
     _ = preparePayeeLink(for: &opening, fillCategory: false, clock: Date(), silent: true)
     opening.accountID = row.id
     transactions.append(opening)
+    indexUpsert(opening)
     outbox.append(
       contentsOf: [(.account(row), ""), (.transaction(opening), month.monthKey)])
     saveAccountLedger()
@@ -1186,6 +1763,8 @@ public final class BudgetStore: ObservableObject {
     inn.categoryID = nil
     transactions.append(out)
     transactions.append(inn)
+    indexUpsert(out)
+    indexUpsert(inn)
     outbox.append(
       contentsOf: [(.transaction(out), month.monthKey), (.transaction(inn), month.monthKey)])
     savePayeeLedger()
@@ -1771,7 +2350,10 @@ public final class BudgetStore: ObservableObject {
   /// `BudgetStore` owns one month file; cross-month payloads go to the
   /// engine's deferred queue).
   public func applyRemoteChange(monthKey: String, change: OutboxChange) {
-    guard applyOneInMemory(monthKey: monthKey, change: change) else { return }
+    var noHint: BatchIndex? = nil
+    guard applyOneInMemory(monthKey: monthKey, change: change, indexHint: &noHint) else {
+      return
+    }
     persistSnapshot()
   }
 
@@ -1783,10 +2365,17 @@ public final class BudgetStore: ObservableObject {
   public func applyRemoteBatch(
     _ batch: [(monthKey: String, change: OutboxChange)], monthKey: String
   ) throws {
+    // Force a uniquely-referenced buffer once: per-row appends/replaces
+    // below must not trip copy-on-write per envelope (the snapshot buffer
+    // is shared with the decoded snapshot), or a 500-envelope page pays
+    // 500 full-array copies. Likewise the id→index hint below keeps the
+    // LWW existence check O(1) per envelope instead of a linear scan.
+    transactions = Array(transactions)
+    var hint: BatchIndex? = BatchIndex(transactions: transactions)
     var mutated = false
     for (scope, change) in batch {
       guard scope == monthKey else { continue }
-      if applyOneInMemory(monthKey: scope, change: change) {
+      if applyOneInMemory(monthKey: scope, change: change, indexHint: &hint) {
         mutated = true
       }
     }
@@ -1794,10 +2383,62 @@ public final class BudgetStore: ObservableObject {
     try persistSnapshotThrowing()
   }
 
+  /// Id→index hint for batch applies (plan 09 perf): keeps the LWW
+  /// existence check O(1) per envelope. Entries are verified against the
+  /// live array on use (`transactions[i].id == id`), so appends, replaces,
+  /// and index-shifting deletes stay correct — a stale entry just falls
+  /// back to a linear scan and refreshes.
+  private struct BatchIndex {
+    var byID: [UUID: Int]
+    /// Whether a miss is authoritatively absent. An index-shifting delete
+    /// (expunge) clears this: later lookups fall back to a linear scan and
+    /// refresh until the map is rebuilt. Appends/replaces never shift.
+    var authoritative: Bool
+
+    init(transactions: [BudgetTransaction]) {
+      // Last-wins, like the other derived caches (see `synthesizeMissingPayees`).
+      byID = Dictionary(
+        transactions.indices.map { (transactions[$0].id, $0) },
+        uniquingKeysWith: { _, new in new })
+      authoritative = true
+    }
+
+    mutating func index(of id: UUID, in transactions: [BudgetTransaction]) -> Int? {
+      if let i = byID[id], i < transactions.count, transactions[i].id == id {
+        return i
+      }
+      // Complete map + verified miss = authoritatively absent (no scan).
+      if authoritative { return nil }
+      if let i = transactions.firstIndex(where: { $0.id == id }) {
+        byID[id] = i
+        return i
+      }
+      return nil
+    }
+
+    mutating func noteAppended(id: UUID, at index: Int) {
+      byID[id] = index
+    }
+
+    mutating func noteRemoved(id: UUID) {
+      byID.removeValue(forKey: id)
+      authoritative = false
+    }
+  }
+
+  /// Single transaction lookup for a batch: the hint when present
+  /// (authoritative, O(1)), else a linear scan.
+  private func batchLookup(id: UUID, hint: inout BatchIndex?) -> Int? {
+    if hint != nil { return hint?.index(of: id, in: transactions) }
+    return transactions.firstIndex(where: { $0.id == id })
+  }
+
   /// In-memory apply without persistence. Returns true when state mutated
   /// (caller decides whether to persist). Wrong-month entries return false.
   @discardableResult
-  private func applyOneInMemory(monthKey: String, change: OutboxChange) -> Bool {
+  private func applyOneInMemory(
+    monthKey: String, change: OutboxChange, indexHint: inout BatchIndex?
+  ) -> Bool {
     guard monthKey == month.monthKey else { return false }
     switch change {
     case .income(let cents):
@@ -1838,7 +2479,10 @@ public final class BudgetStore: ObservableObject {
       // A tombstone at-or-newer than the live version wins (delete holds);
       // a strictly newer live version resurrects (restore wins) and clears it.
       if let buried = tombstones[tx.id], buried >= tx.updatedAt { return false }
-      if let idx = transactions.firstIndex(where: { $0.id == tx.id }) {
+      // Single lookup per envelope (plan 09 perf): synthesis below never
+      // moves transaction indices, so the replace site reuses this.
+      let existingIdx = batchLookup(id: tx.id, hint: &indexHint)
+      if let idx = existingIdx {
         // LWW: stored ties-or-newer win (re-delivery is a no-op).
         guard tx.updatedAt > transactions[idx].updatedAt else { return false }
       }
@@ -1853,23 +2497,31 @@ public final class BudgetStore: ObservableObject {
         var probe = tx
         _ = preparePayeeLink(for: &probe, fillCategory: false, clock: .distantPast, silent: true)
         tx = probe
-      } else if !payees.contains(where: { $0.id == tx.payeeID }) {
+      } else if tx.payeeID.flatMap({ cachedAliasLookup().all[$0] }) == nil {
         payees.append(Payee(id: tx.payeeID!, name: tx.payee, updatedAt: .distantPast))
+        // Ledger mutated: publish the generation, or a later silent
+        // lookup in the same batch misses this row and appends a duplicate.
+        bumpPayeeLedgerVersion()
       }
       if payees.count != payeesBefore || aliases.count != aliasesBefore {
         savePayeeLedger()
       }
-      if let idx = transactions.firstIndex(where: { $0.id == tx.id }) {
+      if let idx = existingIdx, idx < transactions.count,
+        transactions[idx].id == tx.id
+      {
         // A strictly newer remote row replaces with a spent-delta adjustment.
         let old = transactions[idx]
         bumpSpent(for: old, sign: -1)
         transactions[idx] = tx
         bumpSpent(for: tx, sign: +1)
+        indexUpsert(tx)
         if tombstones[tx.id] != nil { tombstones.removeValue(forKey: tx.id) }
         return true
       }
       transactions.append(tx)
+      indexHint?.noteAppended(id: tx.id, at: transactions.count - 1)
       bumpSpent(for: tx, sign: +1)
+      indexUpsert(tx)
       if tombstones[tx.id] != nil { tombstones.removeValue(forKey: tx.id) }
       return true
     case .deleteTransaction(let id, let at):
@@ -1878,10 +2530,12 @@ public final class BudgetStore: ObservableObject {
       // ignore it without recording, so the concurrent newer version is not
       // clobbered when it arrives. Otherwise drop the row via `expunge`
       // (tombstone recorded, unassigned spend preserved).
-      if let idx = transactions.firstIndex(where: { $0.id == id }) {
+      if let idx = batchLookup(id: id, hint: &indexHint) {
         guard at > transactions[idx].updatedAt else { return false }
       }
-      return expunge(id: id, at: at)
+      let removed = expunge(id: id, at: at)
+      if removed { indexHint?.noteRemoved(id: id) }
+      return removed
     case .payee(let row):
       // Household rows applied at store level (the engine routes them through
       // the registered batch appliers instead). Same LWW rule; the caller
@@ -2312,4 +2966,16 @@ func moveAside(_ url: URL) {
   let dst = url.deletingLastPathComponent()
     .appendingPathComponent("\(url.lastPathComponent).corrupt-\(stamp)")
   try? FileManager.default.moveItem(at: url, to: dst)
+}
+
+extension Array {
+  /// Fixed-size slices (last slice may be short). Empty input → no slices.
+  /// Backs the plan-09 200-cap chunked bulk writes. File-local: the only
+  /// caller is `BudgetStore`.
+  fileprivate func chunked(into size: Int) -> [[Element]] {
+    guard size > 0, !isEmpty else { return [] }
+    return stride(from: 0, to: count, by: size).map {
+      Array(self[$0..<Swift.min($0 + size, count)])
+    }
+  }
 }

@@ -776,97 +776,11 @@ func dollarsText(cents: Int) -> String {
 /// starting-balance field, where overdrawn accounts are real) or `+`. The
 /// magnitude rules are unchanged; `-0` parses as `0`. Callers that must stay
 /// non-negative keep the default.
-func centsFromDollars(_ text: String, signed: Bool = false) -> Int? {
-  var s = text.trimmingCharacters(in: .whitespacesAndNewlines)
-  guard !s.isEmpty else { return nil }
-  var negative = false
-  if signed {
-    if s.hasPrefix("-") {
-      negative = true
-      s = String(s.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
-    } else if s.hasPrefix("+") {
-      s = String(s.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
-    }
-  }
-  var decimalSep = Locale.current.decimalSeparator ?? "."
-  if decimalSep.isEmpty { decimalSep = "." }
-  let groupingSep = Locale.current.groupingSeparator ?? ""
-  let hasGrouping = !groupingSep.isEmpty && groupingSep != decimalSep
-
-  // Space-like characters (regular space, NBSP, narrow NBSP, thin space) are
-  // grouping separators in some locales (e.g. fr-FR) and visual noise in
-  // others. Normalize them to the locale grouping separator when it is
-  // space-like so placement gets validated strictly; otherwise drop them.
-  let spaceVariants = [" ", "\u{00A0}", "\u{202F}", "\u{2009}"] // space, NBSP, narrow NBSP, thin space
-  let groupingIsSpace = hasGrouping && spaceVariants.contains(groupingSep)
-  for variant in spaceVariants
-  where variant != decimalSep && (!hasGrouping || variant != groupingSep) {
-    s = s.replacingOccurrences(of: variant, with: groupingIsSpace ? groupingSep : "")
-  }
-  guard !s.isEmpty else { return nil }
-
-  // Full-string validation: only ASCII digits plus the two locale separators.
-  // This rejects trailing garbage ("12abc"), exponents ("1e20"), signs
-  // ("-5"), and words ("inf", "nan") with no second pass needed.
-  var digitCount = 0
-  for ch in s {
-    if ch.isASCII && ch.isNumber {
-      digitCount += 1
-    } else {
-      let token = String(ch)
-      if token != decimalSep && (!hasGrouping || token != groupingSep) {
-        return nil
-      }
-    }
-  }
-  guard digitCount > 0 else { return nil }
-
-  // At most one decimal separator; the fraction is digits only (it may be
-  // empty, so a trailing separator reads as whole dollars).
-  let parts = s.components(separatedBy: decimalSep)
-  guard parts.count <= 2 else { return nil }
-  var intPart = parts[0]
-  let fracPart = parts.count == 2 ? parts[1] : ""
-  guard fracPart.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
-
-  // Grouping separators must sit in valid thousands positions: 1–3 leading
-  // digits followed by groups of exactly 3.
-  if hasGrouping, intPart.contains(groupingSep) {
-    let groups = intPart.components(separatedBy: groupingSep)
-    guard groups.count >= 2,
-      let first = groups.first,
-      (1...3).contains(first.count),
-      first.allSatisfy({ $0.isASCII && $0.isNumber })
-    else { return nil }
-    for group in groups.dropFirst() {
-      guard group.count == 3, group.allSatisfy({ $0.isASCII && $0.isNumber }) else {
-        return nil
-      }
-    }
-    intPart = groups.joined()
-  }
-  guard intPart.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
-
-  // Normalized form is now strictly digits with at most one "." — safe for
-  // Decimal(string:) with no residual locale dependence.
-  let normalized = "\(intPart.isEmpty ? "0" : intPart)\(parts.count == 2 ? ".\(fracPart)" : "")"
-  guard let decimal = Decimal(string: normalized), !decimal.isNaN, decimal >= 0 else {
-    return nil
-  }
-  // Round fractional cents to the nearest cent instead of truncating
-  // (1.999 → 200, 1.994 → 199).
-  let scaled = decimal * 100
-  var rounded = Decimal()
-  var mutable = scaled
-  NSDecimalRound(&rounded, &mutable, 0, .plain)
-  let centsNumber = NSDecimalNumber(decimal: rounded)
-  if centsNumber == NSDecimalNumber.notANumber { return nil }
-  let asDouble = centsNumber.doubleValue
-  guard asDouble.isFinite, asDouble >= 0, asDouble <= Double(maxAmountCents) else { return nil }
-  let cents = centsNumber.int64Value
-  guard cents >= 0, cents <= Int64(maxAmountCents) else { return nil }
-  let magnitude = Int(cents)
-  return negative ? -magnitude : magnitude
+///
+/// Thin wrapper over `Money.parseCents` (the query engine's amount-word
+/// matching normalizes through the same parser — plan 09 §6 locked).
+func centsFromDollars(_ text: String, signed: Bool = false, locale: Locale = .current) -> Int? {
+  Money.parseCents(text, signed: signed, locale: locale)
 }
 
 /// "2026-12" → "December 2026" (falls back to the raw key).
