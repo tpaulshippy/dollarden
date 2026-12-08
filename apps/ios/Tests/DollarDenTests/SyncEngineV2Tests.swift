@@ -250,6 +250,58 @@ final class SyncEngineV2Tests: XCTestCase {
     XCTAssertEqual(again, 0)
   }
 
+  // MARK: - Future-schema payloads preserve without applying (P1-2)
+
+  func testFutureSchemaPayloadPreservedWithoutApply() async throws {
+    // An envelope that decrypts cleanly but carries a shape this client
+    // cannot decode (a future writer's new `OutboxChange` case) is a
+    // future schema, NOT corruption: preserve-without-apply (version
+    // recorded, counted once, no warning) instead of skip-and-warn every
+    // pull. Matches the unknown-entity policy.
+    try requiresKeychain()
+    let (savedID, savedSeed) = stashDevice()
+    defer { restoreDevice(id: savedID, seed: savedSeed) }
+    _ = try DeviceAuth.ensureCredentials()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (hid, _, hash, kid, saved) = try makeHousehold()
+    defer { cleanupHousehold(id: hid, hash: hash, saved: saved, dir: nil) }
+
+    let (store, outbox) = try await seedStore(monthKey: "2026-12", dir: dir)
+    let client = SyncClient(baseURL: URL(string: "http://localhost:5006")!)
+    let engine = await SyncEngine(client: client, outbox: outbox)
+
+    let futureJSON = """
+      {"monthKey":"2026-12","entity":"outbox","change":{"futureWidget":{"id":"\(UUID().uuidString)"}}}
+      """.data(using: .utf8)!
+    let key = try await engine.v2FileKey(householdId: hid)
+    let (nonceB64, ctB64) = try SyncEngine.sealOnePlaintext(futureJSON, key: key)
+    let future = SyncClient.E2EEnvelope(
+      kid: kid, householdHash: hash, id: UUID().uuidString,
+      updatedAt: "2026-12-06T00:00:00.000Z", deviceId: UUID().uuidString,
+      nonce: nonceB64, ciphertext: ctB64)
+
+    let applied = try await engine.applyRemoteEnvelopes(
+      [future], hash: hash, householdId: hid, store: store)
+    XCTAssertEqual(applied, 1, "future-schema counts once without applying")
+    let __skipped = await engine.lastSkippedCount
+    XCTAssertEqual(__skipped, 0, "future-schema is not corruption: no skip")
+    let __warn = await engine.lastSyncWarning
+    XCTAssertNil(__warn, "future-schema warns never, not every pull")
+    let versions = await engine.v2LoadAppliedVersions(hash: hash)
+    XCTAssertNotNil(versions[future.id], "version recorded so the relay resends never")
+
+    // Re-pull: the recorded version skips without decrypting — still no
+    // warning, still no apply.
+    let again = try await engine.applyRemoteEnvelopes(
+      [future], hash: hash, householdId: hid, store: store)
+    XCTAssertEqual(again, 0)
+    let __skipped2 = await engine.lastSkippedCount
+    XCTAssertEqual(__skipped2, 0)
+    let __warn2 = await engine.lastSyncWarning
+    XCTAssertNil(__warn2)
+  }
+
   // MARK: - Deferred round-trip
 
   func testDeferredRoundTrip() async throws {

@@ -475,6 +475,10 @@ public final class SyncEngine: ObservableObject {
   /// drained.
   @discardableResult
   public func replayDeferred(monthKey: String, store: BudgetStore) async throws -> Int {
+    // Closed months stay immutable (plan 11 P0-2): the queue is retained
+    // for a later reopen instead of drained — the applier would no-op and
+    // the delete below would silently lose the parked envelopes.
+    guard !store.isClosed else { return 0 }
     let directory = store.directoryURL
     // File read hops off the main thread; decode is pure.
     let queuedOpt = await Task.detached(priority: .userInitiated) {
@@ -576,10 +580,20 @@ public final class SyncEngine: ObservableObject {
   public func openEnvelope(
     _ envelope: SyncClient.E2EEnvelope, householdId: String
   ) throws -> V2Payload {
+    try Self.decodePayload(try openEnvelopeData(envelope, householdId: householdId))
+  }
+
+  /// Decrypt stage only (no JSON decode): returns the sealed plaintext.
+  /// Lets the pull path distinguish transport/decrypt failures (skip + warn,
+  /// retried next pull) from a cleanly-opened but undecodable payload
+  /// (future schema — preserved without applying, version-recorded so it
+  /// warns once, never every pull).
+  public func openEnvelopeData(
+    _ envelope: SyncClient.E2EEnvelope, householdId: String
+  ) throws -> Data {
     let combined = try Self.decodeEnvelopeWire(envelope)
-    let plaintext: Data
     do {
-      plaintext = try E2EKeyManager.open(combined, fileID: householdId)
+      return try E2EKeyManager.open(combined, fileID: householdId)
     } catch {
       // Households that never seeded a file key: the secret IS the key.
       let secret: Data
@@ -589,12 +603,11 @@ public final class SyncEngine: ObservableObject {
         throw SyncClient.SyncError.missingIdentity
       }
       do {
-        plaintext = try Self.openCombined(combined, key: SymmetricKey(data: secret))
+        return try Self.openCombined(combined, key: SymmetricKey(data: secret))
       } catch {
         throw SyncClient.SyncError.decode(error)
       }
     }
-    return try Self.decodePayload(plaintext)
   }
 
   /// Apply remote envelopes to `store` without re-enqueueing.
@@ -610,7 +623,11 @@ public final class SyncEngine: ObservableObject {
   /// - Unknown payload entities: version-recorded + counted without
   ///   applying (old clients ignore them; the relay round-trips them).
   /// - Decode/decrypt failures: skip + count, publish `lastSyncWarning`,
-  ///   continue with the next envelope (never throw mid-batch).
+  ///   continue with the next envelope (never throw mid-batch). EXCEPTION:
+  ///   an envelope that decrypts cleanly but fails `V2Payload` decode is a
+  ///   future schema, not corruption — version-recorded + counted WITHOUT
+  ///   applying (the unknown-entity policy), so it warns once, never every
+  ///   pull.
   /// - `deleted=true` envelopes (foreign/future writer): the named row is
   ///   tombstoned — a `.transaction` payload becomes
   ///   `.deleteTransaction(id:at:)` at the envelope's clock; other payloads
@@ -682,7 +699,18 @@ public final class SyncEngine: ObservableObject {
       }
       let payload: V2Payload
       do {
-        payload = try openEnvelope(envelope, householdId: householdId)
+        let plaintext = try openEnvelopeData(envelope, householdId: householdId)
+        do {
+          payload = try Self.decodePayload(plaintext)
+        } catch {
+          // Future schema (P1-2): the envelope opened cleanly but its shape
+          // is newer than this client — preserve without applying
+          // (version-recorded + counted, never re-warned), matching the
+          // unknown-entity policy. Distinct from a decrypt failure (above),
+          // which stays skip-and-warn so corruption keeps surfacing.
+          record(envelope.id, envelope.updatedAt)
+          continue
+        }
       } catch {
         skipped += 1
         continue
@@ -735,13 +763,17 @@ public final class SyncEngine: ObservableObject {
         skipped += 1
         continue
       }
-      if scope != storeMonth {
-        // Off-month: defer month-scoped payloads (with the CONVERTED change,
-        // so a foreign tombstone replays as a tombstone, never as a live
-        // row), preserve anything else. Deferred is month routing only.
-        // Deferred ids stage their version but never count toward THIS
-        // store's newly-applied total (P2-1: the target month's replay owns
-        // the activity).
+      if scope != storeMonth
+        || (scope == storeMonth && store.isClosed && SyncEntity.isMonthScoped(entity))
+      {
+        // Off-month — or same-month into a CLOSED store (plan 11 P0-2:
+        // closed months are immutable, so their envelopes park instead of
+        // applying; reopen replays the queue): defer month-scoped payloads
+        // (with the CONVERTED change, so a foreign tombstone replays as a
+        // tombstone, never as a live row), preserve anything else. Deferred
+        // is month routing only. Deferred ids stage their version but never
+        // count toward THIS store's newly-applied total (P2-1: the target
+        // month's replay owns the activity).
         if SyncEntity.isMonthScoped(entity) {
           var queued = try deferredByMonth[scope]
             ?? loadDeferredPayloads(monthKey: scope, directory: directory)

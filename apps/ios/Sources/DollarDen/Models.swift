@@ -55,27 +55,33 @@ public struct BudgetCategory: Codable, Equatable, Identifiable {
   /// (leftover carries month-to-month); kept as history when unmade.
   /// Projects to upstream `carryover` for the web client.
   public var carryover: Bool
+  /// Hidden from the default Budget list (plan 11): the row collapses into a
+  /// "Hidden" section instead of the main flow. Hiding warns but allows a
+  /// nonzero balance; hidden rows still count in totals and stay editable.
+  public var isHidden: Bool
   public init(
     id: UUID = UUID(), name: String, planned: Int = 0, spent: Int = 0,
-    carryover: Bool = false
+    carryover: Bool = false, isHidden: Bool = false
   ) {
     self.id = id
     self.name = name
     self.planned = planned
     self.spent = spent
     self.carryover = carryover
+    self.isHidden = isHidden
   }
 
   public var remaining: Int { planned - spent }
   public var isOverspent: Bool { spent > planned }
 
   private enum CodingKeys: String, CodingKey {
-    case id, name, planned, spent, carryover
+    case id, name, planned, spent, carryover, isHidden
   }
 
   /// Tolerant decoder (plan 06): pre-carryover snapshots (missing key)
   /// decode as ordinary non-rollover categories — legacy default
   /// `isFund = false` needs no migration.
+  /// (plan 11): pre-hidden snapshots (missing key) decode as visible.
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     id = try c.decode(UUID.self, forKey: .id)
@@ -83,6 +89,7 @@ public struct BudgetCategory: Codable, Equatable, Identifiable {
     planned = try c.decodeIfPresent(Int.self, forKey: .planned) ?? 0
     spent = try c.decodeIfPresent(Int.self, forKey: .spent) ?? 0
     carryover = try c.decodeIfPresent(Bool.self, forKey: .carryover) ?? false
+    isHidden = try c.decodeIfPresent(Bool.self, forKey: .isHidden) ?? false
   }
 }
 
@@ -335,7 +342,7 @@ public struct IncomeExpectation: Codable, Equatable, Identifiable {
   /// the link; schedule-driven auto-post is a follow-up — no schedule
   /// machinery exists yet, so nothing reads this today).
   public var scheduleID: UUID?
-  /// Held for next month (mirrors upstream `buffered`): excluded from this
+  /// Set aside for next month (mirrors upstream `buffered`): excluded from this
   /// month's derived income, surfaced via `heldForNextMonthTotal` for the
   /// next month's pickup (cross-month carry is plan 10's lane).
   public var heldForNextMonth: Bool
@@ -717,6 +724,78 @@ public enum MonthKey {
     calendar.timeZone = .current
     let parts = calendar.dateComponents([.year, .month], from: Date())
     return String(format: "%04d-%02d", parts.year ?? 2000, parts.month ?? 1)
+  }
+}
+
+/// Budget list lens (plan 11): one list, three readings. Planned edits
+/// goals, Spent shows actuals, Remaining shows leftover math. View-local
+/// state with per-device memory (UserDefaults per month); amounts always
+/// derive from stores, never cached in view state.
+public enum BudgetLens: String, Codable, CaseIterable {
+  case planned, spent, remaining
+}
+
+/// One structure tombstone with its delete clock (plan 11 review P0-1):
+/// per-id clocks replace the union-only id sets, so a delete→restore→sync
+/// race converges (remove-wins when the restore page is newer) instead of
+/// flapping forever. Array-encoded (JSON-safe); decodes legacy bare-`[UUID]`
+/// payloads as infinitely-stale (`.distantPast`) marks.
+public struct TombstoneMark: Codable, Equatable, Hashable {
+  public var id: UUID
+  public var at: Date
+
+  public init(id: UUID, at: Date) {
+    self.id = id
+    self.at = at
+  }
+}
+
+extension KeyedDecodingContainer {
+  /// Decode new `[TombstoneMark]` or legacy `[UUID]` (stale by construction).
+  func decodeTombstoneMarks(forKey key: Key) throws -> [TombstoneMark] {
+    if let marks = try? decode([TombstoneMark].self, forKey: key) { return marks }
+    return try decodeIfPresent([UUID].self, forKey: key)?.map {
+      TombstoneMark(id: $0, at: .distantPast)
+    } ?? []
+  }
+}
+
+/// Whole-month structure payload (plan 11): group/category membership,
+/// names, order, planned amounts, and hidden flags in one LWW envelope.
+/// Rides the existing blind outbox/envelope pipeline as the `budget` entity
+/// (month-scoped, default routing — no new sync machinery, no Worker work).
+/// `spent` is NOT authoritative here: the adopter preserves local spent by
+/// id (event-sourced via transaction bumps), so a structure page can never
+/// refund or inflate actuals. Deletes converge via the per-id tombstone
+/// clocks (see `TombstoneMark`): newer pages merge by max clock, and a
+/// locally-held tombstone older than an adopted page that no longer carries
+/// it is dropped (the peer restored or never saw the delete — LWW).
+public struct MonthStructure: Codable, Equatable {
+  public var groups: [CategoryGroup]
+  public var deletedGroupIDs: [TombstoneMark]
+  public var deletedCategoryIDs: [TombstoneMark]
+  public var updatedAt: Date
+
+  public init(
+    groups: [CategoryGroup] = [], deletedGroupIDs: [TombstoneMark] = [],
+    deletedCategoryIDs: [TombstoneMark] = [], updatedAt: Date = Date()
+  ) {
+    self.groups = groups
+    self.deletedGroupIDs = deletedGroupIDs
+    self.deletedCategoryIDs = deletedCategoryIDs
+    self.updatedAt = updatedAt
+  }
+
+  private enum CodingKeys: String, CodingKey {
+    case groups, deletedGroupIDs, deletedCategoryIDs, updatedAt
+  }
+
+  public init(from decoder: Decoder) throws {
+    let c = try decoder.container(keyedBy: CodingKeys.self)
+    groups = try c.decode([CategoryGroup].self, forKey: .groups)
+    deletedGroupIDs = try c.decodeTombstoneMarks(forKey: .deletedGroupIDs)
+    deletedCategoryIDs = try c.decodeTombstoneMarks(forKey: .deletedCategoryIDs)
+    updatedAt = try c.decode(Date.self, forKey: .updatedAt)
   }
 }
 

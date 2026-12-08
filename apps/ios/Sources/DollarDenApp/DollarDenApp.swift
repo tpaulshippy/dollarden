@@ -48,6 +48,7 @@ public struct DollarDenApp: App {
   @State private var outbox: OutboxStore
   @State private var store: BudgetStore
   @State private var engine: SyncEngine
+  @State private var coordinator: MonthStore
   @Environment(\.scenePhase) private var scenePhase
 
   /// UserDefaults key for the local household identifier. Canonical key lives
@@ -150,6 +151,12 @@ public struct DollarDenApp: App {
     // engine is rebuilt alongside the store, so appliers never go stale.
     freshStore.registerSyncEntities(on: freshEngine)
     _engine = State(initialValue: freshEngine)
+    // Multi-month coordinator (plan 11): owns descriptors, rollover, and the
+    // open-month cache. It registers the `month` applier on the engine.
+    let freshCoordinator = MonthStore(
+      directory: directory, outbox: box, engine: freshEngine)
+    freshCoordinator.registerSyncEntities(on: freshEngine)
+    _coordinator = State(initialValue: freshCoordinator)
   }
 
   /// Account-scoped container (single source of truth:
@@ -208,10 +215,28 @@ public struct DollarDenApp: App {
     // Route blind household entities to the new store (see init).
     newStore.registerSyncEntities(on: newEngine)
     engine = newEngine
+    // Coordinator follows the same rebuild (descriptors are household state;
+    // the cache drops with the old directory).
+    let newCoordinator = MonthStore(directory: directory, outbox: box, engine: newEngine)
+    newCoordinator.registerSyncEntities(on: newEngine)
+    coordinator = newCoordinator
     // Replay any deferred cross-month payloads for the month just opened.
     Task { @MainActor in
       _ = try? await newEngine.replayDeferred(monthKey: newMonth, store: newStore)
     }
+  }
+
+  /// Switch the visible month (plan 11 switcher): open (or create-view) the
+  /// month through the coordinator — deferred replay runs on first open —
+  /// and swap it in as the visible store. The previous month's snapshot is
+  /// already persisted (stores persist on every mutation), so the swap is
+  /// lossless.
+  @MainActor private func selectMonth(_ key: String) async {
+    guard key != monthKey else { return }
+    guard let opened = try? await coordinator.open(key) else { return }
+    opened.registerSyncEntities(on: engine)
+    monthKey = key
+    store = opened
   }
 
   /// Single rebuild path: ensure identity off the init path, then rebuild
@@ -252,7 +277,13 @@ public struct DollarDenApp: App {
             ProgressView("Preparing your Den…")
           }
         } else {
-          MonthlyPlanView(store: store, outbox: outbox, session: session)
+          MonthlyPlanView(
+            store: store, outbox: outbox, session: session,
+            coordinator: coordinator,
+            onSelectMonth: { key in
+              Task { @MainActor in await selectMonth(key) }
+            }
+          )
         }
       }
       .environment(\.syncEngine, engine)

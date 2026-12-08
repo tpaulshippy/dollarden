@@ -408,7 +408,7 @@ public final class MonthStore: ObservableObject {
           BudgetCategory(
             id: cat.id, name: cat.name,
             planned: cat.planned + (carriedByID[cat.id] ?? 0), spent: 0,
-            carryover: cat.carryover)
+            carryover: cat.carryover, isHidden: cat.isHidden)
         })
     }
     let draft = BudgetStore(monthKey: nextKey, directory: directoryURL, outbox: outbox)
@@ -463,13 +463,18 @@ public final class MonthStore: ObservableObject {
       fundWrites.append((.fund(clone), nextKey))
     }
     draft.coordinatorAppendFundStates(clonedFunds)
+    // Announce the draft's structure alongside the descriptor (P1-3): without
+    // this, a peer opening the draft month has no `.structure` page and sees
+    // an empty plan until a later edit enqueues one. Row envelopes (above)
+    // carry amounts; this carries membership/order/planned.
+    let draftStructure = draft.coordinatorCurrentStructurePayload()
     let d = MonthDescriptor(
       monthKey: nextKey, state: .draft, createdAt: Date(),
       rolloverFrom: sourceKey, updatedAt: Date())
     descriptors.append(d)
     monthVersions[nextKey] = SyncEngine.v2ISO.string(from: d.updatedAt)
     persistLedger()
-    outbox.append(contentsOf: [(.month(d), "")] + expectationWrites + fundWrites)
+    outbox.append(contentsOf: [(.month(d), "")] + [(.structure(draftStructure), nextKey)] + expectationWrites + fundWrites)
     // Single snapshot persist for the whole draft (structure + rows above
     // mutate in-memory only).
     draft.saveSnapshotForCoordinator()
@@ -679,8 +684,11 @@ public final class MonthStore: ObservableObject {
   /// Household-only pages still route through the registered appliers.
   /// Household appliers are coordinator-owned (P1-3 fan-out): registered
   /// ONCE before the loop, so every cached store converges — never
-  /// last-registration-wins. With an empty cache, opens the newest
-  /// descriptor's month so a page always has a routing target.
+  /// last-registration-wins. Closed cached stores stay immutable
+  /// (plan 11 P0-2): their month's envelopes park in the deferred queue
+  /// (replayed after reopen) and replay retains the file while closed.
+  /// With an empty cache, opens the newest descriptor's month so a page
+  /// always has a routing target.
   @discardableResult
   public func applyPageToCachedMonths(
     _ envelopes: [SyncClient.E2EEnvelope], hash: String, householdId: String
