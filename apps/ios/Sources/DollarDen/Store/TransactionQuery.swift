@@ -1056,7 +1056,11 @@ public struct BulkSelection: Equatable {
   public static let cap = 200
   public private(set) var ids: Set<UUID>
 
-  public init(ids: Set<UUID> = []) { self.ids = Set(ids.prefix(Self.cap)) }
+  public init(ids: Set<UUID> = []) {
+    // Sorted before truncating: `Set` iteration order is nondeterministic,
+    // so a bare `prefix(cap)` would keep a different subset every launch.
+    self.ids = Set(ids.sorted(by: { $0.uuidString < $1.uuidString }).prefix(Self.cap))
+  }
 
   public var count: Int { ids.count }
   public var isEmpty: Bool { ids.isEmpty }
@@ -1081,8 +1085,14 @@ public struct BulkSelection: Equatable {
     return select(id)
   }
 
+  /// Union every unselected id in result order (skipping the ones already
+  /// held): a second tap with an overlapping page keeps growing instead of
+  /// re-prefixing from 0 and no-op-ing when the head is already selected.
   public mutating func selectAll(in result: TransactionQueryResult) {
-    ids.formUnion(result.allItems.prefix(Self.cap - ids.count).map(\.id))
+    for id in result.allItems.map(\.id) {
+      if isFull { break }
+      select(id)
+    }
   }
 
   public mutating func removeAll() { ids.removeAll() }

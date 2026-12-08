@@ -938,3 +938,10 @@ public enum Money {
     return f.string(from: NSNumber(value: Double(cents) / 100.0)) ?? "\(cents)"
   }
 }
+
+/// Shared `Identifiable` conformance for sheet routing (`.sheet(item:)` over
+/// an optional `UUID`, e.g. the transfer-counterpart jump). File-local before
+/// — kept here so every view shares the one conformance.
+extension UUID: Identifiable {
+  public var id: UUID { self }
+}

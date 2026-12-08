@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 /// Offline-first store: JSON snapshot on disk + outbox of unsynced changes.
@@ -56,6 +57,13 @@ public final class BudgetStore: ObservableObject {
 
   private let fileURL: URL
   private let outbox: OutboxStore
+  /// Forwards `OutboxStore.objectWillChange` so views observing only the
+  /// store re-render when the outbox drains: `SyncEngine` removes entries
+  /// via `outbox.removeFirst` directly (no store mutation), so without this
+  /// the per-row pending-upload dots would never clear after a sync.
+  /// Derived `pendingUploadTransactionIDs` reads the outbox live, so the
+  /// forward is all the views need.
+  private var outboxCancellable: AnyCancellable?
 
   /// Household directory owning `budget-<monthKey>.json` (also hosts
   /// `outbox.json` and `deferred-<monthKey>.json`). Exposed so `SyncEngine`
@@ -73,6 +81,11 @@ public final class BudgetStore: ObservableObject {
     self.expectations = []
     self.fundStates = []
     self.fundAssignments = []
+    // Views observe the store, not the outbox: forward its publisher so
+    // outbox-only changes (sync drain) still drive view updates.
+    outboxCancellable = outbox.objectWillChange.sink { [weak self] _ in
+      self?.objectWillChange.send()
+    }
     load()
     loadPayeeLedger()
     loadAccountLedger()

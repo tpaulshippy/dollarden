@@ -171,22 +171,24 @@ public struct TransactionsView: View {
                   onDelete: {
                     let undo = store.bulkDelete(ids: Array(selection.ids))
                     selection.removeAll()
-                    lastUndo = (undo, "trashed")
+                    // Empty selections apply nothing — no banner, or "0
+                    // transactions updated" would read as a real result.
+                    if undo.appliedCount > 0 { lastUndo = (undo, "trashed") }
                   },
                   onClear: { cleared in
                     let undo = store.bulkSetCleared(ids: Array(selection.ids), cleared: cleared)
                     selection.removeAll()
-                    lastUndo = (undo, cleared ? "cleared" : "uncleared")
+                    if undo.appliedCount > 0 { lastUndo = (undo, cleared ? "cleared" : "uncleared") }
                   },
                   onRecategorize: { categoryID in
                     let undo = store.bulkRecategorize(ids: Array(selection.ids), categoryID: categoryID)
                     selection.removeAll()
-                    lastUndo = (undo, "recategorized")
+                    if undo.appliedCount > 0 { lastUndo = (undo, "recategorized") }
                   },
                   onReassign: { accountID in
                     let undo = store.bulkReassignAccount(ids: Array(selection.ids), accountID: accountID)
                     selection.removeAll()
-                    lastUndo = (undo, "reassigned")
+                    if undo.appliedCount > 0 { lastUndo = (undo, "reassigned") }
                   }
                 )
               }
@@ -375,9 +377,11 @@ public struct TransactionsView: View {
           .font(.caption)
           .foregroundStyle(.secondary)
         if tx.transferID != nil {
+          // Direction follows the signed pair: the positive leg leaves toward
+          // the partner account, the negative leg arrives from it.
           let other =
             tx.transferAccountID.flatMap { store.account(id: $0)?.nickname }
-          Text(other.map { "→ \($0)" } ?? "Transfer")
+          Text(other.map { tx.amountCents < 0 ? "← \($0)" : "→ \($0)" } ?? "Transfer")
             .font(.caption)
             .foregroundStyle(.secondary)
         }
@@ -707,7 +711,8 @@ struct TrashView: View {
           onRestore: {
             let undo = store.bulkRestore(ids: Array(selection.ids))
             selection.removeAll()
-            lastUndo = undo
+            // Empty selections apply nothing — no banner for a zero-count op.
+            if undo.appliedCount > 0 { lastUndo = undo }
           }
         )
       }

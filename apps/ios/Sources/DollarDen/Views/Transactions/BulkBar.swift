@@ -6,7 +6,7 @@ import SwiftUI
 // Select mode over the query list: capped multi-select (200, matching the
 // store's chunked writes), one-tap bulk bar (trash/restore, clear/unclear,
 // recategorize, reassign), and view-level undo via `BulkUndo`. Chunked
-// writes + one snapshot write per chunk happen in the store; the UI never
+// writes + one snapshot write total per bulk call happen in the store; the UI never
 // blocks.
 
 /// Bottom bulk bar: count + actions. Category/account picks open list
@@ -61,6 +61,7 @@ public struct BulkBar: View {
           bulkButton("Trash", system: "trash", role: .destructive, action: onDelete)
         }
       }
+      .disabled(selection.isEmpty)
       Text("\(selection.count) selected")
         .font(.caption)
         .foregroundStyle(.secondary)

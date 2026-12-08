@@ -268,7 +268,3 @@ public struct TransactionDetailView: View {
     }
   }
 }
-
-extension UUID: Identifiable {
-  public var id: UUID { self }
-}

@@ -97,8 +97,9 @@ public func isIncomeCategoryID(_ id: UUID?, in month: BudgetMonth) -> Bool {
   })
 }
 
-/// Fixed transfer endpoints for the edit sheet (plan 12 review P1-2): the
-/// leg's own account is the source, `transferAccountID` the destination.
+/// Fixed transfer endpoints for the edit sheet (plan 12 review P1-2):
+/// direction derives from the canonical signed pair — the positive leg
+/// leaves the source account, the negative leg arrives into its own account.
 /// Nil unless this is a transfer leg with both sides resolvable — the sheet
 /// falls back to the live pickers (add flow) when nil. Covered by
 /// `TransactionEntryTests`.
@@ -106,12 +107,16 @@ public func isIncomeCategoryID(_ id: UUID?, in month: BudgetMonth) -> Bool {
 public func transferEditEndpoints(
   for tx: BudgetTransaction, in store: BudgetStore
 ) -> (from: String, to: String)? {
-  guard tx.transferID != nil, let fromID = tx.accountID,
-    let toID = tx.transferAccountID,
-    let from = store.account(id: fromID)?.nickname,
-    let to = store.account(id: toID)?.nickname
+  guard tx.transferID != nil, let ownID = tx.accountID,
+    let partnerID = tx.transferAccountID,
+    let own = store.account(id: ownID)?.nickname,
+    let partner = store.account(id: partnerID)?.nickname
   else { return nil }
-  return (from, to)
+  // Incoming leg (negative amount): money arrives from the partner account
+  // into this leg's own account — reading it as own → partner would show the
+  // direction backwards.
+  if tx.amountCents < 0 { return (partner, own) }
+  return (own, partner)
 }
 
 /// Add-or-edit sheet. Edit mode takes the stored row (transfer legs lock
@@ -478,8 +483,8 @@ public struct TransactionEntrySheet: View {
       typeLocked = true
       if existing.transferID != nil {
         type = .transfer
-        // Legs are account-fixed; show the leg's own account as source and
-        // the partner account as destination (static on edit, P1-2).
+        // Legs are account-fixed; the static pair text derives direction
+        // from the signed amount (see `transferEditEndpoints`).
         accountID = existing.accountID
         toAccountID = existing.transferAccountID
       } else if isIncomeCategoryID(existing.categoryID, in: store.month) {

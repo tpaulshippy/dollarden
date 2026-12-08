@@ -169,6 +169,46 @@ final class TransactionEntryTests: XCTestCase {
     XCTAssertEqual(fresh.count, BulkSelection.cap)
   }
 
+  func testSelectAllSkipsAlreadySelected() {
+    // Overlapping second tap keeps growing: the page head is already held,
+    // but unselected ids later in the page still fill the cap (prefixing
+    // from 0 would no-op here).
+    let items = (0..<300).map { _ in
+      BudgetTransaction(payee: "x", amountCents: 100)
+    }
+    var sel = BulkSelection()
+    for id in items.prefix(150).map(\.id) { _ = sel.select(id) }
+    XCTAssertEqual(sel.count, 150)
+    sel.selectAll(
+      in: TransactionQueryResult(sections: [TransactionSection(id: "s", title: "t", items: items)]))
+    XCTAssertEqual(sel.count, BulkSelection.cap)
+    XCTAssertTrue(sel.isFull)
+  }
+
+  func testPendingUploadDotsTrackOutboxDrain() async throws {
+    // The pending-upload dot appears on add; a sync drain (outbox-only, no
+    // row mutation) clears the derived set and publishes through the store
+    // so observing views re-render.
+    let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let outbox = OutboxStore(directory: dir)
+    let store = await BudgetStore(monthKey: "2026-12", directory: dir, outbox: outbox)
+    let tx = BudgetTransaction(payee: "Coffee", amountCents: 100)
+    await store.addTransaction(tx)
+    let idsAfterAdd = await store.pendingUploadTransactionIDs
+    XCTAssertTrue(idsAfterAdd.contains(tx.id))
+    var published = false
+    let cancellable = store.objectWillChange.sink { _ in published = true }
+    let drained = outbox.pending.count
+    XCTAssertGreaterThan(drained, 0)
+    outbox.removeFirst(drained)
+    let idsAfterDrain = await store.pendingUploadTransactionIDs
+    XCTAssertFalse(idsAfterDrain.contains(tx.id))
+    XCTAssertTrue(published)
+    _ = cancellable
+  }
+
   func testResolvedCategoryIDPrefersExplicit() {
     let picked = UUID(), fill = UUID(), first = UUID()
     XCTAssertEqual(resolvedCategoryID(picked: picked, payeeDefault: fill, first: first), picked)
@@ -178,8 +218,9 @@ final class TransactionEntryTests: XCTestCase {
   }
 
   func testTransferEditEndpoints() async throws {
-    // Edit-sheet transfer endpoints (P1-2): the leg's own account is the
-    // source, `transferAccountID` the destination; non-legs resolve nil.
+    // Edit-sheet transfer endpoints: direction derives from the signed pair —
+    // the positive leg leaves toward the partner, the negative leg arrives
+    // from it; non-legs resolve nil.
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
@@ -199,6 +240,14 @@ final class TransactionEntryTests: XCTestCase {
     let ends = await transferEditEndpoints(for: outLeg, in: store)
     XCTAssertEqual(ends?.from, "Checking")
     XCTAssertEqual(ends?.to, "Savings")
+
+    // Incoming leg reads partner → own (same accounts, mirrored direction).
+    let inLeg = try XCTUnwrap(
+      txs.first(where: { $0.transferID != nil && $0.accountID == toID }))
+    XCTAssertLessThan(inLeg.amountCents, 0)
+    let inEnds = await transferEditEndpoints(for: inLeg, in: store)
+    XCTAssertEqual(inEnds?.from, "Checking")
+    XCTAssertEqual(inEnds?.to, "Savings")
 
     let ordinary = BudgetTransaction(payee: "Coffee", amountCents: 100)
     let noEnds = await transferEditEndpoints(for: ordinary, in: store)
