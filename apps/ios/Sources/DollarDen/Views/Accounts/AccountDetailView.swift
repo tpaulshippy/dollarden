@@ -11,15 +11,25 @@ import SwiftUI
 
 /// Detail for one account, by id (live-looked-up so close/reopen/delete
 /// states stay fresh).
+///
+/// Sheet-dismissal contract (plan 13 review P1-1): this view never owns its
+/// own presentation — the list presents it via `.sheet(item:)` and passes
+/// `onDismissDetail`, which nils the routing id. Done/delete funnel through
+/// that callback (plus the environment dismiss as a belt-and-braces); the
+/// delete child sheet likewise never dismisses itself — it reports via
+/// `onDeleted` and the detail layer owns the dismissal. One dismissal per
+/// layer, no `detailAccountID` zombie.
 public struct AccountDetailView: View {
   @ObservedObject var store: BudgetStore
   public var accountID: UUID
+  public var onDismissDetail: () -> Void = {}
   @Environment(\.dismiss) private var dismiss
 
   @State private var editingNickname = false
   @State private var nicknameDraft = ""
   @State private var editingInstitution = false
   @State private var institutionDraft = ""
+  @State private var editingSubtype = false
   @State private var closing = false
   @State private var receivingID: UUID?
   @State private var confirmingDelete = false
@@ -27,9 +37,10 @@ public struct AccountDetailView: View {
   @State private var fundDetailID: UUID?
   @State private var assigning = false
 
-  public init(store: BudgetStore, accountID: UUID) {
+  public init(store: BudgetStore, accountID: UUID, onDismissDetail: @escaping () -> Void = {}) {
     self.store = store
     self.accountID = accountID
+    self.onDismissDetail = onDismissDetail
   }
 
   private var account: Account? { store.account(id: accountID) }
@@ -72,7 +83,10 @@ public struct AccountDetailView: View {
     .navigationTitle(account?.nickname ?? "Account")
     .toolbar {
       ToolbarItem(placement: .cancellationAction) {
-        Button("Done") { dismiss() }
+        Button("Done") {
+          dismiss()
+          onDismissDetail()
+        }
       }
     }
     .sheet(isPresented: $assigning) {
@@ -191,6 +205,17 @@ public struct AccountDetailView: View {
         .buttonStyle(.plain)
         if account.kind == .banking {
           Button {
+            editingSubtype = true
+          } label: {
+            HStack {
+              Text("Account type")
+              Spacer()
+              Text(subtypeLabel(account.subtype))
+                .foregroundStyle(.secondary)
+            }
+          }
+          .buttonStyle(.plain)
+          Button {
             institutionDraft = account.institutionName
             editingInstitution = true
           } label: {
@@ -204,9 +229,18 @@ public struct AccountDetailView: View {
           .buttonStyle(.plain)
         }
       }
+      // Sheet invariant (plan 13 review P2-9): every modal here hangs off a
+      // distinct presenter (body vs. form sections) and only one fires at a
+      // time — `assigning`/`fundDetailID` on the body, the edit/close/delete
+      // family on the form. Never hoist two onto the same presenter.
       .sheet(isPresented: $editingNickname) {
         RenameSheet(title: "Nickname", initialName: account.nickname) { newName in
           store.renameAccount(id: account.id, nickname: newName)
+        }
+      }
+      .sheet(isPresented: $editingSubtype) {
+        SubtypeSheet(current: account.subtype) { newSubtype in
+          store.setBankingSubtype(id: account.id, subtype: newSubtype)
         }
       }
       .sheet(isPresented: $editingInstitution) {
@@ -217,7 +251,7 @@ public struct AccountDetailView: View {
       Section("Danger zone") {
         if account.closedAt == nil {
           Button("Close account") {
-            receivingID = store.openAccounts.first(where: { $0.id != account.id })?.id
+            receivingID = defaultReceiver(excluding: account.id)
             closing = true
           }
           .buttonStyle(.plain)
@@ -236,14 +270,115 @@ public struct AccountDetailView: View {
     .sheet(isPresented: $confirmingDelete) {
       DeleteAccountSheet(
         store: store, account: account, draft: $deleteDraft,
-        onDeleted: { dismiss() })
+        onDeleted: {
+          // Parent owns dismissal (P1-1): drop the child sheet, close the
+          // detail, and nil the list's routing id in one place.
+          confirmingDelete = false
+          dismiss()
+          onDismissDetail()
+        })
+    }
+  }
+
+  /// Default close receiver (plan 13 review P2-10): the smart default
+  /// account when it isn't the closing one, else the nickname-sorted first
+  /// open account — deterministic across devices, not insertion order.
+  private func defaultReceiver(excluding id: UUID) -> UUID? {
+    let candidates = store.openAccounts.filter { $0.id != id }
+    guard !candidates.isEmpty else { return nil }
+    if let smart = store.defaultAccountID(),
+      smart != id,
+      candidates.contains(where: { $0.id == smart })
+    {
+      return smart
+    }
+    return candidates.sorted {
+      $0.nickname.localizedCaseInsensitiveCompare($1.nickname) == .orderedAscending
+    }.first?.id
+  }
+
+  private func subtypeLabel(_ subtype: BankingSubtype?) -> String {
+    switch subtype {
+    case .checking: return "Checking"
+    case .savings: return "Savings"
+    case .moneyMarket: return "Money Market"
+    case .other: return "Other"
+    case nil: return "Banking"
+    }
+  }
+}
+
+/// Banking subtype correction sheet (plan 13 review P2-6): the Add flow
+/// captures subtype, but imports/mistaps happen — editing here beats
+/// delete/recreate (which would orphan history).
+public struct SubtypeSheet: View {
+  public var current: BankingSubtype?
+  public var onSave: (BankingSubtype) -> Void
+  @Environment(\.dismiss) private var dismiss
+  @State private var picked: BankingSubtype
+
+  public init(current: BankingSubtype?, onSave: @escaping (BankingSubtype) -> Void) {
+    self.current = current
+    self.onSave = onSave
+    self._picked = State(initialValue: current ?? .checking)
+  }
+
+  public var body: some View {
+    NavigationStack {
+      Form {
+        Section("Account type") {
+          ForEach(BankingSubtype.allCases, id: \.self) { option in
+            Button {
+              picked = option
+            } label: {
+              HStack {
+                Text(label(option))
+                  .foregroundStyle(.primary)
+                Spacer()
+                if picked == option {
+                  Image(systemName: "checkmark")
+                    .foregroundStyle(Color.accentColor)
+                }
+              }
+              .padding(.vertical, 4)
+              .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+          }
+        }
+      }
+      .navigationTitle("Account type")
+      .toolbar {
+        ToolbarItem(placement: .cancellationAction) {
+          Button("Cancel") { dismiss() }
+        }
+        ToolbarItem(placement: .confirmationAction) {
+          Button("Save") {
+            onSave(picked)
+            dismiss()
+          }
+          .disabled(picked == current)
+        }
+      }
+    }
+  }
+
+  private func label(_ subtype: BankingSubtype) -> String {
+    switch subtype {
+    case .checking: return "Checking"
+    case .savings: return "Savings"
+    case .moneyMarket: return "Money Market"
+    case .other: return "Other"
     }
   }
 }
 
 /// Close-with-transfer sheet (plan 13 §2): a nonzero balance must move to
 /// an open receiving account first (transfer pair, mirroring upstream);
-/// zero-balance accounts close immediately.
+/// zero-balance accounts close immediately. The receiver pick is always
+/// carried through (never forced to nil at zero balance) so assigned funds
+/// follow the money even when no transfer posts. A stale (tombstoned or
+/// newly-closed) pick repairs to the first live receiver on appear/change.
 public struct CloseAccountSheet: View {
   @ObservedObject var store: BudgetStore
   public var accountID: UUID
@@ -262,6 +397,21 @@ public struct CloseAccountSheet: View {
     store.openAccounts.filter { $0.id != accountID }
   }
 
+  /// The live receiver, if the pick still resolves to an open account.
+  private var liveReceiver: Account? {
+    guard let receivingID else { return nil }
+    return receivers.first(where: { $0.id == receivingID })
+  }
+
+  /// Repair a stale pick (plan 13 review P1-4): tombstoned/closed receivers
+  /// fail `closeAccount` — fall back to the first live receiver instead of
+  /// leaving a dead selection behind.
+  private func repairReceiver() {
+    if liveReceiver == nil {
+      receivingID = receivers.first?.id
+    }
+  }
+
   public var body: some View {
     NavigationStack {
       Form {
@@ -277,30 +427,34 @@ public struct CloseAccountSheet: View {
               .font(.headline)
           }
         }
-        if balance != 0 {
-          Section("Move balance to") {
-            if receivers.isEmpty {
-              Text("You need another open account to receive the balance — add one first.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-            } else {
-              Picker("Receiving account", selection: $receivingID) {
-                ForEach(receivers) { account in
-                  Text(account.nickname).tag(account.id as UUID?)
-                }
+        if !receivers.isEmpty {
+          Section(balance != 0 ? "Move balance to" : "Funds go to") {
+            Picker("Receiving account", selection: $receivingID) {
+              ForEach(receivers) { account in
+                Text(account.nickname).tag(account.id as UUID?)
               }
-              if let receivingID,
-                let name = store.account(id: receivingID)?.nickname
-              {
+            }
+            if balance != 0 {
+              if let receiver = liveReceiver {
                 Text(
                   balance > 0
-                    ? "\(Money.string(cents: balance)) moves from this account to \(name)."
-                    : "\(Money.string(cents: -balance)) moves from \(name) to cover this account."
+                    ? "\(Money.string(cents: balance)) moves from this account to \(receiver.nickname)."
+                    : "\(Money.string(cents: -balance)) moves from \(receiver.nickname) to cover this account."
                 )
                 .font(.footnote)
                 .foregroundStyle(.secondary)
               }
+            } else {
+              Text("No money moves, but any funds assigned here follow to the picked account.")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
             }
+          }
+        } else if balance != 0 {
+          Section("Move balance to") {
+            Text("You need another open account to receive the balance — add one first.")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
           }
         }
         if failed {
@@ -312,19 +466,21 @@ public struct CloseAccountSheet: View {
         }
       }
       .navigationTitle("Close account")
+      .onAppear { repairReceiver() }
+      .onChange(of: store.openAccounts.map(\.id)) { _, _ in repairReceiver() }
       .toolbar {
         ToolbarItem(placement: .cancellationAction) {
           Button("Cancel") { dismiss() }
         }
         ToolbarItem(placement: .confirmationAction) {
           Button("Close") {
-            if store.closeAccount(
-              id: accountID,
-              receivingAccountID: balance == 0 ? nil : receivingID)
-            {
+            // The receiver rides along even at zero balance (plan 13 review
+            // P1-2): funds follow the money without a transfer posting.
+            if store.closeAccount(id: accountID, receivingAccountID: receivingID) {
               dismiss()
             } else {
               failed = true
+              repairReceiver()
             }
           }
           .disabled(balance != 0 && (receivingID == nil || receivers.isEmpty))
@@ -336,6 +492,10 @@ public struct CloseAccountSheet: View {
 
 /// Explicit delete (plan 13 §2): zero-balance only (the store enforces),
 /// typed-nickname confirm, framed as permanent where close is reversible.
+///
+/// Dismissal contract (plan 13 review P1-1): this sheet never dismisses
+/// itself — on success it reports via `onDeleted` and the presenting detail
+/// layer owns the dismissal (single dismissal per layer).
 public struct DeleteAccountSheet: View {
   @ObservedObject var store: BudgetStore
   public var account: Account
@@ -354,7 +514,12 @@ public struct DeleteAccountSheet: View {
   }
 
   private var balance: Int { store.currentBalance(accountID: account.id) ?? 0 }
-  private var matches: Bool { draft == account.nickname }
+  /// Trimmed comparison (plan 13 review P2-8): autocorrect/autofill padding
+  /// must not brick the confirm — the hint shows the trimmed value.
+  private var trimmedDraft: String {
+    draft.trimmingCharacters(in: .whitespacesAndNewlines)
+  }
+  private var matches: Bool { trimmedDraft == account.nickname }
 
   public var body: some View {
     NavigationStack {
@@ -372,6 +537,11 @@ public struct DeleteAccountSheet: View {
         Section("Type “\(account.nickname)” to confirm") {
           TextField("Account nickname", text: $draft)
             .accessibilityLabel("Type the account nickname to confirm delete")
+          if !trimmedDraft.isEmpty, !matches {
+            Text("Doesn't match yet — check extra spaces or capitalization.")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+          }
         }
       }
       .navigationTitle("Delete account")
@@ -382,7 +552,6 @@ public struct DeleteAccountSheet: View {
         ToolbarItem(placement: .destructiveAction) {
           Button("Delete") {
             if store.deleteAccount(id: account.id) {
-              dismiss()
               onDeleted()
             }
           }

@@ -1950,12 +1950,15 @@ struct FundDetailsSheet: View {
 
 /// Place funds sheet (plan 06 §2.4): account header with balance,
 /// multi-select checkboxes over the fund list + Select All (checks every
-/// unassigned fund). Save disabled until ≥1 selected; one atomic write.
+/// unassigned fund). Save enables on any change from the loaded set —
+/// including clearing everything (empty is a valid placement, unassigning
+/// all); saving unchanged is a no-op write, not a dead button.
 struct AssignFundsSheet: View {
   @ObservedObject var store: BudgetStore
   let accountID: UUID
   @Environment(\.dismiss) private var dismiss
   @State private var selection = Set<UUID>()
+  @State private var initialSelection = Set<UUID>()
   @State private var didLoad = false
 
   private var account: Account? { store.account(id: accountID) }
@@ -1987,15 +1990,17 @@ struct AssignFundsSheet: View {
             store.setAssignedFunds(accountID: accountID, fundIDs: Array(selection))
             dismiss()
           }
-          .disabled(selection.isEmpty)
+          .disabled(selection == initialSelection)
         }
       }
       .onAppear {
         guard !didLoad else { return }
         didLoad = true
-        selection = Set(store.liveFunds.filter {
+        let loaded = Set(store.liveFunds.filter {
           store.assignedAccountID(for: $0.state.id) == accountID
         }.map(\.state.id))
+        selection = loaded
+        initialSelection = loaded
       }
     }
   }

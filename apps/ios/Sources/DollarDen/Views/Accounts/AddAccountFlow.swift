@@ -35,9 +35,9 @@ public struct AddAccountFlow: View {
 
   private var nicknameError: String? {
     if trimmedNickname.isEmpty { return nil }
-    if store.openAccounts.contains(where: { $0.nickname == trimmedNickname })
-      || store.closedAccounts.contains(where: { $0.nickname == trimmedNickname })
-    {
+    // Shared rule with renameAccount (plan 13 review P2-3): trimmed,
+    // case-insensitive, live accounts only.
+    if store.isNicknameTaken(trimmedNickname) {
       return "You already have an account with that nickname — pick another so lists stay readable."
     }
     return nil

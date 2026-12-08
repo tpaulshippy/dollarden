@@ -227,4 +227,178 @@ final class AccountsTabTests: XCTestCase {
     XCTAssertEqual(outbox.pending.count, before)
     XCTAssertEqual(store.account(id: cash)?.institutionName, "")
   }
+
+  // MARK: - Plan 13 review findings
+
+  /// P1-2: zero-balance close with a receiver still pins fund placement
+  /// (funds follow the money even when no transfer posts — the crash-retry
+  /// path depends on this).
+  func testZeroBalanceCloseWithReceiverMovesFunds() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try seedStore(dir: dir, month: seedPlan())
+    let a = store.addAccount(kind: .banking, nickname: "A", startingBalance: 0)!
+    let b = store.addAccount(kind: .banking, nickname: "B", startingBalance: 0)!
+    let fund = store.month.groups[0].categories[0].id
+    store.setFundState(categoryID: fund, isFund: true)
+    XCTAssertTrue(store.setAssignedFunds(accountID: a, fundIDs: [fund]))
+
+    XCTAssertTrue(store.closeAccount(id: a, receivingAccountID: b))
+    XCTAssertNotNil(store.account(id: a)?.closedAt)
+    XCTAssertEqual(store.assignedAccountID(for: fund), b)
+    XCTAssertTrue(store.unassignedFunds.isEmpty)
+  }
+
+  /// P1-4: a tombstoned receiver refuses the close and leaves the balance
+  /// untouched (the sheet repairs stale picks instead of failing silently).
+  func testTombstonedReceiverRefusesCloseBalanceUntouched() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try seedStore(dir: dir, month: seedPlan())
+    let a = store.addAccount(kind: .banking, nickname: "A", startingBalance: 10_000)!
+    let doomed = store.addAccount(kind: .banking, nickname: "Doomed", startingBalance: 0)!
+    XCTAssertTrue(store.deleteAccount(id: doomed))
+
+    XCTAssertFalse(store.closeAccount(id: a, receivingAccountID: doomed))
+    XCTAssertNil(store.account(id: a)?.closedAt)
+    XCTAssertEqual(store.currentBalance(accountID: a), 10_000)
+  }
+
+  /// P1-2 direction: an overdrawn closer (A = -$50) is covered FROM the
+  /// receiver — the transfer runs receiver → closer.
+  func testNegativeBalanceCloseDirection() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try seedStore(dir: dir, month: seedPlan())
+    let a = store.addAccount(kind: .banking, nickname: "A", startingBalance: -5_000)!
+    let b = store.addAccount(kind: .banking, nickname: "B", startingBalance: 20_000)!
+
+    XCTAssertTrue(store.closeAccount(id: a, receivingAccountID: b))
+    XCTAssertEqual(store.currentBalance(accountID: a), 0)
+    XCTAssertEqual(store.currentBalance(accountID: b), 15_000)
+    XCTAssertNotNil(store.account(id: a)?.closedAt)
+  }
+
+  /// P1-2 union: the receiver keeps its own funds and gains the closer's —
+  /// closing A (holds F1) into B (holds F2) leaves B holding {F1, F2}.
+  func testCloseUnionsFundsWithReceiver() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try seedStore(dir: dir, month: seedPlan())
+    let a = store.addAccount(kind: .banking, nickname: "A", startingBalance: 0)!
+    let b = store.addAccount(kind: .banking, nickname: "B", startingBalance: 0)!
+    let f1 = store.month.groups[0].categories[0].id
+    let f2 = store.month.groups[0].categories[1].id
+    store.setFundState(categoryID: f1, isFund: true)
+    store.setFundState(categoryID: f2, isFund: true)
+    XCTAssertTrue(store.setAssignedFunds(accountID: a, fundIDs: [f1]))
+    XCTAssertTrue(store.setAssignedFunds(accountID: b, fundIDs: [f2]))
+
+    XCTAssertTrue(store.closeAccount(id: a, receivingAccountID: b))
+    XCTAssertEqual(store.assignedAccountID(for: f1), b)
+    XCTAssertEqual(store.assignedAccountID(for: f2), b)
+    XCTAssertEqual(
+      Set([f1, f2].compactMap { store.assignedAccountID(for: $0) }), [b])
+  }
+
+  /// Invalid receivers refuse loudly: self, closed, and unknown ids all
+  /// return false with the balance untouched.
+  func testInvalidReceiverRefusal() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try seedStore(dir: dir, month: seedPlan())
+    let a = store.addAccount(kind: .banking, nickname: "A", startingBalance: 10_000)!
+    let b = store.addAccount(kind: .banking, nickname: "B", startingBalance: 0)!
+    XCTAssertTrue(store.closeAccount(id: b))
+
+    XCTAssertFalse(store.closeAccount(id: a, receivingAccountID: a))
+    XCTAssertFalse(store.closeAccount(id: a, receivingAccountID: b))
+    XCTAssertFalse(store.closeAccount(id: a, receivingAccountID: UUID()))
+    XCTAssertNil(store.account(id: a)?.closedAt)
+    XCTAssertEqual(store.currentBalance(accountID: a), 10_000)
+  }
+
+  /// Deleting a closed account drops its fund mapping — the fund falls back
+  /// to the worklist (0×/1× invariant holds, nothing strands on a tombstone).
+  func testClosedAccountDeleteFallsBackToWorklist() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try seedStore(dir: dir, month: seedPlan())
+    let a = store.addAccount(kind: .banking, nickname: "A", startingBalance: 0)!
+    let fund = store.month.groups[0].categories[0].id
+    store.setFundState(categoryID: fund, isFund: true)
+    XCTAssertTrue(store.setAssignedFunds(accountID: a, fundIDs: [fund]))
+
+    // Close with no receiver: placement stays on the (closed) account.
+    XCTAssertTrue(store.closeAccount(id: a))
+    XCTAssertEqual(store.assignedAccountID(for: fund), a)
+    // Delete tombstones the account — the fund returns to the worklist.
+    XCTAssertTrue(store.deleteAccount(id: a))
+    XCTAssertNil(store.assignedAccountID(for: fund))
+    XCTAssertEqual(store.unassignedFunds.map(\.state.id), [fund])
+  }
+
+  /// P2-5 pin: institution metadata edits are allowed on closed accounts
+  /// (only fund placement refuses closed rows).
+  func testInstitutionEditAllowedOnClosed() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try seedStore(dir: dir, month: seedPlan())
+    let bank = store.addAccount(
+      kind: .banking, institutionName: "First", nickname: "C", startingBalance: 0)!
+    XCTAssertTrue(store.closeAccount(id: bank))
+    store.setInstitutionName(id: bank, institutionName: "Second")
+    XCTAssertEqual(store.account(id: bank)?.institutionName, "Second")
+  }
+
+  /// Cash rows never carry a banking subtype — the Add flow passes nil and
+  /// the store keeps it that way.
+  func testCashSubtypeNilPin() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try seedStore(dir: dir, month: seedPlan())
+    let cash = store.addAccount(kind: .cash, nickname: "Wallet")!
+    XCTAssertNil(store.account(id: cash)?.subtype)
+    // Cash refuses subtype edits; banking accepts them.
+    store.setBankingSubtype(id: cash, subtype: .savings)
+    XCTAssertNil(store.account(id: cash)?.subtype)
+    let bank = store.addAccount(kind: .banking, nickname: "C")!
+    store.setBankingSubtype(id: bank, subtype: .savings)
+    XCTAssertEqual(store.account(id: bank)?.subtype, .savings)
+  }
+
+  /// P2-8: the starting-balance field accepts a leading minus — "-125.00"
+  /// parses to -12500 cents (signed); unsigned stays non-negative-only.
+  func testSignedAmountParse() {
+    let sep = Locale.current.decimalSeparator ?? "."
+    XCTAssertEqual(centsFromDollars("-125\(sep)00", signed: true), -12_500)
+    XCTAssertEqual(centsFromDollars("125\(sep)00", signed: true), 12_500)
+    XCTAssertEqual(centsFromDollars("-0", signed: true), 0)
+    XCTAssertNil(centsFromDollars("-125\(sep)00"))
+    XCTAssertNil(centsFromDollars("abc", signed: true))
+  }
+
+  /// P2-3: nickname uniqueness is trimmed + case-insensitive and shared
+  /// between the Add sheet rule and rename.
+  func testNicknameUniquenessCaseInsensitive() throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try seedStore(dir: dir, month: seedPlan())
+    let a = store.addAccount(kind: .banking, nickname: "Checking")!
+    XCTAssertTrue(store.isNicknameTaken("checking"))
+    XCTAssertTrue(store.isNicknameTaken("  CHECKING  "))
+    XCTAssertFalse(store.isNicknameTaken("Savings"))
+    // Excluding self lets a rename keep its own name (any casing/space).
+    XCTAssertFalse(store.isNicknameTaken("checking", excluding: a))
+
+    let b = store.addAccount(kind: .banking, nickname: "Savings")!
+    // Rename toward a live duplicate (any case) is refused.
+    store.renameAccount(id: b, nickname: "CHECKING")
+    XCTAssertEqual(store.account(id: b)?.nickname, "Savings")
+    store.renameAccount(id: b, nickname: "  checking  ")
+    XCTAssertEqual(store.account(id: b)?.nickname, "Savings")
+    // A genuinely new name still works.
+    store.renameAccount(id: b, nickname: "Rainy Day")
+    XCTAssertEqual(store.account(id: b)?.nickname, "Rainy Day")
+  }
 }

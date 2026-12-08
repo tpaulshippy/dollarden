@@ -10,6 +10,14 @@ import SwiftUI
 
 /// Accounts tab root: unassigned-fund banner, open account cards, closed
 /// section, and the full balancer. ScrollView + cards (renderer-safe).
+///
+/// Sheet-dismissal contract (plan 13 review P1-1/P2-9): this view owns the
+/// `detailAccountID` routing id and every `.sheet` here hangs off a single
+/// presenter (the root content). The detail sheet only clears by nil-ing the
+/// id — the detail's Done/delete paths report back via `onDismissDetail`,
+/// which does exactly that, so a dismissed id never lingers as a zombie that
+/// blocks re-presenting the same account. `showingAdd` is the only boolean
+/// sheet and never fires alongside the detail sheet.
 public struct AccountListView: View {
   @ObservedObject var store: BudgetStore
   @State private var showingAdd = false
@@ -43,7 +51,9 @@ public struct AccountListView: View {
         }
         .sheet(item: $detailAccountID) { id in
           NavigationStack {
-            AccountDetailView(store: store, accountID: id)
+            AccountDetailView(store: store, accountID: id) {
+              detailAccountID = nil
+            }
           }
         }
     }
@@ -277,7 +287,7 @@ public struct AccountCard: View {
           Text(Money.string(cents: balance))
             .font(.headline)
             .monospacedDigit()
-            .foregroundStyle(.primary)
+            .foregroundStyle(balance < 0 ? .red : .primary)
           Text("derived balance")
             .font(.caption2)
             .foregroundStyle(.secondary)
@@ -345,7 +355,10 @@ public struct AccountDifferenceCard: View {
 
   private var assignedTotal: Int { assigned.reduce(0) { $0 + $1.category.remaining } }
   private var balance: Int { store.currentBalance(accountID: account.id) ?? 0 }
-  private var difference: Int { balance - assignedTotal }
+  /// Balancer difference via the store (plan 13 review P2-1): the single
+  /// `balance − assigned` definition — `nil` (unknown/deleted account)
+  /// renders as 0 rather than local math drifting from the store.
+  private var difference: Int { store.difference(accountID: account.id) ?? 0 }
 
   public var body: some View {
     VStack(alignment: .leading, spacing: 8) {
