@@ -36,6 +36,15 @@ final class DenRouterTests: XCTestCase {
     XCTAssertNil(router.consumeEditTransactionID())
   }
 
+  func testMonthJumpConsumesExactlyOnce() {
+    // P1-3: monthKey set → consume swaps + clears → second fire no-ops.
+    let router = DenRouter()
+    router.monthKey = "2026-11"
+    XCTAssertEqual(router.consumeMonthJump(), "2026-11")
+    XCTAssertNil(router.monthKey)
+    XCTAssertNil(router.consumeMonthJump())
+  }
+
   func testTransactionsViewObservesSharedRouter() async throws {
     // The Track view holds the SAME router instance the tabs mutate, so
     // same-tab deep links reach `activeQuery`/chip/`onChange` (P0-1).

@@ -268,10 +268,15 @@ final class InsightsTests: XCTestCase {
   }
 
   func testTrendParity() {
+    // P1-2: distinct keys per row (2026-07…2026-12) — reusing one hardcoded
+    // month made the parity vacuous (all six rows identical).
+    let keys = ["2026-07", "2026-08", "2026-09", "2026-10", "2026-11", "2026-12"]
     var rows: [(monthKey: String, month: BudgetMonth, transactions: [BudgetTransaction], expunged: Int)] = []
-    for _ in 0..<6 {
+    for key in keys {
       let (month, txs, _, expunged) = randomMonth()
-      rows.append((month.monthKey, month, txs, expunged))
+      let m = BudgetMonth(
+        monthKey: key, plannedIncome: month.plannedIncome, groups: month.groups)
+      rows.append((key, m, txs, expunged))
     }
     let points = trendPoints(months: rows)
     XCTAssertEqual(points.map(\.monthKey), points.map(\.monthKey).sorted())
@@ -282,6 +287,47 @@ final class InsightsTests: XCTestCase {
         point.spent,
         EnvelopeMath.totalSpentIncludingUnassigned(row.month, transactions: row.transactions) + row.expunged)
     }
+  }
+
+  /// P0-1 regression: trend load keys are REAL month keys — the composite
+  /// reload token (`month#indexVersion`) must never leak into rows, opens,
+  /// or trend points — and the live month appears exactly once.
+  func testTrendKeysUseLiveKeyNotReloadKey() {
+    let sorted = ["2026-07", "2026-08", "2026-09", "2026-10", "2026-11", "2026-12"]
+    let live = "2026-12"
+    let keys = insightsTrendKeys(sortedKeys: sorted, liveKey: live)
+    XCTAssertTrue(keys.allSatisfy(SyncEngine.isValidMonthKey))
+    XCTAssertEqual(keys.filter { $0 == live }.count, 1)
+    XCTAssertFalse(keys.contains { $0.contains("#") })
+    // Live month missing from descriptors still loads exactly once.
+    let missing = insightsTrendKeys(
+      sortedKeys: ["2026-07", "2026-08", "2026-09"], liveKey: live)
+    XCTAssertEqual(missing.filter { $0 == live }.count, 1)
+    XCTAssertTrue(missing.allSatisfy(SyncEngine.isValidMonthKey))
+    // The composite reload token is never a valid key and never in the plan.
+    let reload = "\(live)#3"
+    XCTAssertFalse(SyncEngine.isValidMonthKey(reload))
+    XCTAssertFalse(keys.contains(reload))
+    XCTAssertFalse(missing.contains(reload))
+  }
+
+  /// P1-1 regression: duplicate category names across groups keep distinct
+  /// rows — `ForEach(expense, id: \.id)` is safe because ids stay unique.
+  func testBreakdownDuplicateNamesKeepDistinctRows() {
+    let id1 = UUID(), id2 = UUID()
+    let month = BudgetMonth(
+      monthKey: "2026-12",
+      groups: [
+        CategoryGroup(
+          name: "Everyday",
+          categories: [BudgetCategory(id: id1, name: "Same", planned: 1_000, spent: 500)]),
+        CategoryGroup(
+          name: "Fun",
+          categories: [BudgetCategory(id: id2, name: "Same", planned: 2_000, spent: 700)]),
+      ])
+    let (_, expense) = categoryBreakdown(month: month)
+    XCTAssertEqual(expense.filter { $0.name == "Same" }.count, 2)
+    XCTAssertEqual(Set(expense.compactMap(\.id)).count, expense.count)
   }
 
   func testGreetingBoundaries() {

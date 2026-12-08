@@ -55,4 +55,12 @@ public final class DenRouter: ObservableObject {
     defer { editTransactionID = nil }
     return editTransactionID
   }
+
+  /// Consume the pending month jump (plan 14 review P1-3): returns the key
+  /// and clears the one-shot so a re-render never re-fires the navigation.
+  /// Mirrors `consumeEditTransactionID`. Covered by `DenRouterTests`.
+  public func consumeMonthJump() -> String? {
+    defer { monthKey = nil }
+    return monthKey
+  }
 }

@@ -30,10 +30,11 @@ public struct TodayView: View {
       rolloverDraftKey: draftKey)
   }
 
-  /// The rollover draft waiting for review (plan 10 → 14): the newest
-  /// draft descriptor, if any.
+  /// The rollover draft waiting for review (plan 10 → 14): the newest draft
+  /// by monthKey, if any. Descriptors append in creation order, so the max
+  /// key (not the first match) is the newest draft.
   private var draftKey: String? {
-    coordinator?.descriptors.first(where: { $0.state == .draft })?.monthKey
+    coordinator?.descriptors.filter { $0.state == .draft }.map(\.monthKey).max()
   }
 
   private var isNewHousehold: Bool {
@@ -130,6 +131,11 @@ public struct TodayView: View {
           .foregroundStyle(.secondary)
           .accessibilityLabel(
             "Placed \(Money.string(cents: d.assigned)) of \(Money.string(cents: d.plannedIncome)) planned income. Spent \(Money.string(cents: d.spent)).")
+        if d.plannedIncome == 0 && d.assigned == 0 && d.spent == 0 {
+          Text("Log your first transaction in Track to start your history.")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
       }
       .padding()
       .background(

@@ -296,6 +296,25 @@ public func payeeLeaderboard(
     }
 }
 
+/// Trend/spark load plan (plan 14 review P0-1): the live month key and the
+/// reload (dedupe) key are different values — the reload key is
+/// `"monthKey#indexVersion"` (composite, never a valid month) while rows,
+/// snapshot opens, and trend points are keyed by the REAL month key.
+/// Pure for testing: every returned key must satisfy
+/// `SyncEngine.isValidMonthKey`, and the live month appears exactly once.
+public func insightsTrendKeys(sortedKeys: [String], liveKey: String) -> [String] {
+  var keys = Array(sortedKeys.suffix(6))
+  if !keys.contains(liveKey) { keys.append(liveKey) }
+  return keys.sorted()
+}
+
+/// Current month key (`YYYY-MM`) off the device clock. The pace card reads
+/// "today" only for this month; other months pin to the final day.
+public func currentMonthKey(now: Date = Date(), calendar: Calendar = .current) -> String {
+  let comps = calendar.dateComponents([.year, .month], from: now)
+  return String(format: "%04d-%02d", comps.year ?? 0, comps.month ?? 0)
+}
+
 /// One month of the planned-vs-spent trend (plan 14 §4.3): read from cached
 /// month snapshots without opening them all (the caller loads summaries).
 /// Pure.

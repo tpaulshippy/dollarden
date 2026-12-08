@@ -50,9 +50,9 @@ public struct InsightsView: View {
     self.router = router
     self._trend = State(initialValue: preloadedTrend ?? [])
     self._sparks = State(initialValue: preloadedSparks ?? [])
-    let preloaded = (preloadedTrend == nil && preloadedSparks == nil)
+    let needsLoad = (preloadedTrend == nil && preloadedSparks == nil)
     self._loadedKey = State(
-      initialValue: preloaded
+      initialValue: needsLoad
         ? nil : "\(store.month.monthKey)#\(store.searchIndexVersion)")
     self._loadError = State(initialValue: nil)
   }
@@ -127,32 +127,35 @@ public struct InsightsView: View {
   /// month reads directly, older months open on demand (deferred replay
   /// runs on first open) — no full-snapshot fan-out on the critical path.
   private func load() async {
-    let key = trendReloadKey
-    guard loadedKey != key else { return }
-    loadedKey = key
+    let reloadKey = trendReloadKey
+    guard loadedKey != reloadKey else { return }
+    loadedKey = reloadKey
     loadError = nil
+    // P0-1: the reload key is a composite dedupe token, never a month.
+    // Rows, opens, and trend points use the REAL live month key.
+    let liveKey = store.month.monthKey
     guard let coordinator else {
       trend = trendPoints(months: [
         (
-          monthKey: key, month: store.month, transactions: store.transactions,
+          monthKey: liveKey, month: store.month, transactions: store.transactions,
           expunged: store.expungedUnassignedCents)
       ])
       sparks = currentSparks()
       return
     }
-    var keys = coordinator.sortedMonthKeys.suffix(6).map { $0 }
-    if !keys.contains(key) { keys.append(key) }
-    keys.sort()
+    let keys = insightsTrendKeys(sortedKeys: coordinator.sortedMonthKeys, liveKey: liveKey)
     var rows: [(monthKey: String, month: BudgetMonth, transactions: [BudgetTransaction], expunged: Int)] = []
     var perMonthBalances: [String: [UUID: Int]] = [:]
+    var loadedKeys: [String] = []
     for k in keys {
-      if k == key {
+      if k == liveKey {
         rows.append(
           (k, store.month, store.transactions, store.expungedUnassignedCents))
         perMonthBalances[k] = Dictionary(
           uniqueKeysWithValues: store.accounts.map {
             ($0.id, store.currentBalance(accountID: $0.id) ?? 0)
           })
+        loadedKeys.append(k)
       } else {
         do {
           let other = try await coordinator.open(k)
@@ -162,6 +165,7 @@ public struct InsightsView: View {
             uniqueKeysWithValues: other.accounts.map {
               ($0.id, other.currentBalance(accountID: $0.id) ?? 0)
             })
+          loadedKeys.append(k)
         } catch {
           // Surface instead of swallowing (P1-3): the trend still renders
           // the months that did load.
@@ -170,8 +174,10 @@ public struct InsightsView: View {
       }
     }
     trend = trendPoints(months: rows)
+    // P1-5: sparks read only successfully loaded months — a failed open
+    // leaves no balance entry, and a `$0` dip would fake a crater.
     sparks = store.accounts.filter { !$0.tombstone }.map { account in
-      let points = keys.map { perMonthBalances[$0]?[account.id] ?? 0 }
+      let points = loadedKeys.map { perMonthBalances[$0]?[account.id] ?? 0 }
       return AccountSpark(
         id: account.id, nickname: account.nickname,
         closed: account.closedAt != nil, points: points)
@@ -192,7 +198,12 @@ public struct InsightsView: View {
   private func paceCard(points: [PacePoint]) -> some View {
     let spent = points.last?.spentCumulative ?? 0
     let planned = EnvelopeMath.totalPlanned(store.month)
-    let today = Calendar.current.component(.day, from: Date())
+    // P1-4: "today" is only the device day for the CURRENT month — any
+    // other month pins to its final day so the full curve reads as actuals.
+    let today: Int =
+      store.month.monthKey == currentMonthKey()
+      ? Calendar.current.component(.day, from: Date())
+      : points.count
     return Button {
       router.showTransactions(TransactionQuery())
     } label: {
@@ -230,7 +241,7 @@ public struct InsightsView: View {
         .font(.headline)
         .accessibilityAddTraits(.isHeader)
       if !expense.isEmpty {
-        ForEach(expense, id: \.name) { row in
+        ForEach(expense, id: \.id) { row in
           Button {
             if let id = row.id {
               router.showTransactions(TransactionQuery(categoryIDs: [id], includeUnassigned: false))
@@ -262,7 +273,7 @@ public struct InsightsView: View {
         Text("Income in")
           .font(.subheadline.bold())
           .foregroundStyle(.secondary)
-        ForEach(income, id: \.name) { row in
+        ForEach(income, id: \.id) { row in
           Button {
             if let id = row.id {
               router.showTransactions(TransactionQuery(categoryIDs: [id], includeUnassigned: false))

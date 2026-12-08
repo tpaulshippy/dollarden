@@ -75,11 +75,11 @@ public struct MonthlyPlanView: View {
         .tabItem { Label("Settings", systemImage: "gear") }
         .tag(DenTab.settings)
     }
-    .onChange(of: router.monthKey) { _, key in
+    .onChange(of: router.monthKey) { _, _ in
       // Month jump from Insights trends / Today rollover drafts (plan 14):
-      // swap the visible month, show Budget, clear the request.
-      if let key {
-        router.monthKey = nil
+      // swap the visible month, show Budget, clear the request. The consume
+      // keeps it one-shot so a re-render never re-fires (P1-3).
+      if let key = router.consumeMonthJump() {
         onSelectMonth?(key)
         router.tab = .budget
       }
