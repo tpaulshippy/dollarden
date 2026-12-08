@@ -2012,16 +2012,55 @@ public final class BudgetStore: ObservableObject {
     return row.id
   }
 
+  /// Shared nickname-uniqueness rule (Add sheet + rename): trimmed,
+  /// case-insensitive, live accounts only (tombstoned names are reusable).
+  /// `excluding` lets rename keep its own name. Remote apply stays lenient
+  /// (no validation — LWW convergence must not drop synced rows).
+  public func isNicknameTaken(_ nickname: String, excluding ignoredID: UUID? = nil) -> Bool {
+    let needle = nickname.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    guard !needle.isEmpty else { return false }
+    return accounts.contains(where: {
+      !$0.tombstone && $0.id != ignoredID
+        && $0.nickname.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == needle
+    })
+  }
+
   /// Rename edits `nickname` only (plan 04 §3); blank names are a no-op and
-  /// `institutionName` never changes implicitly.
+  /// `institutionName` never changes implicitly. Metadata edits are allowed
+  /// on closed accounts (the row stays visible under Closed); only fund
+  /// placement refuses closed accounts (see `setAssignedFunds`). Duplicate
+  /// (case-insensitive, trimmed) nicknames are refused — same rule as the
+  /// Add sheet via `isNicknameTaken`.
   public func renameAccount(id: UUID, nickname: String) {
     guard let idx = accounts.firstIndex(where: { $0.id == id && !$0.tombstone }) else {
       return
     }
     let name = nickname.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !name.isEmpty, accounts[idx].nickname != name else { return }
+    guard !name.isEmpty, accounts[idx].nickname != name, !isNicknameTaken(name, excluding: id) else {
+      return
+    }
     accounts[idx].nickname = name
-    accounts[idx].updatedAt = Date()
+    accounts[idx].updatedAt = max(Date(), accounts[idx].updatedAt.addingTimeInterval(0.001))
+    outbox.append(.account(accounts[idx]), monthKey: "")
+    saveAccountLedger()
+  }
+
+  /// Explicit institution edit (plan 13 — "edit nickname/institution"):
+  /// cash rows have no institution (the field is hidden, never written).
+  /// Same validated envelope path as renames; blank clears to "".
+  /// Metadata edits are allowed on closed accounts (the Closed section
+  /// still shows the institution); only fund placement refuses closed
+  /// accounts (see `setAssignedFunds`), since funds must live somewhere
+  /// reconcilable.
+  public func setInstitutionName(id: UUID, institutionName: String) {
+    guard let idx = accounts.firstIndex(where: { $0.id == id && !$0.tombstone }) else {
+      return
+    }
+    guard accounts[idx].kind == .banking else { return }
+    let trimmed = institutionName.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard accounts[idx].institutionName != trimmed else { return }
+    accounts[idx].institutionName = trimmed
+    accounts[idx].updatedAt = max(Date(), accounts[idx].updatedAt.addingTimeInterval(0.001))
     outbox.append(.account(accounts[idx]), monthKey: "")
     saveAccountLedger()
   }
@@ -2033,26 +2072,51 @@ public final class BudgetStore: ObservableObject {
       accounts[idx].closedAt != nil
     else { return }
     accounts[idx].closedAt = nil
-    accounts[idx].updatedAt = Date()
+    accounts[idx].updatedAt = max(Date(), accounts[idx].updatedAt.addingTimeInterval(0.001))
+    outbox.append(.account(accounts[idx]), monthKey: "")
+    saveAccountLedger()
+  }
+
+  /// Banking subtype correction (plan 13 review P2-6): edits `subtype`
+  /// only; cash rows and unknown/deleted rows are a no-op (cash has no
+  /// subtype — the field is hidden, never written). Like renames, metadata
+  /// edits are allowed on closed accounts.
+  public func setBankingSubtype(id: UUID, subtype: BankingSubtype) {
+    guard let idx = accounts.firstIndex(where: { $0.id == id && !$0.tombstone }),
+      accounts[idx].kind == .banking
+    else { return }
+    guard accounts[idx].subtype != subtype else { return }
+    accounts[idx].subtype = subtype
+    accounts[idx].updatedAt = max(Date(), accounts[idx].updatedAt.addingTimeInterval(0.001))
     outbox.append(.account(accounts[idx]), monthKey: "")
     saveAccountLedger()
   }
 
   /// Close an account (plan 04 §3): leaves the default list, stays visible
   /// under closed, reopenable. A nonzero balance must move to an open
-  /// receiving account first (transfer pair, mirroring upstream); without a
-  /// receiver — or with an invalid one — close is a clean no-op and no money
-  /// strands. Returns whether the account closed.
+  /// receiving account first (transfer pair, mirroring upstream); without
+  /// a receiver — or with an invalid one — close is a clean no-op and no money
+  /// strands. A supplied receiver is always validated (even at zero balance),
+  /// and the closing account's funds follow the money to the receiver
+  /// whenever one is supplied — including zero-balance closes, so a retry
+  /// after a crash can still pin stray placements. Returns whether the
+  /// account closed.
   @discardableResult
   public func closeAccount(id: UUID, receivingAccountID: UUID? = nil) -> Bool {
     guard let idx = accounts.firstIndex(where: { $0.id == id && !$0.tombstone }),
       accounts[idx].closedAt == nil,
       let balance = currentBalance(accountID: id)
     else { return false }
-    if balance != 0 {
-      guard let recv = receivingAccountID, recv != id,
+    // Any supplied receiver must be a distinct open account — validated even
+    // at zero balance so a tombstoned/closed pick fails loudly (caller can
+    // repair the pick) instead of silently dropping fund placement.
+    if let recv = receivingAccountID {
+      guard recv != id,
         accounts.contains(where: { $0.id == recv && !$0.tombstone && $0.closedAt == nil })
       else { return false }
+    }
+    if balance != 0 {
+      guard let recv = receivingAccountID else { return false }
       // Direction follows the sign: a positive balance leaves the closing
       // account; a negative (overdrawn) balance is covered from the receiver.
       let ok =
@@ -2063,11 +2127,31 @@ public final class BudgetStore: ObservableObject {
           from: recv, to: id, cents: -balance, date: Date(), payee: "Account close")
       guard ok else { return false }
     }
+    // Fund assignments follow the money (plan 13 review P2-1): snapshot the
+    // closing account's funds BEFORE the flag flips (afterwards the closed
+    // account no longer resolves as an assignee). The snapshot moves whenever
+    // a valid receiver was supplied — regardless of balance — so zero-balance
+    // closes still pin placement instead of stranding funds.
+    let moving: Set<UUID> =
+      receivingAccountID != nil
+      ? Set(
+        liveFunds.filter { assignedAccountID(for: $0.state.id) == id }.map(\.state.id))
+      : []
     accounts[idx].closedAt = Date()
-    accounts[idx].updatedAt = Date()
+    accounts[idx].updatedAt = max(Date(), accounts[idx].updatedAt.addingTimeInterval(0.001))
     outbox.append(.account(accounts[idx]), monthKey: "")
     saveAccountLedger()
     persistSnapshot()
+    // On a close-with-receiver, the closing account's funds move to the
+    // receiver (unioned with its current set) so nothing strands and the
+    // receiver's balancer difference nets to zero. If the receiver is
+    // somehow ineligible, the call no-ops and the funds fall back to the
+    // worklist for manual reassignment.
+    if let recv = receivingAccountID, !moving.isEmpty {
+      let receiverHas = Set(
+        liveFunds.filter { assignedAccountID(for: $0.state.id) == recv }.map(\.state.id))
+      _ = setAssignedFunds(accountID: recv, fundIDs: Array(receiverHas.union(moving)))
+    }
     return true
   }
 
@@ -2080,7 +2164,7 @@ public final class BudgetStore: ObservableObject {
       currentBalance(accountID: id) == 0
     else { return false }
     accounts[idx].tombstone = true
-    accounts[idx].updatedAt = Date()
+    accounts[idx].updatedAt = max(Date(), accounts[idx].updatedAt.addingTimeInterval(0.001))
     outbox.append(.account(accounts[idx]), monthKey: "")
     saveAccountLedger()
     return true

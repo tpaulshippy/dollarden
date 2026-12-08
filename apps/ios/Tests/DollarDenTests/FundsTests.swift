@@ -270,6 +270,35 @@ final class FundsTests: XCTestCase {
     XCTAssertFalse(refusedUnknown)
   }
 
+  func testCloseWithTransferMovesFundAssignments() async throws {
+    // Close-with-transfer moves the closing account's fund assignments to
+    // the receiver (plan 13 review P2-1): nothing strands, and the
+    // receiver's balancer difference nets to zero.
+    let (month, vacationID, _) = fundMonth()
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (store, _) = try await seedStore(dir: dir, month: month)
+    await store.setFundState(categoryID: vacationID, isFund: true)
+    // Vacation holds exactly its assigned money (20k leftover).
+    let oldID = try await seedAccount(store: store, nickname: "Old", starting: 20_000)
+    let newID = try await seedAccount(store: store, nickname: "New", starting: 0)
+    let assigned = await store.setAssignedFunds(accountID: oldID, fundIDs: [vacationID])
+    XCTAssertTrue(assigned)
+    let preDiff = await store.difference(accountID: oldID)
+    XCTAssertEqual(preDiff, 0)
+
+    let closed = await store.closeAccount(id: oldID, receivingAccountID: newID)
+    XCTAssertTrue(closed)
+    let owner = await store.assignedAccountID(for: vacationID)
+    XCTAssertEqual(owner, newID, "assignment follows the money to the receiver")
+    let postDiff = await store.difference(accountID: newID)
+    XCTAssertEqual(postDiff, 0, "receiver holds exactly its assigned funds")
+    let newBalance = await store.currentBalance(accountID: newID)
+    XCTAssertEqual(newBalance, 20_000)
+    let oldBalance = await store.currentBalance(accountID: oldID)
+    XCTAssertEqual(oldBalance, 0)
+  }
+
   func testClosedAccountRefusesNewAssignments() async throws {
     let (month, vacationID, _) = fundMonth()
     let dir = try makeTempDir()
