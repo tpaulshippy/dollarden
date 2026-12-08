@@ -372,12 +372,12 @@ final class MonthHistoryTests: XCTestCase {
         change: .transaction(BudgetTransaction(
           payee: "Deferred \(i)", categoryID: foodID, amountCents: 100 * (i + 1))))
     }
-    SyncEngine.writeDeferredFile(payloads, monthKey: "2027-02", directory: dir)
+    try SyncEngine.writeDeferredFile(payloads, monthKey: "2027-02", directory: dir)
     let store = try await coordinator.open("2027-02")
     let firstCount = await store.transactions.count
     XCTAssertEqual(firstCount, 3)
     // Replay the same file again: LWW ties skip, no duplicates.
-    SyncEngine.writeDeferredFile(payloads, monthKey: "2027-02", directory: dir)
+    try SyncEngine.writeDeferredFile(payloads, monthKey: "2027-02", directory: dir)
     let store2 = try await coordinator.open("2027-02")
     let replayed = try await engine.replayDeferred(monthKey: "2027-02", store: store2)
     XCTAssertEqual(replayed, 3)
@@ -550,7 +550,7 @@ final class MonthHistoryTests: XCTestCase {
       let payloads = [SyncEngine.V2Payload(
         monthKey: key,
         change: .transaction(BudgetTransaction(payee: "P-\(key)", amountCents: 100)))]
-      SyncEngine.writeDeferredFile(payloads, monthKey: key, directory: dir)
+      try SyncEngine.writeDeferredFile(payloads, monthKey: key, directory: dir)
     }
     _ = try await coordinator.open("2026-12")
     let activityA = await coordinator.monthActivity
