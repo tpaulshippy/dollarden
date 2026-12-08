@@ -1,0 +1,1 @@
+Full Transactions tab: search + pending scope on the plan-09 query engine, spending/income/transfer entry with splits and validation-first Save, detail views with split breakdown and transfer counterpart jumps, select-mode bulk bar with undo, and a trash bin with bulk restore.

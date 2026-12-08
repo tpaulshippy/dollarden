@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// Track spending: the month's transactions grouped by day, with a full
-/// add-transaction sheet (payee + amount + category + date).
+/// Track spending: the month's transactions grouped by day, with search,
+/// pending/trash, select-mode bulk ops, detail, and a one-thumb add sheet
+/// (type toggle, splits, transfers — see `TransactionEntrySheet`).
 public struct TransactionsView: View {
   @ObservedObject var store: BudgetStore
   @State private var showingAdd = false
@@ -9,7 +10,11 @@ public struct TransactionsView: View {
   @State private var debouncedSearch = ""
   @State private var recents = RecentSearches()
   @State private var editingTransaction: BudgetTransaction?
+  @State private var detailTransaction: BudgetTransaction?
   @State private var pendingOnly: Bool
+  @State private var selectMode = false
+  @State private var selection = BulkSelection()
+  @State private var lastUndo: (undo: BulkUndo, message: String)?
 
   public init(store: BudgetStore, pendingOnly: Bool = false, searchText: String = "") {
     self.store = store
@@ -57,6 +62,8 @@ public struct TransactionsView: View {
   }
 
   func categoryName(for tx: BudgetTransaction) -> String {
+    if tx.isSplit { return "Split (\(tx.splits?.count ?? 0))" }
+    if tx.transferID != nil { return "Transfer" }
     guard let id = tx.categoryID else { return "No category" }
     for group in store.month.groups {
       if let match = group.categories.first(where: { $0.id == id }) {
@@ -66,137 +73,148 @@ public struct TransactionsView: View {
     return "No category"
   }
 
+  private var pendingUploadIDs: Set<UUID> { store.pendingUploadTransactionIDs }
+
   public var body: some View {
     NavigationStack {
-      Group {
-        if store.aliveTransactions.isEmpty {
-          VStack(spacing: 8) {
-            Image(systemName: "arrow.left.arrow.right")
-              .font(.largeTitle)
+      ZStack(alignment: .bottomTrailing) {
+        Group {
+          if store.aliveTransactions.isEmpty {
+            VStack(spacing: 8) {
+              Image(systemName: "arrow.left.arrow.right")
+                .font(.largeTitle)
+                .foregroundStyle(.secondary)
+              Text(pendingOnly ? "Nothing pending" : "No spending tracked yet")
+                .font(.headline)
+              Text(
+                pendingOnly
+                  ? "Every transaction is cleared — nice. New transactions arrive pending until you confirm them."
+                  : "Tap + to log what you spend — each transaction counts against its category's planned amount."
+              )
+              .font(.footnote)
               .foregroundStyle(.secondary)
-            Text(pendingOnly ? "Nothing pending" : "No spending tracked yet")
-              .font(.headline)
-            Text(
-              pendingOnly
-                ? "Every transaction is cleared — nice. New transactions arrive pending until you confirm them."
-                : "Tap + to log what you spend — each transaction counts against its category's planned amount."
-            )
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-            .padding(.horizontal)
-          }
-          .frame(maxWidth: .infinity, maxHeight: .infinity)
-        } else {
-          // Filter + totals stay visible in every result state (including
-          // empty search / pending-only with no rows), so the user can
-          // always switch back to All.
-          VStack(spacing: 0) {
-            filterBar
-            totalsStrip
-            Group {
-              if searchResult.sections.isEmpty {
-                if isSearching {
-                  VStack(spacing: 8) {
-                    Image(systemName: "magnifyingglass")
-                      .font(.largeTitle)
-                      .foregroundStyle(.secondary)
-                    Text("No matches")
-                      .font(.headline)
-                    Text(noMatchDetail)
-                      .font(.footnote)
-                      .foregroundStyle(.secondary)
-                      .multilineTextAlignment(.center)
-                      .padding(.horizontal)
+              .multilineTextAlignment(.center)
+              .padding(.horizontal)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+          } else {
+            // Filter + totals stay visible in every result state (including
+            // empty search / pending-only with no rows), so the user can
+            // always switch back to All.
+            VStack(spacing: 0) {
+              filterBar
+              totalsStrip
+              Group {
+                if searchResult.sections.isEmpty {
+                  if isSearching {
+                    VStack(spacing: 8) {
+                      Image(systemName: "magnifyingglass")
+                        .font(.largeTitle)
+                        .foregroundStyle(.secondary)
+                      Text("No matches")
+                        .font(.headline)
+                      Text(noMatchDetail)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                  } else {
+                    // Pending-only with no pending rows (alive rows exist but
+                    // are all cleared).
+                    VStack(spacing: 8) {
+                      Image(systemName: "checkmark.circle")
+                        .font(.largeTitle)
+                        .foregroundStyle(.green)
+                      Text("Nothing pending")
+                        .font(.headline)
+                      Text("Every transaction is cleared — nice. New transactions arrive pending until you confirm them.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                   }
-                  .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                  // Pending-only with no pending rows (alive rows exist but
-                  // are all cleared).
-                  VStack(spacing: 8) {
-                    Image(systemName: "checkmark.circle")
-                      .font(.largeTitle)
-                      .foregroundStyle(.green)
-                    Text("Nothing pending")
-                      .font(.headline)
-                    Text("Every transaction is cleared — nice. New transactions arrive pending until you confirm them.")
-                      .font(.footnote)
-                      .foregroundStyle(.secondary)
-                      .multilineTextAlignment(.center)
-                      .padding(.horizontal)
-                  }
-                  .frame(maxWidth: .infinity, maxHeight: .infinity)
-                }
-              } else {
-                List {
-              // Sections render straight from the engine result (already
-              // sorted + grouped + totaled) — never regrouped here.
-              ForEach(searchResult.sections, id: \.id) { section in
-                Section(header: sectionHeader(for: section)) {
-                  ForEach(section.items) { tx in
-                    Button { editingTransaction = tx } label: {
-                      HStack(spacing: 10) {
-                        clearedMarker(for: tx)
-                        VStack(alignment: .leading, spacing: 2) {
-                          Text(tx.payee)
-                            .font(.subheadline.bold())
-                          Text(categoryName(for: tx))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                          if let account = store.accountName(for: tx) {
-                            Text(account)
-                              .font(.caption)
-                              .foregroundStyle(.secondary)
-                          }
-                          if let check = tx.checkNumber {
-                            Text("Check \(check)")
-                              .font(.caption)
-                              .foregroundStyle(.secondary)
-                              .monospacedDigit()
-                          }
-                          if !tx.note.isEmpty {
-                            Text(tx.note)
-                              .font(.caption)
-                              .foregroundStyle(.secondary)
-                          }
+                  List {
+                    // Sections render straight from the engine result (already
+                    // sorted + grouped + totaled) — never regrouped here.
+                    ForEach(searchResult.sections, id: \.id) { section in
+                      Section(header: sectionHeader(for: section)) {
+                        ForEach(section.items) { tx in
+                          row(for: tx)
                         }
-                        Spacer()
-                        Text(Money.string(cents: tx.amountCents))
-                          .font(.subheadline)
-                          .monospacedDigit()
                       }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(
-                      "\(tx.payee), \(categoryName(for: tx)), \(Money.string(cents: tx.amountCents)), \(tx.cleared ? "cleared" : "pending"), \(store.accountName(for: tx) ?? "No account")"
-                    )
-                    .accessibilityHint("Edit transaction")
-                    .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                      Button(role: .destructive) { store.trashTransaction(id: tx.id) } label: {
-                        Label("Trash", systemImage: "trash")
-                      }
-                    }
-                    .swipeActions(edge: .leading, allowsFullSwipe: true) {
-                      Button {
-                        store.setCleared(id: tx.id, cleared: !tx.cleared)
-                      } label: {
-                        Label(
-                          tx.cleared ? "Unclear" : "Clear",
-                          systemImage: tx.cleared ? "circle" : "checkmark.circle")
-                      }
-                      .tint(tx.cleared ? .gray : .green)
                     }
                   }
+                  .listStyle(.plain)
                 }
+              }
+              if let lastUndo {
+                BulkUndoBanner(
+                  appliedCount: lastUndo.undo.appliedCount,
+                  onUndo: {
+                    store.applyBulkUndo(lastUndo.undo)
+                    self.lastUndo = nil
+                  },
+                  onDismiss: { self.lastUndo = nil }
+                )
+                .padding(.horizontal)
+                .padding(.bottom, 4)
+              }
+              if selectMode {
+                BulkBar(
+                  store: store,
+                  selection: selection,
+                  onDelete: {
+                    let undo = store.bulkDelete(ids: Array(selection.ids))
+                    selection.removeAll()
+                    // Empty selections apply nothing — no banner, or "0
+                    // transactions updated" would read as a real result.
+                    if undo.appliedCount > 0 { lastUndo = (undo, "trashed") }
+                  },
+                  onClear: { cleared in
+                    let undo = store.bulkSetCleared(ids: Array(selection.ids), cleared: cleared)
+                    selection.removeAll()
+                    if undo.appliedCount > 0 { lastUndo = (undo, cleared ? "cleared" : "uncleared") }
+                  },
+                  onRecategorize: { categoryID in
+                    let undo = store.bulkRecategorize(ids: Array(selection.ids), categoryID: categoryID)
+                    selection.removeAll()
+                    if undo.appliedCount > 0 { lastUndo = (undo, "recategorized") }
+                  },
+                  onReassign: { accountID in
+                    let undo = store.bulkReassignAccount(ids: Array(selection.ids), accountID: accountID)
+                    selection.removeAll()
+                    if undo.appliedCount > 0 { lastUndo = (undo, "reassigned") }
+                  }
+                )
               }
             }
           }
         }
+        if !selectMode, !store.aliveTransactions.isEmpty {
+          Button {
+            showingAdd = true
+          } label: {
+            Image(systemName: "plus")
+              .font(.title2.bold())
+              .foregroundStyle(.white)
+              .frame(width: 56, height: 56)
+              .background(Circle().fill(Color.accentColor))
+              .shadow(radius: 4)
+          }
+          .buttonStyle(.plain)
+          .padding(.trailing, 20)
+          .padding(.bottom, 16)
+          .accessibilityLabel("Add transaction")
+          .accessibilityHint("Log spending, income, or a transfer")
+        }
       }
-    }
-  }
-      // Search stays attached at the top level (not on the List branch), so
-      // the field remains editable on the "No matches" screen too.
+      // Search stays attached at the top level (not on the List branch), so the
+      // field remains editable on the "No matches" screen too.
       // Committed text is recorded to per-device recents (plan 09 §6);
       // the query itself runs debounced (200ms) so keystrokes stay cheap.
       .searchable(text: $searchText, prompt: "Payee, note, check, or amount")
@@ -208,25 +226,187 @@ public struct TransactionsView: View {
       .navigationTitle("Track")
       .toolbar {
         ToolbarItem(placement: .primaryAction) {
-          Button { showingAdd = true } label: {
-            Label("Add transaction", systemImage: "plus")
+          if selectMode {
+            HStack {
+              Button("Select All") {
+                selection.selectAll(in: searchResult)
+              }
+              .disabled(selection.isFull)
+              Button("Done") {
+                selectMode = false
+                selection.removeAll()
+              }
+            }
+          } else {
+            Button { showingAdd = true } label: {
+              Label("Add transaction", systemImage: "plus")
+            }
           }
         }
         ToolbarItem(placement: .secondaryAction) {
-          NavigationLink(destination: TrashView(store: store)) {
-            let trashed = store.trashedTransactions.count
-            Label(
-              trashed == 0 ? "Trash" : "Trash (\(trashed))",
-              systemImage: "trash")
+          if !selectMode {
+            NavigationLink(destination: TrashView(store: store)) {
+              let trashed = store.trashedTransactions.count
+              Label(
+                trashed == 0 ? "Trash" : "Trash (\(trashed))",
+                systemImage: "trash")
+            }
+          }
+        }
+        ToolbarItem(placement: .automatic) {
+          if !store.aliveTransactions.isEmpty {
+            Button(selectMode ? "Cancel" : "Select") {
+              selectMode.toggle()
+              selection.removeAll()
+            }
           }
         }
       }
       .sheet(isPresented: $showingAdd) {
-        AddTransactionView(store: store)
+        TransactionEntrySheet(store: store)
       }
       .sheet(item: $editingTransaction) { tx in
-        EditTransactionView(store: store, transaction: tx)
+        TransactionEntrySheet(store: store, existing: tx)
       }
+      .sheet(item: $detailTransaction) { tx in
+        NavigationStack {
+          TransactionDetailView(
+            store: store, transactionID: tx.id,
+            onEdit: { toEdit in
+              // Two `.sheet(item:)` on one stack present only the first:
+              // dismiss detail first, then present the editor on the next
+              // runloop so the edit sheet actually appears (P0-1).
+              detailTransaction = nil
+              DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+                editingTransaction = toEdit
+              }
+            })
+        }
+      }
+      .onChange(of: pendingOnly) { _, _ in
+        // Scope toggles leave select mode (mirror the search reset): the
+        // scope changed under the selection, so holding it is surprising.
+        if selectMode {
+          selectMode = false
+          selection.removeAll()
+        }
+      }
+      .onChange(of: searchText) { _, _ in
+        // New searches leave select mode: the scope changed under the
+        // selection, so holding it would be surprising.
+        if selectMode {
+          selectMode = false
+          selection.removeAll()
+        }
+      }
+    }
+  }
+
+  // MARK: Rows
+
+  private func row(for tx: BudgetTransaction) -> some View {
+    Group {
+      if selectMode {
+        Button {
+          selection.toggle(tx.id)
+        } label: {
+          HStack(spacing: 10) {
+            Image(
+              systemName: selection.ids.contains(tx.id)
+                ? "checkmark.circle.fill" : "circle"
+            )
+            .foregroundStyle(
+              selection.ids.contains(tx.id) ? .blue : .secondary)
+            .accessibilityHidden(true)
+            rowContent(for: tx)
+          }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(
+          "\(selection.ids.contains(tx.id) ? "Selected" : "Not selected"), \(tx.payee), \(Money.string(cents: tx.amountCents))"
+        )
+      } else {
+        Button { detailTransaction = tx } label: {
+          HStack(spacing: 10) {
+            clearedMarker(for: tx)
+            rowContent(for: tx)
+          }
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(
+          "\(tx.payee), \(categoryName(for: tx)), \(Money.string(cents: tx.amountCents)), \(tx.cleared ? "cleared" : "pending"), \(store.accountName(for: tx) ?? "No account")"
+        )
+        .accessibilityHint("Show transaction details")
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+          Button(role: .destructive) { store.trashTransaction(id: tx.id) } label: {
+            Label("Trash", systemImage: "trash")
+          }
+          Button { editingTransaction = tx } label: {
+            Label("Edit", systemImage: "pencil")
+          }
+          .tint(.blue)
+        }
+        .swipeActions(edge: .leading, allowsFullSwipe: true) {
+          Button {
+            store.setCleared(id: tx.id, cleared: !tx.cleared)
+          } label: {
+            Label(
+              tx.cleared ? "Unclear" : "Clear",
+              systemImage: tx.cleared ? "circle" : "checkmark.circle")
+          }
+          .tint(tx.cleared ? .gray : .green)
+        }
+      }
+    }
+  }
+
+  private func rowContent(for tx: BudgetTransaction) -> some View {
+    HStack(spacing: 10) {
+      VStack(alignment: .leading, spacing: 2) {
+        HStack(spacing: 4) {
+          Text(tx.payee)
+            .font(.subheadline.bold())
+          if pendingUploadIDs.contains(tx.id) {
+            Image(systemName: "cloud")
+              .font(.caption)
+              .foregroundStyle(.secondary)
+              .accessibilityLabel("Waiting to sync")
+          }
+        }
+        Text(categoryName(for: tx))
+          .font(.caption)
+          .foregroundStyle(.secondary)
+        if tx.transferID != nil {
+          // Direction follows the signed pair: the positive leg leaves toward
+          // the partner account, the negative leg arrives from it.
+          let other =
+            tx.transferAccountID.flatMap { store.account(id: $0)?.nickname }
+          Text(other.map { tx.amountCents < 0 ? "← \($0)" : "→ \($0)" } ?? "Transfer")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        if let account = store.accountName(for: tx) {
+          Text(account)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+        if let check = tx.checkNumber {
+          Text("Check \(check)")
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .monospacedDigit()
+        }
+        if !tx.note.isEmpty {
+          Text(tx.note)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+        }
+      }
+      Spacer()
+      Text(Money.string(cents: tx.amountCents))
+        .font(.subheadline)
+        .monospacedDigit()
+        .foregroundStyle(tx.amountCents < 0 ? .green : .primary)
     }
   }
 
@@ -286,159 +466,6 @@ public struct TransactionsView: View {
     }
   }
 }
-
-struct AddTransactionView: View {
-  @ObservedObject var store: BudgetStore
-  @Environment(\.dismiss) private var dismiss
-  @State private var payee = ""
-  @State private var payeeID: UUID?
-  @State private var accountID: UUID?
-  @State private var amount = ""
-  @State private var categoryID: UUID?
-  @State private var date = Date()
-  @State private var note = ""
-  @State private var checkNumber = ""
-
-  init(store: BudgetStore) { self.store = store }
-
-  private var allCategories: [(group: String, category: BudgetCategory)] {
-    store.month.groups.flatMap { group in
-      group.categories.map { (group: group.name, category: $0) }
-    }
-  }
-
-  private var amountCents: Int? {
-    guard let cents = centsFromDollars(amount), cents > 0 else { return nil }
-    return cents
-  }
-
-  private var isValid: Bool {
-    !payee.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && amountCents != nil
-  }
-
-  /// Closed date range for the budget month ("YYYY-MM"), e.g. 2026-12-01
-  /// through the last second of 2026-12-31. Nil when the key won't parse.
-  private var monthRange: ClosedRange<Date>? {
-    let parts = store.month.monthKey.split(separator: "-").compactMap { Int($0) }
-    guard parts.count == 2 else { return nil }
-    var comps = DateComponents()
-    comps.year = parts[0]
-    comps.month = parts[1]
-    comps.day = 1
-    let calendar = Calendar.current
-    guard let start = calendar.date(from: comps),
-      let next = calendar.date(byAdding: .month, value: 1, to: start)
-    else { return nil }
-    return start...(next.addingTimeInterval(-1))
-  }
-
-  var body: some View {
-    NavigationStack {
-      Form {
-        Section("What did you spend?") {
-          PayeeAutocompleteField(store: store, text: $payee, payeeID: $payeeID, categoryID: $categoryID)
-          TextField("Amount", text: $amount)
-            .decimalKeyboard()
-        }
-        Section("Category") {
-          if allCategories.isEmpty {
-            Text("No categories yet — the transaction will be unassigned until you add some.")
-              .font(.footnote)
-              .foregroundStyle(.secondary)
-          } else {
-            Picker("Category", selection: $categoryID) {
-              Text("No category").tag(nil as UUID?)
-              ForEach(allCategories, id: \.category.id) { entry in
-                Text("\(entry.group) · \(entry.category.name)").tag(entry.category.id as UUID?)
-              }
-            }
-          }
-        }
-        AccountPickerSection(store: store, accountID: $accountID)
-        Section("When (\(monthTitle(store.month.monthKey)))") {
-          if let range = monthRange {
-            DatePicker("Date", selection: $date, in: range, displayedComponents: .date)
-            Text("Only dates in \(monthTitle(store.month.monthKey)) count toward this plan.")
-              .font(.footnote)
-              .foregroundStyle(.secondary)
-          } else {
-            DatePicker("Date", selection: $date, displayedComponents: .date)
-          }
-        }
-        Section("Note (optional)") {
-          TextField("Note", text: $note)
-        }
-        Section("Check (optional)") {
-          TextField("Check number", text: $checkNumber)
-            .neverAutocapitalize()
-          Text("Paper checks only — leave blank otherwise. Leading zeros are kept.")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-        }
-      }
-      .navigationTitle("Add transaction")
-      .onAppear {
-        // Account defaulting stays on appear (plan 04): UI-side last-used
-        // default; explicit "No account" survives because the store never
-        // backfills. (Category pre-select was removed here — save-time
-        // `resolvedCategoryID` preserves the fallback without blocking
-        // payee default fill.)
-        if accountID == nil {
-          accountID = store.defaultAccountID()
-        }
-        if let range = monthRange {
-          date = min(max(date, range.lowerBound), range.upperBound)
-        }
-      }
-      .toolbar {
-        ToolbarItem(placement: .cancellationAction) {
-          Button("Cancel") { dismiss() }
-        }
-        ToolbarItem(placement: .confirmationAction) {
-          Button("Save") {
-            guard let cents = amountCents else { return }
-            let trimmedPayee = payee.trimmingCharacters(in: .whitespacesAndNewlines)
-            // Keep the link only while the text still names it; retyped text
-            // re-resolves in the store (exact → contains → create).
-            let linkedID: UUID? = payeeID.flatMap {
-              store.payee(id: $0)?.name == trimmedPayee ? $0 : nil
-            }
-            // Save-time category default (cubic PR #10): the sheet no longer
-            // pre-selects the first category on appear (which blocked payee
-            // default fill). Explicit pick wins, then the linked payee's
-            // default (picked suggestion or free-text resolution), then the
-            // historical first-category fallback.
-            let payeeDefault: UUID? = {
-              if let pid = linkedID { return store.payee(id: pid)?.defaultCategoryID }
-              return store.matchPayee(raw: trimmedPayee)?.defaultCategoryID
-            }()
-            store.addTransaction(
-              BudgetTransaction(
-                date: date,
-                payee: trimmedPayee,
-                categoryID: resolvedCategoryID(
-                  picked: categoryID,
-                  payeeDefault: payeeDefault,
-                  first: allCategories.first?.category.id),
-                amountCents: cents,
-                note: note.trimmingCharacters(in: .whitespacesAndNewlines),
-                checkNumber: BudgetTransaction.normalizeCheckNumber(checkNumber),
-                payeeID: linkedID,
-                accountID: accountID,
-              ))
-            dismiss()
-          }
-          .disabled(!isValid)
-        }
-      }
-    }
-  }
-}
-
-/// Payee entry with autocomplete (plan 03 §2): type to filter the canonical
-/// list (favorites first, then recency), tap a suggestion to link it (filling
-/// the default category when the sheet picked none), or keep typing to create
-/// a new payee on save. Free text clears the link so the store re-resolves.
 struct PayeeAutocompleteField: View {
   @ObservedObject var store: BudgetStore
   @Binding var text: String
@@ -565,166 +592,15 @@ struct AccountPickerSection: View {
   }
 }
 
-/// Edit sheet for an existing transaction (plan 01: payee/amount/category/
-/// date/note plus the check-number field; plan 02: cleared toggle + move to
-/// trash). Saves via `BudgetStore.updateTransaction`, which re-folds category
-/// `spent` and enqueues the full row for blind sync.
-struct EditTransactionView: View {
-  @ObservedObject var store: BudgetStore
-  let transactionID: UUID
-  @Environment(\.dismiss) private var dismiss
-  @State private var payee: String
-  @State private var payeeID: UUID?
-  @State private var accountID: UUID?
-  @State private var amount: String
-  @State private var categoryID: UUID?
-  @State private var date: Date
-  @State private var note: String
-  @State private var checkNumber: String
-  @State private var cleared: Bool
-
-  init(store: BudgetStore, transaction: BudgetTransaction) {
-    self.store = store
-    self.transactionID = transaction.id
-    _payee = State(initialValue: transaction.payee)
-    _payeeID = State(initialValue: transaction.payeeID)
-    _accountID = State(initialValue: transaction.accountID)
-    _amount = State(initialValue: dollarsText(cents: transaction.amountCents))
-    _categoryID = State(initialValue: transaction.categoryID)
-    _date = State(initialValue: transaction.date)
-    _note = State(initialValue: transaction.note)
-    _checkNumber = State(initialValue: transaction.checkNumber ?? "")
-    _cleared = State(initialValue: transaction.cleared)
-  }
-
-  private var allCategories: [(group: String, category: BudgetCategory)] {
-    store.month.groups.flatMap { group in
-      group.categories.map { (group: group.name, category: $0) }
-    }
-  }
-
-  private var amountCents: Int? {
-    guard let cents = centsFromDollars(amount), cents > 0 else { return nil }
-    return cents
-  }
-
-  private var isValid: Bool {
-    !payee.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && amountCents != nil
-  }
-
-  private var monthRange: ClosedRange<Date>? {
-    let parts = store.month.monthKey.split(separator: "-").compactMap { Int($0) }
-    guard parts.count == 2 else { return nil }
-    var comps = DateComponents()
-    comps.year = parts[0]
-    comps.month = parts[1]
-    comps.day = 1
-    let calendar = Calendar.current
-    guard let start = calendar.date(from: comps),
-      let next = calendar.date(byAdding: .month, value: 1, to: start)
-    else { return nil }
-    return start...(next.addingTimeInterval(-1))
-  }
-
-  var body: some View {
-    NavigationStack {
-      Form {
-        Section("What did you spend?") {
-          PayeeAutocompleteField(store: store, text: $payee, payeeID: $payeeID, categoryID: $categoryID)
-          TextField("Amount", text: $amount)
-            .decimalKeyboard()
-        }
-        Section("Category") {
-          if allCategories.isEmpty {
-            Text("No categories yet — the transaction will be unassigned until you add some.")
-              .font(.footnote)
-              .foregroundStyle(.secondary)
-          } else {
-            Picker("Category", selection: $categoryID) {
-              Text("No category").tag(nil as UUID?)
-              ForEach(allCategories, id: \.category.id) { entry in
-                Text("\(entry.group) · \(entry.category.name)").tag(entry.category.id as UUID?)
-              }
-            }
-          }
-        }
-        AccountPickerSection(store: store, accountID: $accountID)
-        Section("When (\(monthTitle(store.month.monthKey)))") {
-          if let range = monthRange {
-            DatePicker("Date", selection: $date, in: range, displayedComponents: .date)
-          } else {
-            DatePicker("Date", selection: $date, displayedComponents: .date)
-          }
-        }
-        Section("Note (optional)") {
-          TextField("Note", text: $note)
-        }
-        Section("Check (optional)") {
-          TextField("Check number", text: $checkNumber)
-            .neverAutocapitalize()
-          Text("Paper checks only — leave blank otherwise. Leading zeros are kept.")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-        }
-        Section("Status") {
-          Toggle("Cleared", isOn: $cleared)
-          Text("New transactions arrive pending — flip this once you've confirmed the charge against your statement.")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-        }
-        Section {
-          Button(role: .destructive) {
-            store.trashTransaction(id: transactionID)
-            dismiss()
-          } label: {
-            Label("Move to Trash", systemImage: "trash")
-          }
-          .accessibilityHint("Moves this transaction to the trash; restore it later from Track → Trash")
-        }
-      }
-      .navigationTitle("Edit transaction")
-      .toolbar {
-        ToolbarItem(placement: .cancellationAction) {
-          Button("Cancel") { dismiss() }
-        }
-        ToolbarItem(placement: .confirmationAction) {
-          Button("Save") {
-            guard let cents = amountCents else { return }
-            guard let original = store.transactions.first(where: { $0.id == transactionID })
-            else { return }
-            var next = original
-            next.date = date
-            let trimmedPayee = payee.trimmingCharacters(in: .whitespacesAndNewlines)
-            next.payee = trimmedPayee
-            // Keep the canonical link only while the text still names it;
-            // retyped text re-resolves (exact → contains → create) in the store.
-            if let pid = payeeID, store.payee(id: pid)?.name != trimmedPayee {
-              next.payeeID = nil
-            } else {
-              next.payeeID = payeeID
-            }
-            next.accountID = accountID
-            next.categoryID = categoryID
-            next.amountCents = cents
-            next.note = note.trimmingCharacters(in: .whitespacesAndNewlines)
-            next.checkNumber = BudgetTransaction.normalizeCheckNumber(checkNumber)
-            next.cleared = cleared
-            store.updateTransaction(next)
-            dismiss()
-          }
-          .disabled(!isValid)
-        }
-      }
-    }
-  }
-}
-
 /// Trash bin (plan 02): restorable soft-deleted transactions + empty-trash.
 /// Deleting here is permanent (tombstoned + synced); restoring returns the
-/// row to the register.
+/// row to the register. Select mode offers bulk restore with undo.
 struct TrashView: View {
   @ObservedObject var store: BudgetStore
   @State private var confirmingEmpty = false
+  @State private var selectMode = false
+  @State private var selection = BulkSelection()
+  @State private var lastUndo: BulkUndo?
 
   init(store: BudgetStore) { self.store = store }
 
@@ -739,58 +615,121 @@ struct TrashView: View {
   }
 
   var body: some View {
-    Group {
-      if store.trashedTransactions.isEmpty {
-        VStack(spacing: 8) {
-          Image(systemName: "trash")
-            .font(.largeTitle)
-            .foregroundStyle(.secondary)
-          Text("Trash is empty")
-            .font(.headline)
-          Text("Deleted transactions rest here until you empty the trash — restore any of them before then.")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
-            .multilineTextAlignment(.center)
-            .padding(.horizontal)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-      } else {
-        List {
-          ForEach(store.trashedTransactions) { tx in
-            HStack {
-              VStack(alignment: .leading, spacing: 2) {
-                Text(tx.payee)
-                  .font(.subheadline.bold())
-                Text(categoryName(for: tx))
-                  .font(.caption)
-                  .foregroundStyle(.secondary)
-                if let check = tx.checkNumber {
-                  Text("Check \(check)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
+    VStack(spacing: 0) {
+      Group {
+        if store.trashedTransactions.isEmpty {
+          VStack(spacing: 8) {
+            Image(systemName: "trash")
+              .font(.largeTitle)
+              .foregroundStyle(.secondary)
+            Text("Trash is empty")
+              .font(.headline)
+            Text("Deleted transactions rest here until you empty the trash — restore any of them before then.")
+              .font(.footnote)
+              .foregroundStyle(.secondary)
+              .multilineTextAlignment(.center)
+              .padding(.horizontal)
+          }
+          .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+          List {
+            ForEach(store.trashedTransactions) { tx in
+              if selectMode {
+                Button {
+                  selection.toggle(tx.id)
+                } label: {
+                  HStack(spacing: 10) {
+                    Image(
+                      systemName: selection.ids.contains(tx.id)
+                        ? "checkmark.circle.fill" : "circle"
+                    )
+                    .foregroundStyle(
+                      selection.ids.contains(tx.id) ? .blue : .secondary)
+                    .accessibilityHidden(true)
+                    Text(tx.payee)
+                      .font(.subheadline.bold())
+                    Spacer()
+                    Text(Money.string(cents: tx.amountCents))
+                      .font(.subheadline)
+                      .monospacedDigit()
+                  }
                 }
-              }
-              Spacer()
-              VStack(alignment: .trailing, spacing: 4) {
-                Text(Money.string(cents: tx.amountCents))
-                  .font(.subheadline)
-                  .monospacedDigit()
-                Button("Restore") { store.restoreTransaction(id: tx.id) }
-                  .font(.footnote.bold())
-                  .buttonStyle(.bordered)
+                .buttonStyle(.plain)
+                .accessibilityLabel(
+                  "\(selection.ids.contains(tx.id) ? "Selected" : "Not selected"), \(tx.payee), \(Money.string(cents: tx.amountCents)) in trash"
+                )
+              } else {
+                HStack {
+                  VStack(alignment: .leading, spacing: 2) {
+                    Text(tx.payee)
+                      .font(.subheadline.bold())
+                    Text(categoryName(for: tx))
+                      .font(.caption)
+                      .foregroundStyle(.secondary)
+                    if let check = tx.checkNumber {
+                      Text("Check \(check)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                    }
+                  }
+                  Spacer()
+                  VStack(alignment: .trailing, spacing: 4) {
+                    Text(Money.string(cents: tx.amountCents))
+                      .font(.subheadline)
+                      .monospacedDigit()
+                    Button("Restore") { store.restoreTransaction(id: tx.id) }
+                      .font(.footnote.bold())
+                      .buttonStyle(.plain)
+                      .foregroundStyle(.blue)
+                  }
+                }
+                .accessibilityLabel("\(tx.payee), \(Money.string(cents: tx.amountCents)) in trash")
               }
             }
-            .accessibilityLabel("\(tx.payee), \(Money.string(cents: tx.amountCents)) in trash")
           }
+          .listStyle(.plain)
         }
+      }
+      if let lastUndo {
+        BulkUndoBanner(
+          appliedCount: lastUndo.appliedCount,
+          onUndo: {
+            store.applyBulkUndo(lastUndo)
+            self.lastUndo = nil
+          },
+          onDismiss: { self.lastUndo = nil }
+        )
+        .padding(.horizontal)
+        .padding(.bottom, 4)
+      }
+      if selectMode, !store.trashedTransactions.isEmpty {
+        BulkBar(
+          store: store,
+          selection: selection,
+          trashScope: true,
+          onRestore: {
+            let undo = store.bulkRestore(ids: Array(selection.ids))
+            selection.removeAll()
+            // Empty selections apply nothing — no banner for a zero-count op.
+            if undo.appliedCount > 0 { lastUndo = undo }
+          }
+        )
       }
     }
     .navigationTitle("Trash")
     .toolbar {
       ToolbarItem(placement: .primaryAction) {
         Button("Empty trash") { confirmingEmpty = true }
-          .disabled(store.trashedTransactions.isEmpty)
+          .disabled(store.trashedTransactions.isEmpty || selectMode)
+      }
+      ToolbarItem(placement: .automatic) {
+        if !store.trashedTransactions.isEmpty {
+          Button(selectMode ? "Cancel" : "Select") {
+            selectMode.toggle()
+            selection.removeAll()
+          }
+        }
       }
     }
     .confirmationDialog(

@@ -82,7 +82,7 @@ public struct FundState: Codable, Equatable, Identifiable {
   stored. `Goal Amount` is the only new money value; it maps to upstream
   `goal_def` semantics when projecting down for the web client.
 - Making an item a fund sets `isFund = true` (+ optional target/due date);
-  unmaking keeps history, hides it from Place funds. Carryover is forced on
+  unmaking keeps history, hides it from Place Funds. Carryover is forced on
   while `isFund` (matches “leftover carries month-to-month”).
 - Schedule and Due Date rows ship in v1; Due Date starts as a plain date,
   schedule linkage follows the same machinery as plan 05.
