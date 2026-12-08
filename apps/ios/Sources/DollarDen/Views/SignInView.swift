@@ -1,7 +1,7 @@
 import SwiftUI
 
 /// Dollar Den sign-in: wordmark, "Tuck every dollar into its den" subtitle,
-/// server context, credentials, and a clear error state.
+/// credentials, and a clear error state.
 /// All semantic colors — safe in light and dark mode.
 public struct SignInView: View {
   @ObservedObject var session: SessionManager
@@ -27,13 +27,6 @@ public struct SignInView: View {
           .padding(.top, 32)
 
           VStack(alignment: .leading, spacing: 12) {
-            Text("Server")
-              .font(.caption)
-              .foregroundStyle(.secondary)
-            Text(Config.shimBaseURL.absoluteString)
-              .font(.footnote)
-              .foregroundStyle(.secondary)
-
             TextField("Username", text: $username)
               .textContentType(.username)
               .autocorrectionDisabled()
@@ -60,23 +53,23 @@ public struct SignInView: View {
                     self.error = "Wrong username or password. Try again."
                   case .network:
                     self.error =
-                      "Can't reach the server. Check your connection and the server URL, then try again."
+                      "Can't reach the server. Check your connection, then try again."
                   default:
-                    self.error = "Sign-in failed. Check the server URL and credentials."
+                    self.error = "Sign-in failed. Check your credentials and try again."
                   }
                 } catch let urlError as URLError {
                   switch urlError.code {
                   case .notConnectedToInternet, .timedOut, .cannotFindHost,
                     .cannotConnectToHost, .networkConnectionLost, .dnsLookupFailed:
                     self.error =
-                      "Can't reach the server. Check your connection and the server URL, then try again."
+                      "Can't reach the server. Check your connection, then try again."
                   case .userAuthenticationRequired:
                     self.error = "Wrong username or password. Try again."
                   default:
-                    self.error = "Sign-in failed. Check the server URL and credentials."
+                    self.error = "Sign-in failed. Check your credentials and try again."
                   }
                 } catch {
-                  self.error = "Sign-in failed. Check the server URL and credentials."
+                  self.error = "Sign-in failed. Check your credentials and try again."
                 }
                 busy = false
               }
