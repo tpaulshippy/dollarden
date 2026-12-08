@@ -277,7 +277,7 @@ final class SyncEngineV2Tests: XCTestCase {
 
     let applied = try await engine.applyRemoteEnvelopes(
       [cur, other], hash: hash, householdId: hid, store: store12)
-    XCTAssertEqual(applied, 2)
+    XCTAssertEqual(applied, 1, "deferred off-month payloads stage their version but never count toward the routing store (P2-1)")
     let __inc111 = await store12.month.plannedIncome
     XCTAssertEqual(__inc111, 111)
     // Cross-month payload did not touch the current store — it persisted.
@@ -416,11 +416,12 @@ final class SyncEngineV2Tests: XCTestCase {
         atPath: SyncEngine.deferredFileURL(monthKey: "2026-11", directory: dir).path),
       "deferred files must persist only after the batch succeeds")
 
-    // Unblock snapshot writes, then retry: exactly one deferred payload, no dupes.
+    // Unblock snapshot writes, then retry: the current-month row applies (1),
+    // the off-month payload stages (0 toward this store) — no dupes.
     try FileManager.default.removeItem(at: budgetURL)
     let applied = try await engine.applyRemoteEnvelopes(
       [cur, other], hash: hash, householdId: hid, store: store)
-    XCTAssertEqual(applied, 2)
+    XCTAssertEqual(applied, 1)
     let queued = try await MainActor.run {
       try engine.loadDeferredPayloads(monthKey: "2026-11", directory: dir)
     }
@@ -467,7 +468,7 @@ final class SyncEngineV2Tests: XCTestCase {
 
     let applied = try await engine.applyRemoteEnvelopes(
       envs, hash: hash, householdId: hid, store: store12)
-    XCTAssertEqual(applied, 1005)
+    XCTAssertEqual(applied, 0, "all 1005 are off-month: staged (versioned) with zero activity toward the routing store (P2-1)")
     XCTAssertTrue(outbox.pending.isEmpty, "remote apply must not enqueue")
     let queued = try XCTUnwrap(
       SyncEngine.readDeferredFile(monthKey: "2026-11", directory: dir),
@@ -525,10 +526,11 @@ final class SyncEngineV2Tests: XCTestCase {
     XCTAssertNil(versions[other.id], "nothing must be marked applied on failure")
 
     // Self-heal: the moved-aside bytes stay for forensics, and a retry
-    // redownloads from the server because cursors never advanced.
+    // redownloads from the server because cursors never advanced. The retry
+    // stages the off-month payload (0 toward this store); the replay owns it.
     let retried = try await engine.applyRemoteEnvelopes(
       [other], hash: hash, householdId: hid, store: store12)
-    XCTAssertEqual(retried, 1)
+    XCTAssertEqual(retried, 0)
     let queued = try XCTUnwrap(
       SyncEngine.readDeferredFile(monthKey: "2026-11", directory: dir))
     XCTAssertEqual(queued.count, 1)

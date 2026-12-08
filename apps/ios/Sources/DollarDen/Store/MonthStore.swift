@@ -4,9 +4,16 @@ import Foundation
 //
 // `BudgetStore` owns one month file (`budget-<monthKey>.json`); `MonthStore`
 // coordinates the household ledger: every month addressable, rollover an
-// explicit reviewable event, closed months immutable, offline-first.
+// explicit reviewable event, closed months locally immutable (remote
+// pre-close writes still converge data-wise — offline-first LWW; the
+// descriptor stays closed and the gateway rejects local edits), offline-first.
 // Descriptors sync as the blind `month` envelope (LWW; closed-wins-on-tie).
 // The outbox stays account-wide (plan 00); month files stay per-month.
+// NOTE: the closed guard is iOS-only today — the web client has no month
+// freeze yet, so cross-client close/reopen is a release-time parity check
+// (see the release note follow-ups).
+// Descriptor list grows one entry per month (no cap — a decade is ~120
+// small rows, negligible next to snapshots).
 
 /// Lifecycle of one month file.
 public enum MonthState: String, Codable, Equatable {
@@ -56,7 +63,9 @@ public struct MonthDescriptor: Codable, Equatable, Identifiable {
   }
 
   /// Tolerant decode: pre-10 descriptors (only the month files existed)
-  /// materialize as open months created at decode time.
+  /// materialize as open months created at decode time. Missing `updatedAt`
+  /// defaults to `.distantPast` (not wall-clock) so any real transition
+  /// wins LWW instead of a decode-time stamp beating it.
   public init(from decoder: Decoder) throws {
     let c = try decoder.container(keyedBy: CodingKeys.self)
     monthKey = try c.decode(String.self, forKey: .monthKey)
@@ -64,7 +73,7 @@ public struct MonthDescriptor: Codable, Equatable, Identifiable {
     createdAt = try c.decodeIfPresent(Date.self, forKey: .createdAt) ?? Date()
     closedAt = try c.decodeIfPresent(Date.self, forKey: .closedAt)
     rolloverFrom = try c.decodeIfPresent(String.self, forKey: .rolloverFrom)
-    updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? Date()
+    updatedAt = try c.decodeIfPresent(Date.self, forKey: .updatedAt) ?? .distantPast
     reopenedAt = try c.decodeIfPresent(Date.self, forKey: .reopenedAt)
     reopenedBy = try c.decodeIfPresent(String.self, forKey: .reopenedBy)
   }
@@ -117,13 +126,18 @@ public struct RolloverPreview: Equatable {
 }
 
 /// Month arithmetic on "2026-12" keys (`nil` for malformed keys).
+/// Only strict `YYYY-MM` (`SyncEngine.isValidMonthKey`) shifts — anything
+/// else (including month 00/13 or path separators) is nil before it can
+/// name files, cursors, or version-map keys.
 public enum MonthKeys {
   public static func next(_ monthKey: String, calendar: Calendar = .current) -> String? {
-    shift(monthKey, by: 1, calendar: calendar)
+    guard SyncEngine.isValidMonthKey(monthKey) else { return nil }
+    return shift(monthKey, by: 1, calendar: calendar)
   }
 
   public static func previous(_ monthKey: String, calendar: Calendar = .current) -> String? {
-    shift(monthKey, by: -1, calendar: calendar)
+    guard SyncEngine.isValidMonthKey(monthKey) else { return nil }
+    return shift(monthKey, by: -1, calendar: calendar)
   }
 
   private static func shift(
@@ -148,12 +162,21 @@ public enum MonthKeys {
 ///
 /// - Descriptor list + per-month activity/version maps persist in the
 ///   household file `months.json` (tolerant load: corrupt files move aside).
+///   The list grows one entry per month (no cap — negligible next to
+///   snapshots).
 /// - Snapshot cache is LRU (cap 6 months in memory); stores persist on every
 ///   mutation, so eviction just drops the reference.
-/// - `open` replays that month's deferred queue on first open (idempotent).
+/// - `open` replays that month's deferred queue on first open (idempotent,
+///   returns newly-applied for per-month activity).
 /// - Mutations go through `edit`, which rejects closed months with a typed
-///   error. `BudgetStore` itself stays single-month (its `isClosed` flag is
-///   the UI badge + reload state; enforcement lives here).
+///   error. Closed means LOCALLY immutable: remote pre-close writes still
+///   converge data-wise via LWW (offline-first), while the descriptor stays
+///   closed and the gateway keeps rejecting local edits. `BudgetStore`
+///   itself stays single-month (its `isClosed` flag is the UI badge + reload
+///   state; enforcement lives here).
+/// - `monthVersions` is a real decision input, not telemetry: `applyMonthBatch`
+///   skips rows whose version is already known-newer-or-equal (envelope-level
+///   dedupe alongside the LWW merge), and every local transition bumps it.
 @MainActor
 public final class MonthStore: ObservableObject {
   /// Max live snapshots in memory (plan 10 §3: ~6).
@@ -232,7 +255,12 @@ public final class MonthStore: ObservableObject {
   /// Missing months materialize empty (never fabricated with zeros — the
   /// empty-plan state); unknown months gain an `open` descriptor.
   /// Closed months open read-only (`store.isClosed == true`).
+  /// Malformed keys throw `unknownMonth` before touching the filesystem
+  /// (path-traversal guard — hostile keys never name files).
   public func open(_ monthKey: String) async throws -> BudgetStore {
+    guard SyncEngine.isValidMonthKey(monthKey) else {
+      throw MonthEditError.unknownMonth(monthKey: monthKey)
+    }
     if let hit = cache[monthKey] {
       touch(monthKey)
       return hit
@@ -246,8 +274,10 @@ public final class MonthStore: ObservableObject {
     touch(monthKey)
     evictIfNeeded()
     // Deferred replay is idempotent (LWW appliers tolerate re-application),
-    // so a crash between apply and queue-delete retries safely.
+    // so a crash between apply and queue-delete retries safely. Returns
+    // newly-applied only, attributed to THIS month (never the router).
     store.registerSyncEntities(on: engine)
+    registerHouseholdSyncEntities(on: engine)
     let applied = (try? await engine.replayDeferred(monthKey: monthKey, store: store)) ?? 0
     if applied > 0 {
       noteActivity(monthKey: monthKey, applied: applied)
@@ -256,10 +286,33 @@ public final class MonthStore: ObservableObject {
       var d = MonthDescriptor(monthKey: monthKey)
       d.updatedAt = Date()
       descriptors.append(d)
+      monthVersions[monthKey] = SyncEngine.v2ISO.string(from: d.updatedAt)
       persistLedger()
       outbox.append(.month(d), monthKey: "")
     }
     return store
+  }
+
+  /// Navigation entry point for the month switcher (P1-4): future unknowns
+  /// route through rollover instead of materializing empty. Past unknowns
+  /// (or months with no predecessor) still materialize empty via `open`.
+  /// Returns the snapshot for `monthKey` — a `.draft` when rollover created
+  /// it, so the `RolloverPreviewCard` is reachable from a real path.
+  public func openForNavigation(_ monthKey: String) async throws -> BudgetStore {
+    guard SyncEngine.isValidMonthKey(monthKey) else {
+      throw MonthEditError.unknownMonth(monthKey: monthKey)
+    }
+    if descriptor(for: monthKey) != nil {
+      return try await open(monthKey)
+    }
+    let maxKey = sortedMonthKeys.max()
+    let isFuture = maxKey.map { monthKey > $0 } ?? false
+    if isFuture, let prevKey = MonthKeys.previous(monthKey),
+      descriptor(for: prevKey) != nil
+    {
+      return try await createNextMonth(from: prevKey)
+    }
+    return try await open(monthKey)
   }
 
   private func touch(_ monthKey: String) {
@@ -314,8 +367,13 @@ public final class MonthStore: ObservableObject {
       }
     }
     // Holds release into the new month: every live expectation clones
-    // unheld, so the new income is the full expected sum.
-    let newPlannedIncome = source.liveExpectations.reduce(0) { $0 + $1.expectedAmount }
+    // unheld, so the new income is the full expected sum. Scalar-only
+    // sources (no rows) carry the scalar itself (P0-2) — otherwise rollover
+    // would zero legacy income.
+    let newPlannedIncome =
+      source.liveExpectations.isEmpty
+      ? source.month.plannedIncome
+      : source.liveExpectations.reduce(0) { $0 + $1.expectedAmount }
     return RolloverPreview(
       sourceMonthKey: source.month.monthKey, newMonthKey: newMonthKey,
       carried: carried, heldIncomeTotal: source.heldForNextMonthTotal,
@@ -355,22 +413,46 @@ public final class MonthStore: ObservableObject {
     }
     let draft = BudgetStore(monthKey: nextKey, directory: directoryURL, outbox: outbox)
     draft.coordinatorReplaceStructure(groups: groups, plannedIncome: preview.newPlannedIncome)
-    // Clone expectations with deterministic ids (offline devices converge
-    // byte-identical without traffic) and released holds.
+    // Clone expectations with CONTENT-keyed deterministic ids (P1-2): the key
+    // is stable content (category + normalized name + amount + date), NOT the
+    // source row id — so two devices that independently created same-content
+    // rows converge to one draft row after exchange instead of duplicating.
+    // Holds release on clone.
     var expectationWrites: [(change: OutboxChange, monthKey: String)] = []
-    var clonedExpectations: [IncomeExpectation] = []
+    var clonesByID: [UUID: IncomeExpectation] = [:]
     for row in source.liveExpectations {
+      let normName = row.name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+      let dateKey = row.expectedDate.map { String(Int($0.timeIntervalSince1970)) } ?? "any"
+      let contentKey =
+        "\(nextKey):\(row.incomeCategoryID.uuidString):\(normName):\(row.expectedAmount):\(dateKey)"
+      let cloneID = DeterministicID.uuid(domain: "income-expectation-roll", key: contentKey)
       let clone = IncomeExpectation(
-        id: DeterministicID.uuid(
-          domain: "income-expectation-roll", key: "\(nextKey):\(row.id.uuidString)"),
+        id: cloneID,
         incomeCategoryID: row.incomeCategoryID, monthKey: nextKey,
         name: row.name, expectedAmount: row.expectedAmount,
         expectedDate: row.expectedDate, scheduleID: row.scheduleID,
         heldForNextMonth: false, tombstone: false, updatedAt: Date())
-      clonedExpectations.append(clone)
+      if let existing = clonesByID[cloneID] {
+        // Same-content dupes within one source (independent creation before
+        // sync): newest wins, matching LWW.
+        if row.updatedAt > existing.updatedAt { clonesByID[cloneID] = clone }
+      } else {
+        clonesByID[cloneID] = clone
+      }
+    }
+    let clonedExpectations = Array(clonesByID.values)
+    for clone in clonedExpectations {
       expectationWrites.append((.incomeExpectation(clone), nextKey))
     }
     draft.coordinatorAppendExpectations(clonedExpectations)
+    // Scalar-only source (P0-2 row-consistency): materialize the scalar as
+    // the draft's canonical expectation row when an income category exists
+    // (otherwise the scalar path stays — same as the source).
+    if clonedExpectations.isEmpty, preview.newPlannedIncome > 0,
+      let scalarRow = draft.coordinatorMaterializeScalarIncome(amount: preview.newPlannedIncome)
+    {
+      expectationWrites.append((.incomeExpectation(scalarRow), nextKey))
+    }
     // Clone fund flags (not assignments — locations are month-local).
     var fundWrites: [(change: OutboxChange, monthKey: String)] = []
     var clonedFunds: [FundState] = []
@@ -388,15 +470,21 @@ public final class MonthStore: ObservableObject {
     monthVersions[nextKey] = SyncEngine.v2ISO.string(from: d.updatedAt)
     persistLedger()
     outbox.append(contentsOf: [(.month(d), "")] + expectationWrites + fundWrites)
+    // Single snapshot persist for the whole draft (structure + rows above
+    // mutate in-memory only).
     draft.saveSnapshotForCoordinator()
     cache[nextKey] = draft
     touch(nextKey)
     evictIfNeeded()
     // Remote rows for the new month may have arrived early (parked while
-    // the month didn't exist): replay on top of the draft (LWW idempotent).
+    // the month didn't exist): replay on top of the draft (LWW idempotent,
+    // returns newly-applied only).
     draft.registerSyncEntities(on: engine)
+    registerHouseholdSyncEntities(on: engine)
     let replayed = (try? await engine.replayDeferred(monthKey: nextKey, store: draft)) ?? 0
-    noteActivity(monthKey: nextKey, applied: replayed)
+    if replayed > 0 {
+      noteActivity(monthKey: nextKey, applied: replayed)
+    }
     return draft
   }
 
@@ -459,52 +547,129 @@ public final class MonthStore: ObservableObject {
   /// month scope is empty — descriptors are household state). Weak capture:
   /// the engine also lives in the coordinator, so a strong capture would
   /// cycle (engine → appliers → coordinator → engine).
+  /// Also registers the coordinator-owned household appliers (P1-3): payee /
+  /// alias / account rows fan out to EVERY cached month store (each applies
+  /// through its shared household files), so no cached snapshot diverges
+  /// after a page — last-registration-wins is gone because every
+  /// registration is the same fan-out closure.
   public func registerSyncEntities(on engine: SyncEngine) {
     engine.registerEntityApplier(SyncEntity.month) { [weak self] items in
-      guard let self else { return }
-      try self.applyMonthBatch(items)
+      guard let self else { return 0 }
+      return try self.applyMonthBatch(items)
+    }
+    registerHouseholdSyncEntities(on: engine)
+  }
+
+  /// Coordinator-owned household fan-out (P1-3): one registration that
+  /// applies household batches to all cached stores. Weak capture with
+  /// coordinator fallback — if the coordinator is gone the applier no-ops
+  /// instead of retaining a stale snapshot.
+  public func registerHouseholdSyncEntities(on engine: SyncEngine) {
+    engine.registerEntityApplier(SyncEntity.payee) { [weak self] items in
+      guard let self else { return 0 }
+      // Fan out to every cached store for in-memory convergence, but count
+      // each envelope ONCE (max, not sum — otherwise one payee would read
+      // as N applies across N cached months).
+      var applied = 0
+      for key in self.lruOrder {
+        guard let store = self.cache[key] else { continue }
+        applied = max(applied, (try? store.applyPayeeBatch(items)) ?? 0)
+      }
+      // Empty cache (cold page before any open): apply to a transient store
+      // so the household file still converges; the next open loads it.
+      if self.lruOrder.isEmpty {
+        let tmp = BudgetStore(
+          monthKey: self.sortedMonthKeys.last ?? "1970-01",
+          directory: self.directoryURL, outbox: self.outbox)
+        applied = max(applied, (try? tmp.applyPayeeBatch(items)) ?? 0)
+      }
+      return applied
+    }
+    engine.registerEntityApplier(SyncEntity.payeeAlias) { [weak self] items in
+      guard let self else { return 0 }
+      var applied = 0
+      for key in self.lruOrder {
+        guard let store = self.cache[key] else { continue }
+        applied = max(applied, (try? store.applyPayeeAliasBatch(items)) ?? 0)
+      }
+      if self.lruOrder.isEmpty {
+        let tmp = BudgetStore(
+          monthKey: self.sortedMonthKeys.last ?? "1970-01",
+          directory: self.directoryURL, outbox: self.outbox)
+        applied = max(applied, (try? tmp.applyPayeeAliasBatch(items)) ?? 0)
+      }
+      return applied
+    }
+    engine.registerEntityApplier(SyncEntity.account) { [weak self] items in
+      guard let self else { return 0 }
+      var applied = 0
+      for key in self.lruOrder {
+        guard let store = self.cache[key] else { continue }
+        applied = max(applied, (try? store.applyAccountBatch(items)) ?? 0)
+      }
+      if self.lruOrder.isEmpty {
+        let tmp = BudgetStore(
+          monthKey: self.sortedMonthKeys.last ?? "1970-01",
+          directory: self.directoryURL, outbox: self.outbox)
+        applied = max(applied, (try? tmp.applyAccountBatch(items)) ?? 0)
+      }
+      return applied
     }
   }
 
   /// LWW descriptor merge: newer `updatedAt` wins; ties keep the stored row
   /// EXCEPT `closed` wins over `open`/`draft` (closes are never lost).
   /// Unknown months append. Persists once per batch (idempotent replay).
-  public func applyMonthBatch(_ items: [(monthKey: String?, change: OutboxChange)]) throws {
-    var mutated = false
+  /// Malformed keys are skipped before they can name files (P1-6).
+  /// `monthVersions` is a real dedupe input (P2-2): rows whose version is
+  /// already known-newer are skipped without a merge.
+  /// Returns the number of newly-merged descriptor rows.
+  @discardableResult
+  public func applyMonthBatch(_ items: [(monthKey: String?, change: OutboxChange)]) throws -> Int {
+    var applied = 0
     for (_, change) in items {
       guard case .month(let row) = change else { continue }
+      guard SyncEngine.isValidMonthKey(row.monthKey) else { continue }
+      let incomingISO = SyncEngine.v2ISO.string(from: row.updatedAt)
+      if let known = monthVersions[row.monthKey], known > incomingISO {
+        continue
+      }
       if let i = descriptors.firstIndex(where: { $0.monthKey == row.monthKey }) {
         let stored = descriptors[i]
         if row.updatedAt > stored.updatedAt {
           descriptors[i] = row
-          mutated = true
+          applied += 1
         } else if row.updatedAt == stored.updatedAt, row.state == .closed,
           stored.state != .closed
         {
           descriptors[i] = row
-          mutated = true
+          applied += 1
         }
       } else {
         descriptors.append(row)
-        mutated = true
+        applied += 1
       }
-      if let known = monthVersions[row.monthKey],
-        known >= SyncEngine.v2ISO.string(from: row.updatedAt)
-      {
+      if let known = monthVersions[row.monthKey], known >= incomingISO {
       } else {
-        monthVersions[row.monthKey] = SyncEngine.v2ISO.string(from: row.updatedAt)
+        monthVersions[row.monthKey] = incomingISO
       }
     }
-    // Closed-wins applies to live caches too: a remotely closed month locks
-    // its cached snapshot.
-    for d in descriptors where d.state == .closed {
-      if let store = cache[d.monthKey], !store.isClosed {
-        store.setClosedFlag(true)
-        mutated = true
+    // Sync EVERY cached snapshot's flag from its descriptor (P0-1): a
+    // remotely reopened month must clear a warm snapshot's `isClosed`, not
+    // just set it on close. `setClosedFlag` no-ops on equality.
+    var flagsSynced = false
+    for d in descriptors {
+      if let store = cache[d.monthKey] {
+        let wantClosed = d.state == .closed
+        if store.isClosed != wantClosed {
+          store.setClosedFlag(wantClosed)
+          flagsSynced = true
+        }
       }
     }
-    guard mutated else { return }
+    guard applied > 0 || flagsSynced else { return 0 }
     persistLedger()
+    return applied
   }
 
   /// Apply one pulled page to every cached month store (plan 10 §3: pages
@@ -512,8 +677,10 @@ public final class MonthStore: ObservableObject {
   /// envelopes and defers the rest; the engine's version-map dedupes across
   /// the per-store applies). Records per-month activity independently.
   /// Household-only pages still route through the registered appliers.
-  /// With an empty cache, opens the newest descriptor's month so a page
-  /// always has a routing target.
+  /// Household appliers are coordinator-owned (P1-3 fan-out): registered
+  /// ONCE before the loop, so every cached store converges — never
+  /// last-registration-wins. With an empty cache, opens the newest
+  /// descriptor's month so a page always has a routing target.
   @discardableResult
   public func applyPageToCachedMonths(
     _ envelopes: [SyncClient.E2EEnvelope], hash: String, householdId: String
@@ -522,9 +689,9 @@ public final class MonthStore: ObservableObject {
     if lruOrder.isEmpty, let latest = sortedMonthKeys.last {
       _ = try await open(latest)
     }
+    registerSyncEntities(on: engine)
     for key in lruOrder {
       guard let store = cache[key] else { continue }
-      store.registerSyncEntities(on: engine)
       let applied = try engine.applyRemoteEnvelopes(
         envelopes, hash: hash, householdId: householdId, store: store)
       if applied > 0 {
@@ -541,7 +708,6 @@ public final class MonthStore: ObservableObject {
       guard let store = cache[key] else { continue }
       let deferredURL = SyncEngine.deferredFileURL(monthKey: key, directory: directoryURL)
       guard FileManager.default.fileExists(atPath: deferredURL.path) else { continue }
-      store.registerSyncEntities(on: engine)
       let replayed = try await engine.replayDeferred(monthKey: key, store: store)
       if replayed > 0 {
         noteActivity(monthKey: key, applied: replayed)

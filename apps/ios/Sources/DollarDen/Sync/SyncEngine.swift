@@ -186,7 +186,12 @@ public final class SyncEngine: ObservableObject {
   /// satisfies this (LWW-upsert ties skip, absolute sets repeat, cover
   /// clamps to a no-op, tombstones no-op on re-delivery); custom appliers
   /// must be idempotent the same way.
-  public typealias EntityBatchApplier = ([(monthKey: String?, change: OutboxChange)]) throws -> Void
+  ///
+  /// Returns the number of newly-applied envelopes (envelope-level dedupe:
+  /// version-skipped ids never reach the applier; row-level LWW ties that
+  /// converge without mutating still count as applied — the relay will not
+  /// resend them).
+  public typealias EntityBatchApplier = ([(monthKey: String?, change: OutboxChange)]) throws -> Int
 
   /// Applier registry (plan 07 §3): entity → batch applier. Month-scoped
   /// entities (`SyncEntity.isMonthScoped`) default to the
@@ -430,8 +435,9 @@ public final class SyncEngine: ObservableObject {
 
   /// Household month scope is exactly `YYYY-MM`. Anything else (including
   /// path separators) is rejected before it can name deferred files,
-  /// cursors, or version-map keys.
-  static func isValidMonthKey(_ s: String) -> Bool {
+  /// cursors, or version-map keys. Nonisolated so `MonthKeys` (nonisolated)
+  /// and file-path guards can call it without hopping.
+  nonisolated static func isValidMonthKey(_ s: String) -> Bool {
     s.range(of: #"^\d{4}-(0[1-9]|1[0-2])$"#, options: .regularExpression) != nil
   }
 
@@ -460,11 +466,13 @@ public final class SyncEngine: ObservableObject {
   /// Replay the deferred queue for `monthKey` into `store`: applies all
   /// queued payloads grouped by entity (one batch per entity through the
   /// same applier registry the pull path uses, store batch by default),
-  /// then deletes the file. Returns the applied count. Throws on
-  /// snapshot-write failure — the file is retained and the caller must
-  /// retry (cursor/applied do not advance on failure). A queue-file removal
-  /// failure also throws (never reported as success) so the caller retries
-  /// the delete instead of believing the queue drained.
+  /// then deletes the file. Returns the newly-applied count (row-level LWW
+  /// ties that converge without mutating do NOT count — re-delivery is
+  /// free). Throws on snapshot-write failure — the file is retained and
+  /// the caller must retry (cursor/applied do not advance on failure).
+  /// A queue-file removal failure also throws (never reported as success)
+  /// so the caller retries the delete instead of believing the queue
+  /// drained.
   @discardableResult
   public func replayDeferred(monthKey: String, store: BudgetStore) async throws -> Int {
     let directory = store.directoryURL
@@ -484,20 +492,22 @@ public final class SyncEngine: ObservableObject {
       if batches[entity] == nil { order.append(entity) }
       batches[entity, default: []].append(payload.change)
     }
+    var applied = 0
     for entity in order {
       let changes = batches[entity] ?? []
       let applier = entityAppliers[entity] ?? storeBatchApplier(store: store, monthKey: monthKey)
-      try applier(changes.map { (monthKey, $0) })
+      applied += try applier(changes.map { (monthKey, $0) })
     }
     try FileManager.default.removeItem(
       at: Self.deferredFileURL(monthKey: monthKey, directory: directory))
-    return queued.count
+    return applied
   }
 
   /// Built-in batch routing for month-scoped entities (transaction, budget,
   /// income-expectation, fund, fund-assignment — see
   /// `SyncEntity.isMonthScoped`): all fold into `store` for `monthKey`
-  /// (single snapshot write per entity group).
+  /// (single snapshot write per entity group). Returns the newly-applied
+  /// count from the store batch.
   private func storeBatchApplier(store: BudgetStore, monthKey: String) -> EntityBatchApplier {
     { items in
       try store.applyRemoteBatch(
@@ -622,7 +632,10 @@ public final class SyncEngine: ObservableObject {
   ///   throw leaves no deferred dupes on retry (envelopes retained,
   ///   cursor/applied do not advance on failure; per-group version flushes
   ///   make retries skip already-applied groups).
-  /// Returns the number of newly applied envelopes.
+  /// Returns the number of newly applied envelopes for THIS store.
+  /// Deferred off-month payloads stage their version but do NOT count here
+  /// (P2-1) — their target month's `replayDeferred` owns that activity, so
+  /// one envelope is never counted twice.
   @discardableResult
   public func applyRemoteEnvelopes(
     _ envelopes: [SyncClient.E2EEnvelope], hash: String, householdId: String,
@@ -645,6 +658,15 @@ public final class SyncEngine: ObservableObject {
     func record(_ id: String, _ updatedAt: String) {
       versions[id] = updatedAt
       newlyApplied += 1
+    }
+
+    /// Stage a version without attributing activity to the routing store
+    /// (P2-1): deferred payloads converge when their own month replays —
+    /// counting them here would misattribute the activity AND double-count
+    /// (once now, once at replay). The version still records immediately so
+    /// one bad envelope never blocks the rest.
+    func stage(_ id: String, _ updatedAt: String) {
+      versions[id] = updatedAt
     }
 
     for envelope in envelopes {
@@ -717,6 +739,9 @@ public final class SyncEngine: ObservableObject {
         // Off-month: defer month-scoped payloads (with the CONVERTED change,
         // so a foreign tombstone replays as a tombstone, never as a live
         // row), preserve anything else. Deferred is month routing only.
+        // Deferred ids stage their version but never count toward THIS
+        // store's newly-applied total (P2-1: the target month's replay owns
+        // the activity).
         if SyncEntity.isMonthScoped(entity) {
           var queued = try deferredByMonth[scope]
             ?? loadDeferredPayloads(monthKey: scope, directory: directory)
@@ -726,7 +751,7 @@ public final class SyncEngine: ObservableObject {
           // drop user changes the server will never resend (cursor passed).
           deferredByMonth[scope] = queued
           // Record the id immediately (one bad envelope never blocks rest).
-          record(envelope.id, envelope.updatedAt)
+          stage(envelope.id, envelope.updatedAt)
         } else {
           record(envelope.id, envelope.updatedAt)
         }
@@ -760,9 +785,8 @@ public final class SyncEngine: ObservableObject {
     // throw leaves no deferred dupes on retry.
     for group in groups {
       let applier = entityAppliers[group.entity] ?? storeApplier
-      try applier(group.items.map { ($0.monthKey, $0.change) })
+      newlyApplied += try applier(group.items.map { ($0.monthKey, $0.change) })
       for item in group.items { versions[item.id] = item.updatedAt }
-      newlyApplied += group.items.count
       v2StoreAppliedVersions(versions, hash: hash)
     }
     // Only after the batches succeed do deferred queues persist (throwing

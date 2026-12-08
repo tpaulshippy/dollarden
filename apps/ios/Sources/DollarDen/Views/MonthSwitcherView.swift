@@ -49,7 +49,9 @@ public struct MonthSwitcherView: View {
   private func select(_ key: String?) {
     guard let key else { return }
     monthKey = key
-    Task { _ = try? await coordinator.open(key) }
+    // Future unknowns route through rollover (P1-4): the preview card is
+    // reachable from this real path (draft state), not just tests.
+    Task { _ = try? await coordinator.openForNavigation(key) }
   }
 
   @ViewBuilder

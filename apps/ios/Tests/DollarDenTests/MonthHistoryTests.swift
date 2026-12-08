@@ -333,8 +333,9 @@ final class MonthHistoryTests: XCTestCase {
       store.addTransaction(tx)
     }
     try await coordinator.close("2026-12")
-    // A strictly newer remote version still converges the DATA (LWW),
-    // while the descriptor stays closed and the gateway still rejects.
+    // Locally immutable, remotely convergent (P1-5a): a strictly newer
+    // remote version still converges the DATA (LWW), while the descriptor
+    // stays closed and the gateway still rejects local edits.
     let store = try await coordinator.open("2026-12")
     var newer = tx
     newer.amountCents = 200
@@ -376,11 +377,11 @@ final class MonthHistoryTests: XCTestCase {
     let store = try await coordinator.open("2027-02")
     let firstCount = await store.transactions.count
     XCTAssertEqual(firstCount, 3)
-    // Replay the same file again: LWW ties skip, no duplicates.
+    // Replay the same file again: LWW ties skip (0 newly-applied), no duplicates.
     try SyncEngine.writeDeferredFile(payloads, monthKey: "2027-02", directory: dir)
     let store2 = try await coordinator.open("2027-02")
     let replayed = try await engine.replayDeferred(monthKey: "2027-02", store: store2)
-    XCTAssertEqual(replayed, 3)
+    XCTAssertEqual(replayed, 0, "re-delivered rows tie-skip: newly-applied is zero (P2-1/P3-5)")
     let secondCount = await store2.transactions.count
     XCTAssertEqual(secondCount, 3)
   }
@@ -620,5 +621,418 @@ final class MonthHistoryTests: XCTestCase {
     let activity = await coord2.monthActivity
     XCTAssertNotNil(activity["2026-12"])
     XCTAssertNotNil(activity["2027-01"])
+  }
+
+  // MARK: - Review findings: P0 reopen clears warm snapshots
+
+  func testRemoteReopenClearsWarmSnapshot() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (month, _, _) = spendMonth()
+    try seedMonth(dir: dir, monthKey: "2026-12", month: month)
+    let (coordinator, _, _) = await makeMonthStore(dir: dir)
+    _ = try await coordinator.open("2026-12")
+    try await coordinator.close("2026-12")
+    let closedStore = try await coordinator.open("2026-12")
+    let wasClosed = await closedStore.isClosed
+    XCTAssertTrue(wasClosed)
+    // Remote `open` row with a newer clock (gateway/snapshot disagreement):
+    // the descriptor reopens AND the warm snapshot flag clears.
+    var reopened = await coordinator.descriptor(for: "2026-12")!
+    reopened.state = .open
+    reopened.updatedAt = Date().addingTimeInterval(60)
+    reopened.reopenedBy = "device-remote"
+    reopened.reopenedAt = Date()
+    try await coordinator.applyMonthBatch([(nil, .month(reopened))])
+    let state = await coordinator.descriptor(for: "2026-12")?.state
+    XCTAssertEqual(state, .open)
+    let stillClosed = await closedStore.isClosed
+    XCTAssertFalse(stillClosed, "P0-1: remote reopen must clear the warm snapshot's isClosed")
+  }
+
+  // MARK: - Review findings: P0 scalar rollover
+
+  func testScalarOnlyRolloverKeepsIncome() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    // Scalar-only source, no Income group: no rows to clone, no category to
+    // materialize into — the scalar itself must survive (not zero).
+    try seedMonth(
+      dir: dir, monthKey: "2026-12",
+      month: BudgetMonth(monthKey: "2026-12", plannedIncome: 250_000))
+    let (coordinator, _, _) = await makeMonthStore(dir: dir)
+    let preview = try await coordinator.previewRollover(from: "2026-12")
+    let previewIncome = try XCTUnwrap(preview).newPlannedIncome
+    XCTAssertEqual(previewIncome, 250_000)
+    let draft = try await coordinator.createNextMonth(from: "2026-12")
+    let draftIncome = await draft.month.plannedIncome
+    XCTAssertEqual(draftIncome, 250_000)
+    let draftRows = await draft.liveExpectations
+    XCTAssertTrue(draftRows.isEmpty, "no Income group: scalar path stays")
+  }
+
+  func testScalarRolloverMaterializesCanonicalRow() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    // Scalar-only source WITH an Income group: the draft synthesizes the
+    // canonical row so the new month is row-consistent.
+    let incomeCat = BudgetCategory(name: "Paycheck")
+    try seedMonth(
+      dir: dir, monthKey: "2026-12",
+      month: BudgetMonth(
+        monthKey: "2026-12", plannedIncome: 250_000,
+        groups: [CategoryGroup(name: "Income", categories: [incomeCat])]))
+    let (coordinator, _, _) = await makeMonthStore(dir: dir)
+    let draft = try await coordinator.createNextMonth(from: "2026-12")
+    let draftIncome = await draft.month.plannedIncome
+    XCTAssertEqual(draftIncome, 250_000)
+    let rows = await draft.liveExpectations
+    XCTAssertEqual(rows.count, 1, "P0-2: scalar materializes as the canonical row")
+    XCTAssertEqual(rows.first?.expectedAmount, 250_000)
+  }
+
+  func testScalarRolloverFuzz() async throws {
+    // Scalar-only fuzz round: random spend + carryover flags must still
+    // preserve the scalar and apply carryover exactly once.
+    for _ in 0..<3 {
+      let dir = try makeTempDir()
+      defer { try? FileManager.default.removeItem(at: dir) }
+      let (month, foodID, _) = spendMonth()
+      var scalarMonth = month
+      scalarMonth.plannedIncome = 400_000
+      try seedMonth(dir: dir, monthKey: "2026-12", month: scalarMonth)
+      let (coordinator, _, _) = await makeMonthStore(dir: dir)
+      _ = try await coordinator.createNextMonth(from: "2026-12")
+      let draft = try await coordinator.createNextMonth(from: "2026-12")
+      let draftIncome = await draft.month.plannedIncome
+      XCTAssertEqual(draftIncome, 400_000)
+      let draftFood = await draft.month.groups.flatMap(\.categories)
+        .first(where: { $0.id == foodID })!
+      let source = try await coordinator.open("2026-12")
+      let sourceFood = await source.month.groups.flatMap(\.categories)
+        .first(where: { $0.id == foodID })!
+      XCTAssertEqual(
+        draftFood.planned, sourceFood.planned + max(0, sourceFood.planned - sourceFood.spent))
+    }
+  }
+
+  // MARK: - Review findings: P1 remote fund forces carryover
+
+  func testRemoteFundRowForcesCarryover() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    // Fixture deliberately leaves carryover OFF: the remote fund flag alone
+    // must flip it (vary from fixtures that pre-set carryover).
+    let catID = UUID()
+    try seedMonth(
+      dir: dir, monthKey: "2026-12",
+      month: BudgetMonth(
+        monthKey: "2026-12",
+        groups: [CategoryGroup(
+          name: "G",
+          categories: [BudgetCategory(id: catID, name: "Sinking", planned: 10_000)])]))
+    let (coordinator, _, _) = await makeMonthStore(dir: dir)
+    let store = try await coordinator.open("2026-12")
+    let before = await store.month.groups.flatMap(\.categories).first(where: { $0.id == catID })!
+    XCTAssertFalse(before.carryover)
+    let remote = FundState(id: catID, isFund: true, targetAmount: 50_000, updatedAt: Date())
+    try await store.applyRemoteBatch([("2026-12", .fund(remote))], monthKey: "2026-12")
+    let after = await store.month.groups.flatMap(\.categories).first(where: { $0.id == catID })!
+    XCTAssertTrue(after.carryover, "P1-1: winning live fund row forces carryover")
+    // And the preview carries the leftover through rollover.
+    let preview = try await coordinator.previewRollover(from: "2026-12")
+    let carried = try XCTUnwrap(preview).carried
+    XCTAssertEqual(carried.count, 1)
+    XCTAssertEqual(carried.first?.categoryID, catID)
+  }
+
+  // MARK: - Review findings: P1 creation-race with independent rows
+
+  func testCreationRaceConvergesIndependentExpectations() async throws {
+    let dirA = try makeTempDir()
+    let dirB = try makeTempDir()
+    defer {
+      try? FileManager.default.removeItem(at: dirA)
+      try? FileManager.default.removeItem(at: dirB)
+    }
+    // Same source structure (shared category ids) on both sides.
+    let incomeCatID = UUID()
+    let seedGroups = [
+      CategoryGroup(name: "G", categories: [BudgetCategory(name: "Food")]),
+      CategoryGroup(
+        name: "Income", categories: [BudgetCategory(id: incomeCatID, name: "Paycheck")]),
+    ]
+    try seedMonth(
+      dir: dirA, monthKey: "2026-12",
+      month: BudgetMonth(monthKey: "2026-12", groups: seedGroups))
+    try seedMonth(
+      dir: dirB, monthKey: "2026-12",
+      month: BudgetMonth(monthKey: "2026-12", groups: seedGroups))
+    let (coordA, _, _) = await makeMonthStore(dir: dirA)
+    let (coordB, _, _) = await makeMonthStore(dir: dirB)
+    // Same-content expectations created INDEPENDENTLY (different row ids).
+    for coord in [coordA, coordB] {
+      _ = try await coord.edit("2026-12") { store in
+        _ = store.addIncomeExpectation(
+          name: "Paycheck", incomeCategoryID: incomeCatID, expectedAmount: 300_000)
+      }
+    }
+    let draftA = try await coordA.createNextMonth(from: "2026-12")
+    let draftB = try await coordB.createNextMonth(from: "2026-12")
+    let idsA = await draftA.liveExpectations.map(\.id)
+    let idsB = await draftB.liveExpectations.map(\.id)
+    XCTAssertEqual(idsA, idsB, "P1-2: content-keyed clones converge without traffic")
+    // Full exchange (descriptors + row data) still converges to one set.
+    let descA = await coordA.descriptor(for: "2027-01")!
+    let descB = await coordB.descriptor(for: "2027-01")!
+    try await coordA.applyMonthBatch([(nil, .month(descB))])
+    try await coordB.applyMonthBatch([(nil, .month(descA))])
+    let expA = await draftA.liveExpectations
+    let expB = await draftB.liveExpectations
+    for row in expB {
+      try await draftA.applyRemoteBatch(
+        [("2027-01", .incomeExpectation(row))], monthKey: "2027-01")
+    }
+    for row in expA {
+      try await draftB.applyRemoteBatch(
+        [("2027-01", .incomeExpectation(row))], monthKey: "2027-01")
+    }
+    let finalA = await draftA.liveExpectations
+    let finalB = await draftB.liveExpectations
+    XCTAssertEqual(finalA, finalB)
+    XCTAssertEqual(finalA.count, 1,
+      "independently-created same-content rows merge to one set")
+  }
+
+  // MARK: - Review findings: P1 household fan-out
+
+  func testTwoCachedMonthsSeeSamePostSyncPayeeLedger() async throws {
+    try requiresKeychain()
+    let (savedID, savedSeed) = (stashDevice().0, stashDevice().1)
+    defer { restoreDevice(id: savedID, seed: savedSeed) }
+    _ = try DeviceAuth.ensureCredentials()
+    let (hid, _, hash, kid, saved) = try makeHousehold()
+    defer { cleanupHousehold(id: hid, hash: hash, saved: saved, dir: nil) }
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (coordinator, _, engine) = await makeMonthStore(dir: dir)
+    _ = try await coordinator.open("2026-12")
+    _ = try await coordinator.open("2027-01")
+    await coordinator.registerSyncEntities(on: engine)
+    let row = Payee(name: "Fanout Coffee", updatedAt: Date())
+    let envelope = try await sealPayload(
+      engine: engine,
+      payload: SyncEngine.V2Payload(monthKey: "", change: .payee(row)),
+      id: UUID(), updatedAt: iso(2_100_000), hash: hash, householdId: hid, kid: kid)
+    _ = try await coordinator.applyPageToCachedMonths([envelope], hash: hash, householdId: hid)
+    let decStore = try await coordinator.open("2026-12")
+    let janStore = try await coordinator.open("2027-01")
+    let decFound = await decStore.payee(id: row.id)
+    XCTAssertNotNil(decFound, "P1-3: Dec cache sees the synced payee")
+    let janFound = await janStore.payee(id: row.id)
+    XCTAssertNotNil(janFound, "P1-3: Jan cache sees the same synced payee")
+    let decPayees = await decStore.payees
+    let janPayees = await janStore.payees
+    XCTAssertEqual(decPayees, janPayees)
+  }
+
+  // MARK: - Review findings: P1 future-month navigation
+
+  func testFutureMonthNavigationRoutesThroughRollover() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (coordinator, foodID, _) = try await seedIncomeMonth(dir: dir)
+    let navigated = try await coordinator.openForNavigation("2027-01")
+    let navKey = await navigated.month.monthKey
+    XCTAssertEqual(navKey, "2027-01")
+    let navState = await coordinator.descriptor(for: "2027-01")?.state
+    XCTAssertEqual(navState, .draft,
+      "P1-4: future navigation creates a draft, not an empty open month")
+    let preview = try await coordinator.previewRollover(from: "2026-12")
+    XCTAssertNotNil(preview, "the preview card is reachable from the real path")
+    let draftFood = await navigated.month.groups.flatMap(\.categories)
+      .first(where: { $0.id == foodID })!
+    XCTAssertEqual(draftFood.planned, 88_000, "carryover applied through the navigation path")
+    // Past unknowns still materialize empty.
+    let past = try await coordinator.openForNavigation("2026-10")
+    let pastKey = await past.month.monthKey
+    XCTAssertEqual(pastKey, "2026-10")
+    let pastState = await coordinator.descriptor(for: "2026-10")?.state
+    XCTAssertEqual(pastState, .open)
+  }
+
+  // MARK: - Review findings: P1 monthKey validation
+
+  func testMalformedLocalMonthKeyThrows() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (coordinator, _, _) = await makeMonthStore(dir: dir)
+    for bad in ["bogus", "../../etc/passwd", "2026-13", "2026-00", "2026-1", ""] {
+      do {
+        _ = try await coordinator.open(bad)
+        XCTFail("malformed key must throw: \(bad)")
+      } catch let error as MonthEditError {
+        XCTAssertEqual(error, .unknownMonth(monthKey: bad))
+      }
+      let found = await coordinator.descriptor(for: bad)
+      XCTAssertNil(found)
+      XCTAssertFalse(FileManager.default.fileExists(
+        atPath: dir.appendingPathComponent("budget-\(bad).json").path))
+    }
+  }
+
+  func testHostileSyncedMonthKeySkipped() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (coordinator, _, _) = await makeMonthStore(dir: dir)
+    let hostile = MonthDescriptor(
+      monthKey: "../../etc/passwd", state: .open, updatedAt: Date())
+    let badMonth = MonthDescriptor(monthKey: "2026-13", state: .open, updatedAt: Date())
+    try await coordinator.applyMonthBatch([(nil, .month(hostile)), (nil, .month(badMonth))])
+    let foundHostile = await coordinator.descriptor(for: hostile.monthKey)
+    XCTAssertNil(foundHostile)
+    let foundBad = await coordinator.descriptor(for: badMonth.monthKey)
+    XCTAssertNil(foundBad)
+    let all = await coordinator.descriptors
+    XCTAssertTrue(all.isEmpty)
+    let versions = await coordinator.monthVersions
+    XCTAssertTrue(versions.isEmpty)
+  }
+
+  func testMonthKeysRangeCheck() {
+    XCTAssertNil(MonthKeys.next("2026-13"))
+    XCTAssertNil(MonthKeys.previous("2026-00"))
+    XCTAssertNil(MonthKeys.next("bogus"))
+    XCTAssertNil(MonthKeys.previous("../../etc"))
+    XCTAssertEqual(MonthKeys.next("2026-12"), "2027-01")
+    XCTAssertEqual(MonthKeys.previous("2027-01"), "2026-12")
+  }
+
+  // MARK: - Review findings: P2 two-device round-trip
+
+  func testTwoDeviceRoundTripCreateRollCloseReopen() async throws {
+    let dirA = try makeTempDir()
+    let dirB = try makeTempDir()
+    defer {
+      try? FileManager.default.removeItem(at: dirA)
+      try? FileManager.default.removeItem(at: dirB)
+    }
+    let (month, _, _) = spendMonth()
+    // Same seed transaction id on both sides (offline devices starting from
+    // the same synced state share row ids; independently-added rows would
+    // legitimately differ by id).
+    let seedTx = BudgetTransaction(payee: "Seed", amountCents: 100)
+    try seedMonth(dir: dirA, monthKey: "2026-12", month: month, transactions: [seedTx])
+    try seedMonth(dir: dirB, monthKey: "2026-12", month: month, transactions: [seedTx])
+    let (coordA, _, _) = await makeMonthStore(dir: dirA)
+    let (coordB, _, _) = await makeMonthStore(dir: dirB)
+    // Create → roll on both offline devices, then exchange.
+    let draftA = try await coordA.createNextMonth(from: "2026-12")
+    let draftB = try await coordB.createNextMonth(from: "2026-12")
+    let descForA = await coordB.descriptor(for: "2027-01")!
+    try await coordA.applyMonthBatch([(nil, .month(descForA))])
+    let descForB = await coordA.descriptor(for: "2027-01")!
+    try await coordB.applyMonthBatch([(nil, .month(descForB))])
+    let expB = await draftB.liveExpectations
+    for row in expB {
+      try await draftA.applyRemoteBatch(
+        [("2027-01", .incomeExpectation(row))], monthKey: "2027-01")
+    }
+    let expA = await draftA.liveExpectations
+    for row in expA {
+      try await draftB.applyRemoteBatch(
+        [("2027-01", .incomeExpectation(row))], monthKey: "2027-01")
+    }
+    let descsA = await coordA.descriptors.filter({ $0.monthKey == "2027-01" })
+    XCTAssertEqual(descsA.count, 1)
+    let descsB = await coordB.descriptors.filter({ $0.monthKey == "2027-01" })
+    XCTAssertEqual(descsB.count, 1)
+    let groupsA = await draftA.month.groups
+    let groupsB = await draftB.month.groups
+    XCTAssertEqual(groupsA, groupsB)
+    // Close on A, sync to B (warm snapshot locks).
+    try await coordA.close("2026-12")
+    _ = try await coordB.open("2026-12")
+    let closeRow = await coordA.descriptor(for: "2026-12")!
+    try await coordB.applyMonthBatch([(nil, .month(closeRow))])
+    let closedState = await coordB.descriptor(for: "2026-12")?.state
+    XCTAssertEqual(closedState, .closed)
+    let lockedB = try await coordB.open("2026-12")
+    let lockedFlag = await lockedB.isClosed
+    XCTAssertTrue(lockedFlag)
+    // Reopen on A, sync to B (P0-1: warm flag clears, structures identical).
+    try await Task.sleep(nanoseconds: 10_000_000)
+    try await coordA.reopen("2026-12", by: "device-A")
+    let reopenRow = await coordA.descriptor(for: "2026-12")!
+    try await coordB.applyMonthBatch([(nil, .month(reopenRow))])
+    let openState = await coordB.descriptor(for: "2026-12")?.state
+    XCTAssertEqual(openState, .open)
+    let reopenedB = try await coordB.open("2026-12")
+    let reopenedFlag = await reopenedB.isClosed
+    XCTAssertFalse(reopenedFlag)
+    let storeA = try await coordA.open("2026-12")
+    let storeB = try await coordB.open("2026-12")
+    let storeGroupsA = await storeA.month.groups
+    let storeGroupsB = await storeB.month.groups
+    XCTAssertEqual(storeGroupsA, storeGroupsB)
+    let txsA = await storeA.transactions
+    let txsB = await storeB.transactions
+    XCTAssertEqual(txsA, txsB)
+  }
+
+  // MARK: - Review findings: P3 edges
+
+  func testCloseOnDraftConfirmReopenEdges() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (coordinator, _, _) = await makeMonthStore(dir: dir)
+    try seedMonth(dir: dir, monthKey: "2026-12", month: BudgetMonth(monthKey: "2026-12"))
+    _ = try await coordinator.open("2026-12")
+    _ = try await coordinator.createNextMonth(from: "2026-12")
+    // Close on a draft (abandoned before confirm).
+    try await coordinator.close("2027-01")
+    let draftState = await coordinator.descriptor(for: "2027-01")?.state
+    XCTAssertEqual(draftState, .closed)
+    // Unknown confirm/reopen throw typed errors.
+    do {
+      try await coordinator.confirmDraft("2099-01")
+      XCTFail("unknown confirm must throw")
+    } catch let error as MonthEditError {
+      XCTAssertEqual(error, .unknownMonth(monthKey: "2099-01"))
+    }
+    do {
+      try await coordinator.reopen("2099-01", by: "d1")
+      XCTFail("unknown reopen must throw")
+    } catch let error as MonthEditError {
+      XCTAssertEqual(error, .unknownMonth(monthKey: "2099-01"))
+    }
+    // Reopen on a non-closed month is a no-op (never throws).
+    try await coordinator.reopen("2026-12", by: "d1")
+    let openState = await coordinator.descriptor(for: "2026-12")?.state
+    XCTAssertEqual(openState, .open)
+    // Malformed preview source is nil (never a file).
+    let badPreview = try await coordinator.previewRollover(from: "bogus")
+    XCTAssertNil(badPreview)
+    let badRange = try await coordinator.previewRollover(from: "2026-13")
+    XCTAssertNil(badRange)
+  }
+
+  func testAutoDescriptorSeedsMonthVersion() async throws {
+    let dir = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: dir) }
+    let (coordinator, _, _) = await makeMonthStore(dir: dir)
+    _ = try await coordinator.open("2026-12")
+    let versions = await coordinator.monthVersions
+    XCTAssertNotNil(versions["2026-12"],
+      "P3-2: the auto-descriptor path seeds monthVersions like every other transition")
+  }
+
+  func testMonthDescriptorTolerantDecodeDefaultsDistantPast() throws {
+    struct Partial: Decodable { var descriptor: MonthDescriptor }
+    let json = #"{"descriptor":{"monthKey":"2026-12"}}"#.data(using: .utf8)!
+    let decoded = try JSONDecoder().decode(Partial.self, from: json)
+    XCTAssertEqual(
+      decoded.descriptor.updatedAt, .distantPast,
+      "P3-3: missing updatedAt defaults to .distantPast so real transitions win LWW")
   }
 }
