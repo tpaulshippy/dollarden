@@ -51,7 +51,6 @@ public struct SettingsView: View {
     NavigationStack {
       List {
         Section("Sync") {
-          LabeledContent("Server", value: Config.shimBaseURL.absoluteString)
           LabeledContent("Pending changes", value: "\(outbox.pending.count)")
           Button {
             guard !syncing else { return }

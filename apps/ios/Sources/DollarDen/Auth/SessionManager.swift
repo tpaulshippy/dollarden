@@ -61,10 +61,6 @@ public final class SessionManager: ObservableObject {
     }
   }
 
-  public struct LoginResponse: Decodable {
-    public var token: String
-  }
-
   public enum SessionError: Error, LocalizedError {
     /// 401/403 from the shim: wrong credentials or forbidden.
     /// The raw HTTP status is kept.
@@ -74,8 +70,8 @@ public final class SessionManager: ObservableObject {
     /// Transport failure before an HTTP response existed.
     /// The raw URLError is kept.
     case network(URLError)
-    /// A 200 whose body did not decode as `LoginResponse` — a contract
-    /// violation, not an auth failure. The underlying error is kept.
+    /// A 200 whose body did not decode — a contract violation, not an
+    /// auth failure. The underlying error is kept.
     case decode(Error)
     /// Keychain read/write/delete failed. The raw OSStatus is kept.
     case keychain(OSStatus)
@@ -89,7 +85,7 @@ public final class SessionManager: ObservableObject {
         return "Wrong username or password. Try again."
       case .network:
         return
-          "Can't reach the server. Check your connection and the server URL, then try again."
+          "Can't reach the server. Check your connection, then try again."
       case .server(let status):
         return "The server returned an unexpected response (HTTP \(status)). Try again later."
       case .decode:
@@ -100,44 +96,6 @@ public final class SessionManager: ObservableObject {
     }
   }
 
-  public func signIn(username: String, password: String) async throws {
-    var request = URLRequest(url: baseURL.appendingPathComponent("account/login"))
-    request.httpMethod = "POST"
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.httpBody = try JSONEncoder().encode(["username": username, "password": password])
-    let data: Data
-    let response: URLResponse
-    do {
-      (data, response) = try await URLSession.shared.data(for: request)
-    } catch let urlError as URLError {
-      throw SessionError.network(urlError)
-    }
-    guard let http = response as? HTTPURLResponse else {
-      throw SessionError.network(URLError(.badServerResponse))
-    }
-    switch http.statusCode {
-    case 200: break
-    case 401, 403: throw SessionError.authentication(status: http.statusCode)
-    default: throw SessionError.server(status: http.statusCode)
-    }
-    let login: LoginResponse
-    do {
-      login = try JSONDecoder().decode(LoginResponse.self, from: data)
-    } catch {
-      throw SessionError.decode(error)
-    }
-    try Self.writeToken(login.token)
-    UserDefaults.standard.set(username, forKey: Self.usernameKey)
-    token = login.token
-    self.username = username
-  }
-
-  /// Deletes the Keychain token and clears the in-memory session + stored
-  /// username. Throws `SessionError.keychain` (raw OSStatus kept) when the
-  /// Keychain delete fails — in that case in-memory state is left untouched
-  /// so the app does not desync from the stored credential. Callers
-  /// (SettingsView sign-out) must surface the failure; the app root observes
-  /// `isSignedIn` and tears down account-scoped stores on success.
   public func signOut() throws {
     let query: [String: Any] = [
       kSecClass as String: kSecClassGenericPassword,
