@@ -24,7 +24,6 @@ apps/ios/
     Views/MonthlyPlanView.swift  # Budget / Track / Settings tabs (cover
                                  # overspending inline via move-money sheet)
     Views/TransactionsView.swift # Track tab (list + add)
-    Views/SignInView.swift       # sign-in form
     Views/DeviceEnrollmentView.swift  # invite-code QR host + join UI
     Views/SettingsView.swift     # pending count, sync now, sign out
   Sources/DollarDenApp/

@@ -13,7 +13,6 @@
 		3D1E56D7C594ECDF3A09B0CC /* DollarDenApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = B92148A30F468FBBDB19BD3C /* DollarDenApp.swift */; };
 		4B79C1D70E447C4A1892DF65 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = F20BDF7369901C184775AB48 /* Assets.xcassets */; };
 		4D99F838BAD6014658A7E116 /* SessionManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = 30BDED4DA297D89BDF5138DA /* SessionManager.swift */; };
-		4E29559B487E6A5CE7868F42 /* SignInView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3264E603B4644B0940800680 /* SignInView.swift */; };
 		53868118ECDF9AAB301477D3 /* MonthlyPlanView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ECA5B58EDF9AE74AB29F0936 /* MonthlyPlanView.swift */; };
 		60114C162622C4978910AABF /* SyncClient.swift in Sources */ = {isa = PBXBuildFile; fileRef = CA47408FEE31FD516C06AB69 /* SyncClient.swift */; };
 		6340592E9C8454CCA18CD4A9 /* E2EKeyManager.swift in Sources */ = {isa = PBXBuildFile; fileRef = FB951EC97AD7A39912A0B1C1 /* E2EKeyManager.swift */; };
@@ -31,7 +30,6 @@
 		04567069782A14C36E42E583 /* HouseholdPaths.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HouseholdPaths.swift; sourceTree = "<group>"; };
 		15A0210BE547681A9C6193E5 /* BudgetStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BudgetStore.swift; sourceTree = "<group>"; };
 		30BDED4DA297D89BDF5138DA /* SessionManager.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionManager.swift; sourceTree = "<group>"; };
-		3264E603B4644B0940800680 /* SignInView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SignInView.swift; sourceTree = "<group>"; };
 		6E8D92D8591DB977C66A60BA /* HouseholdIdentity.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HouseholdIdentity.swift; sourceTree = "<group>"; };
 		7221616EB29F1F300D48962A /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		88227F82192F8EA69543A441 /* DollarDen.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = DollarDen.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -140,7 +138,6 @@
 				D341FAADC8608AB57CACE4AD /* DeviceEnrollmentView.swift */,
 				ECA5B58EDF9AE74AB29F0936 /* MonthlyPlanView.swift */,
 				7221616EB29F1F300D48962A /* SettingsView.swift */,
-				3264E603B4644B0940800680 /* SignInView.swift */,
 				DF0E60D8D5D9ED0A63274391 /* TransactionsView.swift */,
 			);
 			path = Views;
@@ -247,7 +244,6 @@
 				53868118ECDF9AAB301477D3 /* MonthlyPlanView.swift in Sources */,
 				4D99F838BAD6014658A7E116 /* SessionManager.swift in Sources */,
 				ACA74596A07FBB146CA68392 /* SettingsView.swift in Sources */,
-				4E29559B487E6A5CE7868F42 /* SignInView.swift in Sources */,
 				60114C162622C4978910AABF /* SyncClient.swift in Sources */,
 				7ED4CBE584B7BEC4CA69B389 /* SyncEngine.swift in Sources */,
 				CF6A553078730EC12E96643B /* TransactionsView.swift in Sources */,
